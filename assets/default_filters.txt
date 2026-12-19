@@ -104,3 +104,9 @@
 ##ins.adsbygoogle
 ##iframe[src*="doubleclick.net"]
 ##iframe[src*="googlesyndication.com"]
+
+! Preserve YouTube watch history & playback resume
+@@||youtube.com/api/stats/watchtime^
+@@||youtube.com/api/stats/playback^
+@@||s.youtube.com/api/stats/watchtime^
+@@||s.youtube.com/api/stats/playback^

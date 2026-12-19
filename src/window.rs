@@ -67,7 +67,32 @@ static PDF_LAST_X: AtomicI32 = AtomicI32::new(0);
 static PDF_LAST_Y: AtomicI32 = AtomicI32::new(0);
 static PDF_STROKE: Mutex<String> = Mutex::new(String::new());
 static MAIN_HWND_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PDF_MOUSE_HOOK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static WINDOW_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub fn sync_pdf_mouse_hook(want_hook: bool) {
+    if want_hook {
+        if PDF_MOUSE_HOOK.load(Ordering::Relaxed) == 0 {
+            if let Ok(hook) =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(pdf_mouse_hook_proc), None, 0) }
+            {
+                PDF_MOUSE_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+            }
+        }
+    } else {
+        let raw = PDF_MOUSE_HOOK.swap(0, Ordering::Relaxed);
+        if raw != 0 {
+            unsafe {
+                let _ = UnhookWindowsHookEx(HHOOK(raw as *mut _));
+            }
+        }
+        PDF_DRAG_ACTIVE.store(false, Ordering::Relaxed);
+        PDF_DRAG_MOVED.store(false, Ordering::Relaxed);
+        if let Ok(mut s) = PDF_STROKE.lock() {
+            s.clear();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SavedFullscreenState {
@@ -226,6 +251,20 @@ pub fn count_other_normal_edgey_windows(self_hwnd: HWND) -> usize {
         .into_iter()
         .filter(|h| h.0 != self_hwnd.0)
         .count()
+}
+
+/// Deterministically selects exactly one running normal Edgey window as primary,
+/// even when multiple windows are open simultaneously.
+pub fn is_primary_normal_edgey_window(self_hwnd: HWND) -> bool {
+    let windows = enumerate_edgey_windows(false);
+    if windows.is_empty() {
+        return true;
+    }
+    windows
+        .into_iter()
+        .map(|h| h.0 as usize)
+        .min()
+        .is_some_and(|min_id| min_id == self_hwnd.0 as usize)
 }
 
 pub fn broadcast_exit_all(self_hwnd: HWND) {
@@ -471,6 +510,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         config_path,
         storage,
         update_status: crate::updater::default_status(),
+        last_update_check: std::time::Instant::now(),
         vault: VaultService::new(),
         search_keywords,
         gestures,
@@ -485,6 +525,9 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         html_fullscreen_tab_id: None,
         browser_fullscreen: false,
         pre_fullscreen_state: None,
+        last_blocked_chrome_push: std::time::Instant::now(),
+        blocked_chrome_dirty: false,
+        last_cookie_snapshot: std::time::Instant::now(),
     }));
 
     install_app_state(state.clone());
@@ -523,11 +566,6 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         let _ = SetTimer(Some(hwnd), AUTO_REFRESH_TIMER_ID, AUTO_REFRESH_INTERVAL_MS, None);
     }
 
-    // Install native Win32 mouse hook fallback for PDF pages where injected JS doesn't run.
-    let mouse_hook: Option<HHOOK> = unsafe {
-        SetWindowsHookExW(WH_MOUSE_LL, Some(pdf_mouse_hook_proc), None, 0).ok()
-    };
-
     if !extra_restore_ids.is_empty() {
         if let Ok(exe) = std::env::current_exe() {
             for wid in extra_restore_ids {
@@ -547,9 +585,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if let Some(hook) = mouse_hook {
-            let _ = UnhookWindowsHookEx(hook);
-        }
+        sync_pdf_mouse_hook(false);
         let _ = KillTimer(Some(hwnd), MAINTENANCE_TIMER_ID);
         let _ = KillTimer(Some(hwnd), AUTO_REFRESH_TIMER_ID);
         CoUninitialize();
@@ -699,12 +735,18 @@ fn apply_dark_dwm_frame(hwnd: HWND) {
 
 extern "system" fn pdf_mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if ncode >= 0 {
+        let m = wparam.0 as u32;
+        if (m == WM_MOUSEMOVE && !PDF_DRAG_ACTIVE.load(Ordering::Relaxed))
+            || (m != WM_RBUTTONDOWN && m != WM_MOUSEMOVE && m != WM_RBUTTONUP)
+        {
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        }
         let fg = unsafe { GetForegroundWindow() };
         let is_ours = fg.0 as isize == MAIN_HWND_RAW.load(Ordering::Relaxed);
 
         if is_ours && is_active_tab_pdf() {
             let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            match wparam.0 as u32 {
+            match m {
                 WM_RBUTTONDOWN => {
                     PDF_DRAG_ACTIVE.store(true, Ordering::Relaxed);
                     PDF_DRAG_MOVED.store(false, Ordering::Relaxed);
@@ -847,6 +889,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
+                sync_pdf_mouse_hook(false);
                 with_app_state(|st| {
                     let is_other = st
                         .try_borrow()
@@ -856,6 +899,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         enqueue_event(AppEvent::WindowDeactivated);
                     }
                 });
+            } else {
+                sync_pdf_mouse_hook(is_active_tab_pdf());
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -990,6 +1035,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             st.borrow().storage.delete_session_window(&window_id);
                         }
                     }
+                    let (chrome_wv, tab_ctrls) = {
+                        let mut s = st.borrow_mut();
+                        let cw = s.chrome_webview.clone();
+                        let ctrls: Vec<_> = s
+                            .tabs
+                            .iter_mut()
+                            .filter_map(|t| t.controller.take())
+                            .collect();
+                        (cw, ctrls)
+                    };
+                    if let Some(wv) = chrome_wv {
+                        crate::webview::snapshot_session_cookies_async(&wv);
+                    }
+                    for ctrl in tab_ctrls {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
                 }
             });
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1021,6 +1084,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
 
         WM_DESTROY => {
+            sync_pdf_mouse_hook(false);
             unsafe {
                 PostQuitMessage(0);
             }

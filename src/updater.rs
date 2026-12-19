@@ -8,6 +8,18 @@ use velopack::{UpdateCheck, UpdateInfo, UpdateManager};
 
 pub const REPO_URL: &str = "https://github.com/robbss/edgey-browser";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PERIODIC_UPDATE_CHECK_SECS: u64 = 4 * 60 * 60;
+
+pub fn should_run_periodic_check(status: &UpdateStatus, elapsed_secs: u64) -> bool {
+    elapsed_secs >= PERIODIC_UPDATE_CHECK_SECS
+        && !matches!(
+            status,
+            UpdateStatus::ReadyToRestart { .. }
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Checking { .. }
+                | UpdateStatus::NotInstalled { .. }
+        )
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -81,12 +93,10 @@ pub fn check_for_updates_async(manual: bool, delay_secs: u64) {
         let um = match UpdateManager::new(source, None, None) {
             Ok(m) => m,
             Err(_) => {
-                if manual {
-                    enqueue_bg_event(BgEvent::UpdateStatusChanged {
-                        status: UpdateStatus::NotInstalled { current },
-                        manual,
-                    });
-                }
+                enqueue_bg_event(BgEvent::UpdateStatusChanged {
+                    status: UpdateStatus::NotInstalled { current },
+                    manual,
+                });
                 return;
             }
         };
@@ -205,5 +215,18 @@ mod tests {
         let json = serde_json::to_string(&status).expect("serialize UpdateStatus");
         assert!(json.contains("\"state\":\"idle\""));
         assert!(json.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn periodic_check_eligibility_rules() {
+        let cur = "1.1.0".to_string();
+        assert!(!should_run_periodic_check(&UpdateStatus::Idle { current: cur.clone() }, PERIODIC_UPDATE_CHECK_SECS - 1));
+        assert!(should_run_periodic_check(&UpdateStatus::Idle { current: cur.clone() }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(should_run_periodic_check(&UpdateStatus::UpToDate { current: cur.clone() }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(should_run_periodic_check(&UpdateStatus::Error { current: cur.clone(), message: "offline".into() }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(!should_run_periodic_check(&UpdateStatus::NotInstalled { current: cur.clone() }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(!should_run_periodic_check(&UpdateStatus::Checking { current: cur.clone() }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(!should_run_periodic_check(&UpdateStatus::Downloading { current: cur.clone(), version: "1.2.0".into(), progress: 50 }, PERIODIC_UPDATE_CHECK_SECS));
+        assert!(!should_run_periodic_check(&UpdateStatus::ReadyToRestart { current: cur, version: "1.2.0".into(), notes: String::new() }, PERIODIC_UPDATE_CHECK_SECS));
     }
 }

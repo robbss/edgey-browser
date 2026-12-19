@@ -225,6 +225,12 @@ impl Storage {
                 workspace_id INTEGER NOT NULL DEFAULT 1
             );
 
+            CREATE TABLE IF NOT EXISTS video_resume (
+                video_key TEXT PRIMARY KEY,
+                position_secs INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS session_windows (
                 window_id TEXT PRIMARY KEY,
                 z_order INTEGER NOT NULL DEFAULT 0,
@@ -1281,6 +1287,38 @@ impl Storage {
         );
     }
 
+    pub fn upsert_video_resume(&self, video_key: &str, position_secs: i64) {
+        if video_key.trim().is_empty() || position_secs < 0 {
+            return;
+        }
+        let now = unix_now();
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO video_resume (video_key, position_secs, updated_at) VALUES (?1, ?2, ?3)",
+            params![video_key, position_secs, now],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM video_resume WHERE video_key NOT IN (SELECT video_key FROM video_resume ORDER BY updated_at DESC LIMIT 500)",
+            [],
+        );
+    }
+
+    pub fn delete_video_resume(&self, video_key: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM video_resume WHERE video_key = ?1",
+            params![video_key],
+        );
+    }
+
+    pub fn get_video_resume(&self, video_key: &str) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT position_secs FROM video_resume WHERE video_key = ?1",
+                params![video_key],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     #[cfg(test)]
     pub fn save_session(&self, tabs: &[(String, String, bool, bool, i64)]) {
         if let Ok(tx) = self.conn.unchecked_transaction() {
@@ -1682,6 +1720,45 @@ pub(crate) fn derive_badge(title: &str, url: &str) -> String {
         .find(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase().to_string())
         .unwrap_or_else(|| "E".to_string())
+}
+
+pub fn normalize_video_key(raw_url: &str) -> Option<String> {
+    let url = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com"
+    ) && url.path() == "/watch"
+    {
+        if let Some((_, v)) = url
+            .query_pairs()
+            .find(|(k, v)| k == "v" && !v.trim().is_empty())
+        {
+            return Some(format!("yt:{}", v.trim()));
+        }
+    }
+    if host == "youtu.be" {
+        if let Some(id) = url.path_segments().and_then(|mut s| s.next()) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("yt:{trimmed}"));
+            }
+        }
+    }
+    Some(format!("{}://{}{}", url.scheme(), host, url.path()))
+}
+
+pub fn url_has_explicit_timestamp(raw_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    url.query_pairs().any(|(k, v)| {
+        let kl = k.to_ascii_lowercase();
+        !v.trim().is_empty() && matches!(kl.as_str(), "t" | "start" | "time_continue")
+    })
 }
 
 #[cfg(test)]
@@ -2117,5 +2194,37 @@ mod tests {
         let (map, ts) = db.load_fx_rates().unwrap();
         assert_eq!(ts, 12345);
         assert!((map["USD"] - 1.1).abs() < 0.0001);
+    }
+
+    #[test]
+    fn video_resume_key_and_crud() {
+        assert_eq!(
+            normalize_video_key("https://www.youtube.com/watch?v=abc123&list=PL999"),
+            Some("yt:abc123".to_string())
+        );
+        assert_eq!(
+            normalize_video_key("https://youtu.be/abc123?si=xyz"),
+            Some("yt:abc123".to_string())
+        );
+        assert_eq!(
+            normalize_video_key("https://m.youtube.com/watch?v=abc123"),
+            Some("yt:abc123".to_string())
+        );
+        assert_eq!(
+            normalize_video_key("https://example.com/video.mp4?token=1"),
+            Some("https://example.com/video.mp4".to_string())
+        );
+        assert!(url_has_explicit_timestamp("https://www.youtube.com/watch?v=abc&t=120s"));
+        assert!(url_has_explicit_timestamp("https://youtu.be/abc?start=45"));
+        assert!(!url_has_explicit_timestamp("https://www.youtube.com/watch?v=abc&list=xyz"));
+
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.get_video_resume("yt:abc123").is_none());
+        db.upsert_video_resume("yt:abc123", 185);
+        assert_eq!(db.get_video_resume("yt:abc123"), Some(185));
+        db.upsert_video_resume("yt:abc123", 320);
+        assert_eq!(db.get_video_resume("yt:abc123"), Some(320));
+        db.delete_video_resume("yt:abc123");
+        assert!(db.get_video_resume("yt:abc123").is_none());
     }
 }

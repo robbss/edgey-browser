@@ -632,11 +632,11 @@
         document.getElementById("customDohWrap").style.display = s.config.doh_preset === "custom" ? "flex" : "none";
 
         // Updates
-        if (s.repo_url) {
-          document.getElementById("updateRepoHint").textContent = s.repo_url;
+        if (s.repoUrl) {
+          document.getElementById("updateRepoHint").textContent = s.repoUrl;
         }
-        const upd = s.update_status || { state: "idle", current: "1.0.0" };
-        document.getElementById("aboutVersion").textContent = `v${upd.current || "1.0.0"}`;
+        const upd = s.updateStatus || { state: "idle", current: "" };
+        document.getElementById("aboutVersion").textContent = upd.current ? `v${upd.current}` : "";
         const updText = document.getElementById("updateStatusText");
         const updNotes = document.getElementById("updateNotes");
         const applyBtn = document.getElementById("applyUpdateBtn");
@@ -664,7 +664,7 @@
         } else if (upd.state === "error") {
           updText.textContent = `Update check error: ${upd.message || "Unknown error"}`;
         } else {
-          updText.textContent = "Checks automatically in the background on startup.";
+          updText.textContent = "Checks automatically on startup and every 4 hours.";
         }
 
         const exc = document.getElementById("httpsExceptionsList");

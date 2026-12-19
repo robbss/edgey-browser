@@ -11,7 +11,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Controller2, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2Settings2, ICoreWebView2Settings3,
     ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_2, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
@@ -29,7 +30,7 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, FaviconChangedEventHandler,
-    FocusChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    FocusChangedEventHandler, GetCookiesCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
@@ -295,6 +296,8 @@ pub fn create_tab_webview(
                 if !is_private {
                     let a_script = HSTRING::from(AUTOFILL_JS);
                     let _ = webview.AddScriptToExecuteOnDocumentCreated(&a_script, None);
+                    let v_script = HSTRING::from(VIDEO_RESUME_JS);
+                    let _ = webview.AddScriptToExecuteOnDocumentCreated(&v_script, None);
                 }
             }
 
@@ -309,6 +312,12 @@ pub fn create_tab_webview(
                 Ok(())
             }));
 
+            let cached_source = Arc::new(std::sync::RwLock::new((
+                initial_url.clone(),
+                extract_host(&initial_url),
+            )));
+
+            let cached_src_nav = cached_source.clone();
             let nav_start = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args {
                     let mut pw = windows_core::PWSTR::null();
@@ -342,6 +351,11 @@ pub fn create_tab_webview(
                             });
                             return Ok(());
                         }
+                        if uri.starts_with("http://") || uri.starts_with("https://") {
+                            if let Ok(mut g) = cached_src_nav.write() {
+                                *g = (uri.clone(), extract_host(&uri));
+                            }
+                        }
                         if let Some(wv) = sender {
                             let disable_js = crate::app::check_site_disable_js(&uri);
                             set_script_enabled(&wv, !disable_js);
@@ -366,6 +380,7 @@ pub fn create_tab_webview(
                 Ok(())
             }));
 
+            let cached_src_sc = cached_source.clone();
             let src_changed = SourceChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(wv) = sender {
                     let mut pw = windows_core::PWSTR::null();
@@ -374,6 +389,9 @@ pub fn create_tab_webview(
                     } else {
                         String::new()
                     };
+                    if let Ok(mut g) = cached_src_sc.write() {
+                        *g = (url.clone(), extract_host(&url));
+                    }
                     let mut back = windows_core::BOOL::from(false);
                     let mut fwd = windows_core::BOOL::from(false);
                     unsafe {
@@ -425,9 +443,10 @@ pub fn create_tab_webview(
 
             let adblock_ref = adblock.clone();
             let env_ref = env_for_block.clone();
+            let cached_src_res = cached_source.clone();
             let res_handler = WebResourceRequestedEventHandler::create(Box::new(
-                move |sender, args| {
-                    let (Some(wv), Some(args)) = (sender, args) else {
+                move |_sender, args| {
+                    let Some(args) = args else {
                         return Ok(());
                     };
                     let Ok(req) = (unsafe { args.Request() }) else {
@@ -438,14 +457,18 @@ pub fn create_tab_webview(
                         return Ok(());
                     }
                     let req_url = take_pwstr(uri_pw);
+                    if req_url.starts_with("edgey://")
+                        || req_url.starts_with("data:")
+                        || req_url.starts_with("blob:")
+                        || req_url.starts_with("about:")
+                    {
+                        return Ok(());
+                    }
 
-                    let mut src_pw = windows_core::PWSTR::null();
-                    let source_url = if unsafe { wv.Source(&mut src_pw) }.is_ok() {
-                        take_pwstr(src_pw)
-                    } else {
-                        String::new()
-                    };
-                    let page_host = extract_host(&source_url);
+                    let (source_url, page_host) = cached_src_res
+                        .read()
+                        .map(|g| (g.0.clone(), g.1.clone()))
+                        .unwrap_or_default();
 
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                     unsafe {
@@ -1251,6 +1274,246 @@ pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
                 let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SavedSessionCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub is_http_only: bool,
+    pub is_secure: bool,
+    pub same_site: i32,
+}
+
+pub fn session_cookies_path() -> std::path::PathBuf {
+    crate::gestures::default_config_dir().join("session_cookies.bin")
+}
+
+/// Restores DPAPI-encrypted session cookies (such as YouTube's `wide=1` Theater mode cookie)
+/// before saved tabs start navigating.
+pub fn restore_session_cookies(webview: &ICoreWebView2) {
+    let path = session_cookies_path();
+    let Ok(blob) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(plain) = crate::vault::dpapi_unprotect(&blob) else {
+        return;
+    };
+    let Ok(cookies) = serde_json::from_slice::<Vec<SavedSessionCookie>>(&plain) else {
+        return;
+    };
+    let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cm) = (unsafe { wv2.CookieManager() }) else {
+        return;
+    };
+    for c in cookies {
+        if c.name.is_empty() || c.domain.is_empty() {
+            continue;
+        }
+        unsafe {
+            let name = HSTRING::from(c.name);
+            let value = HSTRING::from(c.value);
+            let domain = HSTRING::from(c.domain);
+            let path_h = HSTRING::from(if c.path.is_empty() { "/" } else { &c.path });
+            if let Ok(cookie) = cm.CreateCookie(&name, &value, &domain, &path_h) {
+                let _ = cookie.SetIsHttpOnly(c.is_http_only);
+                let _ = cookie.SetIsSecure(c.is_secure);
+                let _ = cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND(c.same_site));
+                let _ = cm.AddOrUpdateCookie(&cookie);
+            }
+        }
+    }
+}
+
+/// Snapshots all current session cookies (no expiry) asynchronously and saves them encrypted
+/// with Windows DPAPI so they persist across restarts.
+pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
+    let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cm) = (unsafe { wv2.CookieManager() }) else {
+        return;
+    };
+    let handler = GetCookiesCompletedHandler::create(Box::new(|res, list_opt| {
+        if res.is_err() {
+            return Ok(());
+        }
+        let Some(list) = list_opt else {
+            return Ok(());
+        };
+        let mut count = 0u32;
+        if unsafe { list.Count(&mut count) }.is_err() {
+            return Ok(());
+        }
+        let mut saved: Vec<SavedSessionCookie> = Vec::new();
+        for i in 0..count {
+            let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else {
+                continue;
+            };
+            let mut is_sess = windows_core::BOOL(0);
+            if unsafe { cookie.IsSession(&mut is_sess) }.is_err() || !is_sess.as_bool() {
+                continue;
+            }
+            let mut name_pw = windows_core::PWSTR::null();
+            let mut val_pw = windows_core::PWSTR::null();
+            let mut dom_pw = windows_core::PWSTR::null();
+            let mut path_pw = windows_core::PWSTR::null();
+            let mut http_only = windows_core::BOOL(0);
+            let mut secure = windows_core::BOOL(0);
+            let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND(0);
+
+            unsafe {
+                if cookie.Name(&mut name_pw).is_err()
+                    || cookie.Value(&mut val_pw).is_err()
+                    || cookie.Domain(&mut dom_pw).is_err()
+                    || cookie.Path(&mut path_pw).is_err()
+                {
+                    continue;
+                }
+                let _ = cookie.IsHttpOnly(&mut http_only);
+                let _ = cookie.IsSecure(&mut secure);
+                let _ = cookie.SameSite(&mut same_site);
+            }
+            let name = take_pwstr(name_pw);
+            let value = take_pwstr(val_pw);
+            let domain = take_pwstr(dom_pw);
+            let path = take_pwstr(path_pw);
+            saved.push(SavedSessionCookie {
+                name,
+                value,
+                domain,
+                path,
+                is_http_only: http_only.as_bool(),
+                is_secure: secure.as_bool(),
+                same_site: same_site.0,
+            });
+        }
+
+        std::thread::spawn(move || {
+            if let Ok(json) = serde_json::to_vec(&saved) {
+                if let Ok(blob) = crate::vault::dpapi_protect(&json) {
+                    let target = session_cookies_path();
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let tmp = target.with_extension("bin.tmp");
+                    if std::fs::write(&tmp, blob).is_ok() {
+                        let _ = std::fs::rename(&tmp, &target);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }));
+    unsafe {
+        let _ = cm.GetCookies(PCWSTR::null(), &handler);
+    }
+}
+
+const VIDEO_RESUME_JS: &str = r#"(() => {
+  if (window.__edgeyVideoResumeInstalled) return;
+  window.__edgeyVideoResumeInstalled = true;
+  let lastUrl = '';
+  let lastSentSec = -1;
+
+  function isAdPlaying() {
+    const p = document.querySelector('.html5-video-player');
+    return !!(p && p.classList.contains('ad-showing'));
+  }
+
+  function findMainVideo() {
+    const vids = document.querySelectorAll('video');
+    let best = null;
+    let bestArea = 0;
+    for (const v of vids) {
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = v;
+      }
+    }
+    return best || vids[0] || null;
+  }
+
+  function report(force) {
+    try {
+      if (!window.chrome || !window.chrome.webview) return;
+      if (isAdPlaying()) return;
+      const v = findMainVideo();
+      if (!v) return;
+      const dur = v.duration;
+      if (!isFinite(dur) || dur < 30) return;
+      const t = Math.floor(v.currentTime || 0);
+      const url = location.href;
+      if (url !== lastUrl) {
+        lastUrl = url;
+        lastSentSec = -1;
+      }
+      if (!force && !v.ended && lastSentSec >= 0 && Math.abs(t - lastSentSec) < 3) return;
+      lastSentSec = t;
+      window.chrome.webview.postMessage(JSON.stringify({
+        type: 'video_progress',
+        url,
+        time: t,
+        duration: Math.floor(dur),
+        ended: !!v.ended
+      }));
+    } catch (_) {}
+  }
+
+  function bindEvents(v) {
+    if (!v || v.__edgeyResumeBound) return;
+    v.__edgeyResumeBound = true;
+    v.addEventListener('pause', () => report(true));
+    v.addEventListener('seeked', () => report(true));
+    v.addEventListener('ended', () => report(true));
+  }
+
+  setInterval(() => {
+    const v = findMainVideo();
+    if (v) {
+      bindEvents(v);
+      if (!v.paused && !v.ended) report(false);
+    }
+  }, 4000);
+
+  window.addEventListener('pagehide', () => report(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') report(true);
+  });
+})();"#;
+
+pub fn apply_video_resume(webview: &ICoreWebView2, target_secs: i64) {
+    if target_secs < 5 {
+        return;
+    }
+    let script = format!(
+        r#"(() => {{
+  const target = {target_secs};
+  const startedAt = Date.now();
+  const timer = setInterval(() => {{
+    if (Date.now() - startedAt > 8000) {{ clearInterval(timer); return; }}
+    const p = document.querySelector('.html5-video-player');
+    if (p && p.classList.contains('ad-showing')) return;
+    const v = document.querySelector('video');
+    if (!v || v.readyState < 1) return;
+    if (!isFinite(v.duration) || v.duration <= target + 5) return;
+    if (v.currentTime < 4) {{
+      try {{ v.currentTime = target; }} catch (_) {{}}
+    }}
+    clearInterval(timer);
+  }}, 250);
+}})();"#
+    );
+    unsafe {
+        let h = HSTRING::from(script);
+        let _ = webview.ExecuteScript(&h, None);
     }
 }
 

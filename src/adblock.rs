@@ -501,4 +501,43 @@ mod tests {
         assert!(svc.list_zapper_rules().is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn allows_youtube_watchtime_and_playback_stats() {
+        let svc = AdblockService::new(None);
+        assert!(!svc.should_block(
+            "https://www.youtube.com/api/stats/watchtime?docid=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "xhr",
+            "www.youtube.com",
+        ));
+        assert!(!svc.should_block(
+            "https://www.youtube.com/api/stats/playback?docid=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "xhr",
+            "www.youtube.com",
+        ));
+
+        // Verify allowlist overrides an EasyPrivacy-style block rule.
+        let mut fs = FilterSet::new(false);
+        fs.add_filter_list("||youtube.com/api/stats/^".to_string(), ParseOptions::default());
+        fs.add_filter_list(DEFAULT_FILTERS.to_string(), ParseOptions::default());
+        let engine = Engine::new_with_filter_set(fs);
+        let req_wt = Request::new(
+            "https://www.youtube.com/api/stats/watchtime?docid=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "xhr",
+            "GET",
+        )
+        .unwrap();
+        let req_pb = Request::new(
+            "https://www.youtube.com/api/stats/playback?docid=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "xhr",
+            "GET",
+        )
+        .unwrap();
+        assert!(!engine.check_network_request(&req_wt).should_block());
+        assert!(!engine.check_network_request(&req_pb).should_block());
+    }
 }

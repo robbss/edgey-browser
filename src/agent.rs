@@ -209,11 +209,14 @@ where
                 s
             }
             Err(_) => {
-                // Another primary Edgey window already owns this pipe name, or fatal error.
-                if first {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Another Edgey window currently owns the pipe; retry so we automatically
+                // take over if that window closes.
+                let delay = if first {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(100)
+                };
+                tokio::time::sleep(delay).await;
                 continue;
             }
         };
@@ -501,7 +504,7 @@ async fn connect_pipe_with_autolaunch(pipe_name: &str, allow_launch: bool) -> Re
                     return Err("Timed out waiting for Edgey agent pipe (busy).".to_string());
                 }
                 if err.kind() == std::io::ErrorKind::NotFound {
-                    if allow_launch && !launched {
+                    if allow_launch && !launched && !crate::window::has_running_normal_edgey_window() {
                         launched = true;
                         if let Ok(exe) = std::env::current_exe() {
                             let _ = Command::new(exe)
@@ -1298,6 +1301,68 @@ mod tests {
             assert!(resp.ok);
             assert_eq!(resp.result.get("echo").and_then(|v| v.as_str()), Some("list_workspaces"));
             server_task.abort();
+        });
+    }
+
+    #[test]
+    fn named_pipe_failover_takes_over_when_primary_exits() {
+        let pipe = format!(r"\\.\pipe\edgey-agent-failover-{}", std::process::id());
+        let pipe_s1 = pipe.clone();
+        let pipe_s2 = pipe.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async move {
+            let s1 = tokio::spawn(run_pipe_server_loop(
+                pipe_s1,
+                |rpc| rpc.reply_ok(json!({ "owner": 1 })),
+                |_| {},
+            ));
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Secondary server starts while s1 owns the pipe and waits for failover.
+            let s2 = tokio::spawn(run_pipe_server_loop(
+                pipe_s2,
+                |rpc| rpc.reply_ok(json!({ "owner": 2 })),
+                |_| {},
+            ));
+            tokio::time::sleep(Duration::from_millis(120)).await;
+
+            // Confirm s1 owns the pipe first.
+            let mut c1 = Some(connect_pipe_with_autolaunch(&pipe, false).await.unwrap());
+            let r1 = send_pipe_request_with_retry(
+                &mut c1,
+                &PipeRequest {
+                    id: 1,
+                    method: "ping".into(),
+                    params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(r1.result.get("owner").and_then(|v| v.as_i64()), Some(1));
+            drop(c1);
+
+            // Kill primary server and confirm secondary takes over cleanly.
+            s1.abort();
+            tokio::time::sleep(Duration::from_millis(750)).await;
+
+            let mut c2 = Some(connect_pipe_with_autolaunch(&pipe, false).await.unwrap());
+            let r2 = send_pipe_request_with_retry(
+                &mut c2,
+                &PipeRequest {
+                    id: 2,
+                    method: "ping".into(),
+                    params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(r2.result.get("owner").and_then(|v| v.as_i64()), Some(2));
+            s2.abort();
         });
     }
 }

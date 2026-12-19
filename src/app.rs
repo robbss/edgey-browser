@@ -47,8 +47,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, IsZoomed, PostMessageW, SendMessageW, SetForegroundWindow, ShowWindow,
-    HTCAPTION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_NCLBUTTONDOWN,
+    GetClientRect, GetForegroundWindow, IsZoomed, PostMessageW, SendMessageW, SetForegroundWindow,
+    ShowWindow, HTCAPTION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_NCLBUTTONDOWN,
 };
 
 pub const WM_APP_DISPATCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
@@ -639,6 +639,12 @@ pub enum AppEvent {
         is_fullscreen: bool,
     },
     ToggleBrowserFullscreen,
+    VideoProgress {
+        url: String,
+        time_secs: i64,
+        duration_secs: i64,
+        ended: bool,
+    },
 }
 
 pub struct Tab {
@@ -985,6 +991,9 @@ struct RawContentMessage {
     agent_allow_file_urls: Option<bool>,
     #[serde(rename = "tabId")]
     tab_id: Option<u64>,
+    time: Option<i64>,
+    duration: Option<i64>,
+    ended: Option<bool>,
 }
 
 pub struct AppState {
@@ -1035,6 +1044,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub storage: Storage,
     pub update_status: crate::updater::UpdateStatus,
+    pub last_update_check: Instant,
     pub vault: VaultService,
     pub search_keywords: Vec<SearchKeyword>,
     pub gestures: GestureConfig,
@@ -1049,6 +1059,9 @@ pub struct AppState {
     pub html_fullscreen_tab_id: Option<u64>,
     pub browser_fullscreen: bool,
     pub pre_fullscreen_state: Option<crate::window::SavedFullscreenState>,
+    pub last_blocked_chrome_push: Instant,
+    pub blocked_chrome_dirty: bool,
+    pub last_cookie_snapshot: Instant,
 }
 
 pub enum BgEvent {
@@ -1193,6 +1206,28 @@ pub fn is_active_tab_pdf() -> bool {
         base.to_ascii_lowercase().ends_with(".pdf")
     })
     .unwrap_or(false)
+}
+
+fn update_pdf_mouse_hook(state_rc: &Rc<RefCell<AppState>>) {
+    let want = state_rc
+        .try_borrow()
+        .ok()
+        .map(|st| {
+            let is_fg = unsafe { GetForegroundWindow() } == st.hwnd;
+            if !is_fg {
+                return false;
+            }
+            st.tabs
+                .iter()
+                .find(|t| t.id == st.active_tab_id)
+                .map(|t| {
+                    let base = t.url.split(['?', '#']).next().unwrap_or("");
+                    base.to_ascii_lowercase().ends_with(".pdf")
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    crate::window::sync_pdf_mouse_hook(want);
 }
 
 pub fn start_webview_init(state_rc: &Rc<RefCell<AppState>>) {
@@ -2100,6 +2135,16 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
             }
         }
         "speed_dial_ready" => enqueue_event(AppEvent::SpeedDialReady(tab_id)),
+        "video_progress" => {
+            if let (Some(url), Some(time_secs)) = (msg.url, msg.time) {
+                enqueue_event(AppEvent::VideoProgress {
+                    url,
+                    time_secs,
+                    duration_secs: msg.duration.unwrap_or(0),
+                    ended: msg.ended.unwrap_or(false),
+                });
+            }
+        }
         "speed_dial_add" => {
             if let Some(url) = msg.url {
                 enqueue_event(AppEvent::SpeedDialAdd {
@@ -2401,17 +2446,34 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
 
             layout_webviews(state_rc);
+            {
+                let (is_private, chrome_wv) = {
+                    let st = state_rc.borrow();
+                    (st.is_private, st.chrome_webview.clone())
+                };
+                if !is_private {
+                    if let Some(wv) = chrome_wv {
+                        crate::webview::restore_session_cookies(&wv);
+                    }
+                }
+            }
             ensure_tab_loaded(state_rc, active_to_load);
             if let Some(magnet) = pending_magnet {
                 handle_event(state_rc, AppEvent::AddTorrentSource(magnet));
             }
             save_session_now(state_rc);
-            let should_check = {
+            let (is_private, should_check) = {
                 let st = state_rc.borrow();
-                !st.is_private && crate::window::count_other_normal_edgey_windows(st.hwnd) == 0
+                (
+                    st.is_private,
+                    !st.is_private && crate::window::is_primary_normal_edgey_window(st.hwnd),
+                )
             };
-            if should_check {
+            if !is_private {
                 crate::agent::start_agent_pipe_server();
+            }
+            if should_check {
+                state_rc.borrow_mut().last_update_check = Instant::now();
                 crate::updater::check_for_updates_async(false, 4);
                 let last_fx = state_rc
                     .borrow()
@@ -2503,6 +2565,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 id
             };
             ensure_tab_loaded(state_rc, tab_id);
+            if activate {
+                update_pdf_mouse_hook(state_rc);
+            }
             push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
             save_session_now(state_rc);
@@ -2650,6 +2715,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 ensure_tab_loaded(state_rc, id);
             }
             sync_fullscreen_state(state_rc);
+            update_pdf_mouse_hook(state_rc);
             if need_switch_load.is_some() {
                 focus_active_webview(state_rc);
             }
@@ -2710,6 +2776,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
                 ensure_tab_loaded(state_rc, tab_id);
                 sync_fullscreen_state(state_rc);
+                update_pdf_mouse_hook(state_rc);
                 focus_active_webview(state_rc);
                 push_chrome_state(state_rc);
                 push_sidebar_state(state_rc);
@@ -3962,6 +4029,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         cleared = true;
                     }
                 }
+                if st.blocked_chrome_dirty {
+                    st.blocked_chrome_dirty = false;
+                    st.last_blocked_chrome_push = Instant::now();
+                    cleared = true;
+                }
                 (out, cleared)
             };
             expire_agent_waits(state_rc);
@@ -4031,7 +4103,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- Maintenance ---
         AppEvent::MaintenanceTick => {
-            let (vault_locked_now, any_tab_changed) = {
+            let (vault_locked_now, any_tab_changed, run_update_check) = {
                 let mut st = state_rc.borrow_mut();
                 let auto_lock = st.config.vault_auto_lock_minutes;
                 let locked_now = st.vault.check_auto_lock(auto_lock);
@@ -4071,8 +4143,21 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         }
                     }
                 }
-                (locked_now, changed)
+                let do_update = !st.is_private
+                    && crate::window::is_primary_normal_edgey_window(st.hwnd)
+                    && crate::updater::should_run_periodic_check(
+                        &st.update_status,
+                        st.last_update_check.elapsed().as_secs(),
+                    );
+                if do_update {
+                    st.last_update_check = Instant::now();
+                }
+                (locked_now, changed, do_update)
             };
+            if run_update_check {
+                crate::updater::check_for_updates_async(false, 0);
+            }
+            maybe_snapshot_session_cookies(state_rc, 25);
             if vault_locked_now {
                 push_sidebar_state(state_rc);
             }
@@ -4539,6 +4624,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 hide_overlay_without_focus(state_rc);
             }
             blur_chrome_omnibox(state_rc);
+            maybe_snapshot_session_cookies(state_rc, 8);
         }
 
         AppEvent::SpeedDialReady(tab_id) => {
@@ -4757,6 +4843,16 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             resolve_pending_agent_tab_waits(state_rc, tab_id, true);
             resolve_pending_agent_nav_waits(state_rc, tab_id);
+            {
+                let mut st = state_rc.borrow_mut();
+                st.blocked_chrome_dirty = false;
+                st.last_blocked_chrome_push = Instant::now();
+            }
+            update_pdf_mouse_hook(state_rc);
+            if success {
+                maybe_apply_video_resume(state_rc, tab_id);
+            }
+            maybe_snapshot_session_cookies(state_rc, 15);
             push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
             save_session_now(state_rc);
@@ -4778,6 +4874,8 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     tab.can_go_forward = can_go_forward;
                 }
             }
+            update_pdf_mouse_hook(state_rc);
+            maybe_apply_video_resume(state_rc, tab_id);
             push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
             save_session_now(state_rc);
@@ -4850,13 +4948,28 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::TabBlockedRequest { tab_id } => {
-            {
+            let should_push = {
                 let mut st = state_rc.borrow_mut();
+                let is_active = st.active_tab_id == tab_id;
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.blocked_count = tab.blocked_count.saturating_add(1);
                 }
+                if is_active {
+                    if st.last_blocked_chrome_push.elapsed().as_millis() >= 250 {
+                        st.last_blocked_chrome_push = Instant::now();
+                        st.blocked_chrome_dirty = false;
+                        true
+                    } else {
+                        st.blocked_chrome_dirty = true;
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_push {
+                push_chrome_state(state_rc);
             }
-            push_chrome_state(state_rc);
         }
 
         AppEvent::Gesture {
@@ -5222,6 +5335,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         },
 
         AppEvent::CheckForUpdates { manual } => {
+            state_rc.borrow_mut().last_update_check = Instant::now();
             crate::updater::check_for_updates_async(manual, 0);
         }
 
@@ -5441,6 +5555,28 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             }
             sync_fullscreen_state(state_rc);
+        }
+
+        AppEvent::VideoProgress {
+            url,
+            time_secs,
+            duration_secs,
+            ended,
+        } => {
+            let st = state_rc.borrow();
+            if st.is_private {
+                return;
+            }
+            if let Some(key) = crate::storage::normalize_video_key(&url) {
+                if ended
+                    || time_secs < 5
+                    || (duration_secs > 30 && duration_secs - time_secs <= 10)
+                {
+                    st.storage.delete_video_resume(&key);
+                } else {
+                    st.storage.upsert_video_resume(&key, time_secs);
+                }
+            }
         }
     }
 }
@@ -6635,6 +6771,7 @@ fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
     };
     ensure_tab_loaded(state_rc, next_tab_id);
     sync_fullscreen_state(state_rc);
+    update_pdf_mouse_hook(state_rc);
     focus_active_webview(state_rc);
     push_chrome_state(state_rc);
     push_sidebar_state(state_rc);
@@ -8788,6 +8925,52 @@ fn show_agent_pill_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32
         (dtos, actions)
     };
     show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn maybe_snapshot_session_cookies(state_rc: &Rc<RefCell<AppState>>, min_interval_secs: u64) {
+    let target = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        if st.is_private || st.last_cookie_snapshot.elapsed().as_secs() < min_interval_secs {
+            return;
+        }
+        st.last_cookie_snapshot = Instant::now();
+        st.chrome_webview.clone()
+    };
+    if let Some(wv) = target {
+        crate::webview::snapshot_session_cookies_async(&wv);
+    }
+}
+
+fn maybe_apply_video_resume(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let resume = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        if st.is_private {
+            return;
+        }
+        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if crate::storage::url_has_explicit_timestamp(&tab.url) {
+            return;
+        }
+        let Some(key) = crate::storage::normalize_video_key(&tab.url) else {
+            return;
+        };
+        let Some(secs) = st.storage.get_video_resume(&key) else {
+            return;
+        };
+        if secs < 5 {
+            return;
+        }
+        tab.webview.clone().map(|wv| (wv, secs))
+    };
+    if let Some((wv, secs)) = resume {
+        crate::webview::apply_video_resume(&wv, secs);
+    }
 }
 
 fn sync_fullscreen_state(state_rc: &Rc<RefCell<AppState>>) {
