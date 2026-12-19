@@ -334,12 +334,18 @@
       height: 26px;
       margin: 0 0 3px 3px;
     }
-    .sidebar-btn {
-      width: 28px;
-      height: 26px;
-      margin: 0 3px 3px 0;
+    .brand-btn {
+      width: 30px;
+      height: 28px;
+      margin: 0 3px 2px 0;
+      border-radius: 5px;
+      color: #e2e8f0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
-    .sidebar-btn.active {
+    .brand-btn:hover {
       background: rgba(255, 255, 255, 0.08);
       color: #f8fafc;
     }
@@ -471,6 +477,7 @@
       max-width: 0;
       overflow: hidden;
       white-space: nowrap;
+      text-overflow: ellipsis;
       transition:
         opacity var(--dur-med) var(--ease-out),
         transform var(--dur-med) var(--ease-out),
@@ -479,7 +486,7 @@
     .omni-toast.show {
       opacity: 1;
       transform: none;
-      max-width: 240px;
+      max-width: 320px;
     }
 
     /* Adblock Shield Button (ONLY item on toolbar right) */
@@ -694,10 +701,10 @@
 <body>
   <div class="tab-strip">
     <div class="tabs-area" id="tabsArea">
-      <button class="chrome-btn sidebar-btn" id="sidebarToggleBtn" title="Toggle Sidebar (Ctrl+B)">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
-          <line x1="9" y1="4" x2="9" y2="20"></line>
+      <button class="chrome-btn brand-btn" id="brandMenuBtn" title="Edgey Menu">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+          <path d="M5 4.5L19.5 4.5L17 8.5H9.2L7.7 10.7H15.5L13.3 14.3H6.8L8.4 16.5H17.5L15 20.5H5L2.5 12.5L5 4.5Z" fill="currentColor" opacity="0.92"/>
+          <path d="M19.5 4.5L21.5 12.5L15 20.5L17.5 16.5L18.2 12.5L17 8.5L19.5 4.5Z" fill="currentColor" opacity="0.45"/>
         </svg>
       </button>
       <button class="ws-pill" id="wsPillBtn" title="Workspaces (Ctrl+Alt+1..9)">
@@ -722,7 +729,7 @@
       <span id="agentPillText">Agent</span>
     </button>
 
-    <button class="dl-pill" id="dlPillBtn" title="Open Downloads &amp; Torrents">
+    <button class="dl-pill" id="dlPillBtn" title="Open Downloads (Ctrl+J)">
       <span id="dlPillText">Downloading…</span>
     </button>
 
@@ -1030,7 +1037,6 @@
         currentState = state;
         applyMotionMode(state.motionMode || "full");
         const active = state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0];
-        $("sidebarToggleBtn").classList.toggle("active", !!state.sidebarOpen);
         $("privateBadge").classList.toggle("show", !!state.isPrivate);
         if (Array.isArray(state.workspaces)) {
           const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
@@ -1263,18 +1269,20 @@
         toastTimer = setTimeout(() => {
           el.classList.remove("show");
           toastTimer = null;
-        }, 1500);
+        }, 2600);
       }
 
-      function focusOmnibox() {
+      function focusOmnibox(preserveIfFocused = false) {
+        const input = $("omniInput");
+        if (preserveIfFocused && isOmniboxFocused && document.activeElement === input) {
+          return;
+        }
         isOmniboxFocused = true;
         $("omnibox").classList.add("focused");
-        const input = $("omniInput");
         const active = currentState.tabs.find((t) => t.id === currentState.activeTabId);
         input.value = active && active.url !== "edgey://newtab" ? active.url : "";
         input.focus();
         input.select();
-        sendOmniboxQuery(false);
       }
 
       function collapseOmniboxLocal() {
@@ -1295,7 +1303,10 @@
       }
 
       // Wire events
-      $("sidebarToggleBtn").addEventListener("click", () => send({ type: "toggle_sidebar" }));
+      $("brandMenuBtn").addEventListener("click", () => {
+        const r = $("brandMenuBtn").getBoundingClientRect();
+        send({ type: "open_brand_menu", x: r.left, y: r.bottom + 4 });
+      });
       $("newTabBtn").addEventListener("click", () => send({ type: "new_tab" }));
       function pulseClass(el, cls) {
         el.classList.remove(cls);
@@ -1350,6 +1361,10 @@
       $("omniInput").addEventListener("input", (e) => {
         if (!isOmniboxFocused) return;
         const input = $("omniInput");
+        if (input.value.trim().length === 0) {
+          send({ type: "hide_overlay" });
+          return;
+        }
         const isInsert =
           e.inputType === "insertText" || e.inputType === "insertCompositionText";
         const atEnd =
@@ -1394,7 +1409,9 @@
           if (msg.type === "state") {
             render(msg);
           } else if (msg.type === "focus_omnibox") {
-            focusOmnibox();
+            focusOmnibox(false);
+          } else if (msg.type === "focus_omnibox_if_idle") {
+            focusOmnibox(true);
           } else if (msg.type === "blur_omnibox") {
             collapseOmniboxLocal();
           } else if (msg.type === "omnibox_autocomplete") {

@@ -2,8 +2,7 @@ use crate::adblock::AdblockService;
 use crate::app::{
     drain_events, enqueue_event, focus_active_webview, hide_overlay_without_focus,
     install_app_state, is_active_tab_pdf, layout_webviews, push_chrome_state, start_webview_init,
-    with_app_state, AppEvent, AppState, GestureContextPayload, OverlayMode, SidebarPanel,
-    WM_APP_DISPATCH,
+    with_app_state, AppEvent, AppState, GestureContextPayload, OverlayMode, WM_APP_DISPATCH,
 };
 use crate::config::{default_config_path, Config};
 use crate::gestures::{default_config_dir, default_gestures_path, GestureConfig};
@@ -473,11 +472,6 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         chrome_controller: None,
         chrome_webview: None,
         chrome_ui_loaded: false,
-        sidebar_controller: None,
-        sidebar_webview: None,
-        sidebar_open: false,
-        sidebar_panel: SidebarPanel::Bookmarks,
-        sidebar_query: String::new(),
         overlay_hwnd,
         overlay_controller: None,
         overlay_webview: None,
@@ -501,6 +495,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         downloads: Vec::new(),
         download_ops: std::collections::HashMap::new(),
         torrents: Vec::new(),
+        recorded_torrent_history: std::collections::HashMap::new(),
         next_download_id: 1,
         initial_url,
         open_initial_url_after_restore: has_explicit_url,

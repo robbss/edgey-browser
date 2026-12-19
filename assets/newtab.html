@@ -70,40 +70,6 @@
       font-size: 12px;
       color: #7c8596;
     }
-    .search-form {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      height: 40px;
-      padding: 0 14px;
-      border-radius: 6px;
-      background: #161922;
-      border: 1px solid rgba(255, 255, 255, 0.09);
-      transition: border-color 120ms ease;
-    }
-    .search-form:focus-within {
-      border-color: #cbd5e1;
-    }
-    .search-form input {
-      flex: 1;
-      border: 0;
-      outline: none;
-      background: transparent;
-      color: #f8fafc;
-      font-family: inherit;
-      font-size: 14px;
-    }
-    .search-form input::placeholder {
-      color: #7c8596;
-    }
-    .engine-badge {
-      font-family: "Cascadia Mono", Consolas, monospace;
-      font-size: 12px;
-      padding: 2px 8px;
-      border-radius: 4px;
-      color: #94a3b8;
-      background: rgba(255, 255, 255, 0.05);
-    }
     .grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -450,15 +416,6 @@
       <div class="header">
         <h1>Edgey</h1>
       </div>
-
-      <form class="search-form" id="searchForm">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round">
-          <circle cx="11" cy="11" r="7"></circle>
-          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-        </svg>
-        <input id="searchInput" type="text" placeholder="Search or enter address…" autocomplete="off" spellcheck="false" autofocus />
-        <span class="engine-badge">Google</span>
-      </form>
 
       <div class="grid" id="grid"></div>
 
@@ -850,15 +807,6 @@
         hasAnimatedOnce = true;
         knownTileIds = new Set(tiles.map((t) => t.id));
       }
-
-      document.getElementById("searchForm").addEventListener("submit", (e) => {
-        e.preventDefault();
-        const input = document.getElementById("searchInput").value.trim();
-        if (!input) return;
-        if (!send({ type: "navigate_input", input })) {
-          window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(input);
-        }
-      });
 
       addTitle.addEventListener("input", renderSuggestions);
       addUrl.addEventListener("input", renderSuggestions);

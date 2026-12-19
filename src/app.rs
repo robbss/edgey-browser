@@ -8,26 +8,26 @@ use crate::importer::{
 use crate::omnibox::{
     eval_calculator, extract_host, find_inline_autocomplete, fuzzy_score, google_search_url,
     is_direct_url, match_keyword_preview, resolve_input_with_keywords, strip_tracking_params,
-    substring_score, NEWTAB_URL, SETTINGS_URL,
+    substring_score, is_internal_url, BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, NEWTAB_URL,
+    PASSWORDS_URL, SETTINGS_URL,
 };
 use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
 use crate::storage::{
-    derive_badge, BookmarkEntry, HistoryEntry, NoteEntry, SearchKeyword, SitePref, SpeedDialTile,
-    Storage, TabGroup, WindowPlacement, WorkspaceEntry,
+    derive_badge, BookmarkEntry, HistoryEntry, SearchKeyword, SitePref, SpeedDialTile, Storage,
+    TabGroup, WindowPlacement, WorkspaceEntry,
 };
 use crate::vault::{
     generate_password, normalize_origin, origins_match_site, request_windows_hello_async,
     VaultService,
 };
 use crate::webview::{
-    cancel_download_op, capture_screenshot, clear_origin_site_data, clip_active_selection,
-    create_chrome_webview, create_overlay_webview, create_sidebar_webview, create_tab_webview,
-    create_webview_environment, encode_base64, execute_autofill, execute_find_in_page,
-    inject_auto_dark, inject_user_css, pause_download_op, post_json_to_webview,
-    resume_download_op, resume_tab_webview, set_controller_bounds, set_controller_muted,
-    set_controller_visible, set_controller_zoom, set_mobile_user_agent, set_script_enabled,
-    show_https_interstitial, start_element_zapper, suspend_tab_webview, toggle_reader_mode,
-    webview_go_back, webview_go_forward, webview_reload, webview_stop,
+    cancel_download_op, capture_screenshot, clear_origin_site_data, create_chrome_webview,
+    create_overlay_webview, create_tab_webview, create_webview_environment, encode_base64,
+    execute_autofill, execute_find_in_page, inject_auto_dark, inject_user_css, pause_download_op,
+    post_json_to_webview, resume_download_op, resume_tab_webview, set_controller_bounds,
+    set_controller_muted, set_controller_visible, set_controller_zoom, set_mobile_user_agent,
+    set_script_enabled, show_https_interstitial, start_element_zapper, suspend_tab_webview,
+    toggle_reader_mode, webview_go_back, webview_go_forward, webview_reload, webview_stop,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_DISPATCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const CHROME_HEIGHT_DIP: f32 = 70.0;
-pub const SIDEBAR_WIDTH_DIP: f32 = 276.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabSleepState {
@@ -68,37 +67,6 @@ impl TabSleepState {
             TabSleepState::Active => "active",
             TabSleepState::SoftSleeping => "soft",
             TabSleepState::DeepDiscarded => "deep",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarPanel {
-    Bookmarks,
-    History,
-    Downloads,
-    Vault,
-    Notes,
-}
-
-impl SidebarPanel {
-    fn as_str(self) -> &'static str {
-        match self {
-            SidebarPanel::Bookmarks => "bookmarks",
-            SidebarPanel::History => "history",
-            SidebarPanel::Downloads => "downloads",
-            SidebarPanel::Vault => "vault",
-            SidebarPanel::Notes => "notes",
-        }
-    }
-
-    fn from_str(s: &str) -> Self {
-        match s {
-            "history" => SidebarPanel::History,
-            "downloads" => SidebarPanel::Downloads,
-            "vault" => SidebarPanel::Vault,
-            "notes" => SidebarPanel::Notes,
-            _ => SidebarPanel::Bookmarks,
         }
     }
 }
@@ -136,8 +104,10 @@ pub struct PendingLogin {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadItem {
     pub id: u64,
+    pub history_id: Option<i64>,
     pub filename: String,
     pub path: String,
+    pub source_url: String,
     pub received_bytes: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
@@ -147,6 +117,12 @@ pub struct DownloadItem {
     pub peers: usize,
     pub can_pause: bool,
     pub can_resume: bool,
+    pub is_live: bool,
+    pub started_at: i64,
+    #[serde(skip)]
+    pub last_speed_bytes: u64,
+    #[serde(skip)]
+    pub last_speed_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,7 +144,10 @@ pub enum OverlayAction {
     ReopenClosedTab,
     ToggleBookmark,
     ToggleShield,
-    ToggleSidebar,
+    OpenHistory,
+    OpenBookmarks,
+    OpenPasswords,
+    OpenPalette,
     TogglePinActive,
     OpenSettings,
     OpenFind,
@@ -205,10 +184,7 @@ pub enum OverlayAction {
         full_page: bool,
         save_to_file: bool,
     },
-    ClipSelectionToScratchpad,
-    CheckForUpdates,
     ApplyUpdateAndRestart,
-    OpenScratchpad,
     // #5 Tab Groups
     PromptNewTabGroup(u64),
     PromptRenameTabGroup(i64),
@@ -231,6 +207,7 @@ pub enum OverlayAction {
     ToggleShareTabWithAgent(u64),
     ToggleAgentPaused,
     RevokeAllAgentTabs,
+    CheckForUpdates,
     OpenAgentSettings,
 }
 
@@ -247,7 +224,6 @@ pub enum AppEvent {
     EnvironmentReady(ICoreWebView2Environment),
     ChromeReady(ICoreWebView2Controller, ICoreWebView2),
     ChromeUiLoaded,
-    SidebarReady(ICoreWebView2Controller, ICoreWebView2),
     OverlayReady(ICoreWebView2Controller, ICoreWebView2),
     TabReady {
         tab_id: u64,
@@ -282,8 +258,14 @@ pub enum AppEvent {
     ToggleShield,
     ToggleMute(u64),
     ToggleBookmark,
-    ToggleSidebar,
     OpenSettings,
+    OpenHistory,
+    OpenBookmarks,
+    OpenPasswords,
+    OpenBrandMenu {
+        x: f32,
+        y: f32,
+    },
     FocusOmnibox,
     OpenFind,
     FindQuery {
@@ -292,15 +274,18 @@ pub enum AppEvent {
     },
     ZoomDelta(f64),
     ZoomReset,
-    // Sidebar actions
-    SidebarLoaded,
-    SidebarSelectPanel(SidebarPanel),
-    SidebarSearch {
-        query: String,
+    // Internal pages actions
+    HistoryReady,
+    HistoryDeleteUrl(String),
+    HistoryClearAll,
+    BookmarksReady,
+    BookmarksUpsert {
+        url: String,
+        title: String,
+        folder: String,
     },
-    SidebarOpenUrl(String),
-    SidebarDeleteBookmark(String),
-    SidebarClearHistory,
+    BookmarksDeleteUrl(String),
+    PasswordsReady,
     SidebarRevealDownload(String),
     // Settings actions
     SettingsReady,
@@ -364,9 +349,17 @@ pub enum AppEvent {
     VaultFieldBlur,
     SaveLoginConfirm,
     // Downloads
+    OpenDownloads,
+    DownloadsReady,
+    DownloadsPauseAll,
+    DownloadsResumeAll,
+    DownloadsClearCompleted,
+    DownloadsRemoveHistory(i64),
+    DownloadsCopyLink(String),
     DownloadStarted {
         id: u64,
         path: String,
+        source_url: String,
         total_bytes: u64,
         mime: String,
         op: ICoreWebView2DownloadOperation,
@@ -382,6 +375,10 @@ pub enum AppEvent {
     DownloadCancel(u64),
     DownloadOpenFile(String),
     AddTorrentSource(String),
+    AddTorrentBytes {
+        filename: String,
+        bytes: Vec<u8>,
+    },
     TorrentPause(usize),
     TorrentResume(usize),
     TorrentRemove {
@@ -549,23 +546,10 @@ pub enum AppEvent {
         action: String,
         value: String,
     },
-    // M6: Scratchpad + Password Generator
-    NoteCreate {
-        title: String,
-        body: String,
-        source_url: String,
-    },
-    NoteUpdate {
-        id: i64,
-        title: String,
-        body: String,
-    },
-    NoteDelete(i64),
+    // M6: Password Generator
     VaultGeneratePassword {
         passphrase: bool,
     },
-    ClipSelectionRequest,
-    ClipSelectionResult(String),
     // M7: Zapper + Tracking Stripper + Site CSS/Data
     TrackingStrippedNavigate {
         tab_id: u64,
@@ -725,7 +709,6 @@ struct ChromeStateSnapshot {
     workspaces: Vec<WorkspaceSnapshot>,
     active_workspace_id: i64,
     maximized: bool,
-    sidebar_open: bool,
     is_private: bool,
     motion_mode: &'static str,
     update_version_ready: String,
@@ -736,26 +719,38 @@ struct ChromeStateSnapshot {
 }
 
 #[derive(Serialize)]
-struct VaultEntryDto {
+struct PasswordEntryDto {
     id: i64,
     origin: String,
     username: String,
+    password: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SidebarStateSnapshot {
+struct HistoryStatePayload {
     #[serde(rename = "type")]
     msg_type: &'static str,
-    panel: &'static str,
-    query: String,
-    bookmarks: Vec<BookmarkEntry>,
-    history: Vec<HistoryEntry>,
-    downloads: Vec<DownloadItem>,
-    vault_unlocked: bool,
-    vault_entries: Vec<VaultEntryDto>,
-    notes: Vec<NoteEntry>,
-    active_origin: String,
+    entries: Vec<HistoryEntry>,
+    motion_mode: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BookmarksStatePayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    entries: Vec<BookmarkEntry>,
+    motion_mode: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordsStatePayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    unlocked: bool,
+    entries: Vec<PasswordEntryDto>,
     motion_mode: &'static str,
 }
 
@@ -884,29 +879,6 @@ struct RawChromeMessage {
 }
 
 #[derive(Deserialize)]
-struct RawSidebarMessage {
-    #[serde(rename = "type")]
-    msg_type: String,
-    panel: Option<String>,
-    query: Option<String>,
-    url: Option<String>,
-    path: Option<String>,
-    origin: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-    title: Option<String>,
-    body: Option<String>,
-    passphrase: Option<bool>,
-    id: Option<i64>,
-    #[serde(rename = "dlId")]
-    dl_id: Option<u64>,
-    #[serde(rename = "torrentId")]
-    torrent_id: Option<usize>,
-    #[serde(rename = "deleteFiles")]
-    delete_files: Option<bool>,
-}
-
-#[derive(Deserialize)]
 struct RawOverlayMessage {
     #[serde(rename = "type")]
     msg_type: String,
@@ -995,6 +967,23 @@ struct RawContentMessage {
     time: Option<i64>,
     duration: Option<i64>,
     ended: Option<bool>,
+    // Downloads page messages
+    #[serde(rename = "dlId")]
+    dl_id: Option<u64>,
+    #[serde(rename = "torrentId")]
+    torrent_id: Option<usize>,
+    #[serde(rename = "historyId")]
+    history_id: Option<i64>,
+    path: Option<String>,
+    #[serde(rename = "dataBase64")]
+    data_base64: Option<String>,
+    filename: Option<String>,
+    #[serde(rename = "deleteFiles")]
+    delete_files: Option<bool>,
+    #[serde(rename = "newTab")]
+    new_tab: Option<bool>,
+    passphrase: Option<bool>,
+    origin: Option<String>,
 }
 
 pub struct AppState {
@@ -1008,11 +997,6 @@ pub struct AppState {
     pub chrome_controller: Option<ICoreWebView2Controller>,
     pub chrome_webview: Option<ICoreWebView2>,
     pub chrome_ui_loaded: bool,
-    pub sidebar_controller: Option<ICoreWebView2Controller>,
-    pub sidebar_webview: Option<ICoreWebView2>,
-    pub sidebar_open: bool,
-    pub sidebar_panel: SidebarPanel,
-    pub sidebar_query: String,
     pub overlay_hwnd: HWND,
     pub overlay_controller: Option<ICoreWebView2Controller>,
     pub overlay_webview: Option<ICoreWebView2>,
@@ -1036,6 +1020,7 @@ pub struct AppState {
     pub downloads: Vec<DownloadItem>,
     pub download_ops: std::collections::HashMap<u64, ICoreWebView2DownloadOperation>,
     pub torrents: Vec<crate::torrent::TorrentSnapshot>,
+    pub recorded_torrent_history: std::collections::HashMap<usize, i64>,
     pub next_download_id: u64,
     pub initial_url: String,
     pub open_initial_url_after_restore: bool,
@@ -1371,31 +1356,8 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
         }
     }
 
-    let sidebar_w = if !is_fs && st.sidebar_open {
-        ((SIDEBAR_WIDTH_DIP * scale).round() as i32).min(width / 2)
-    } else {
-        0
-    };
-
-    if let Some(ref sb) = st.sidebar_controller {
-        if !is_fs && st.sidebar_open {
-            set_controller_bounds(
-                sb,
-                RECT {
-                    left: 0,
-                    top: chrome_h,
-                    right: sidebar_w,
-                    bottom: height,
-                },
-            );
-            set_controller_visible(sb, true);
-        } else {
-            set_controller_visible(sb, false);
-        }
-    }
-
     let content_rect = RECT {
-        left: sidebar_w,
+        left: 0,
         top: chrome_h,
         right: width,
         bottom: height,
@@ -1522,7 +1484,6 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
             workspaces,
             active_workspace_id: st.active_workspace_id,
             maximized,
-            sidebar_open: st.sidebar_open,
             is_private: st.is_private,
             motion_mode: st.config.motion_mode.as_str(),
             update_version_ready,
@@ -1538,43 +1499,208 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
     post_json_to_webview(&chrome_wv, &payload);
 }
 
-fn push_sidebar_state(state_rc: &Rc<RefCell<AppState>>) {
-    let (sb_wv, payload) = {
+fn push_history_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, payload) = {
         let st = state_rc.borrow();
-        let Some(ref sb_wv) = st.sidebar_webview else {
+        let targets: Vec<ICoreWebView2> = st
+            .tabs
+            .iter()
+            .filter(|t| t.url == HISTORY_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        if targets.is_empty() {
             return;
-        };
-        let q = st.sidebar_query.trim();
-        let bookmarks = st.storage.search_bookmarks(q, 100);
-        let history = st.storage.search_history(q, 100);
-        let vault_unlocked = st.vault.is_unlocked();
-        let vault_entries = if vault_unlocked {
+        }
+        let entries = st.storage.search_history("", 500);
+        let json = serde_json::to_string(&HistoryStatePayload {
+            msg_type: "history_state",
+            entries,
+            motion_mode: st.config.motion_mode.as_str(),
+        })
+        .unwrap_or_default();
+        (targets, json)
+    };
+    for wv in targets {
+        post_json_to_webview(&wv, &payload);
+    }
+}
+
+fn push_bookmarks_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, payload) = {
+        let st = state_rc.borrow();
+        let targets: Vec<ICoreWebView2> = st
+            .tabs
+            .iter()
+            .filter(|t| t.url == BOOKMARKS_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let entries = st.storage.search_bookmarks("", 500);
+        let json = serde_json::to_string(&BookmarksStatePayload {
+            msg_type: "bookmarks_state",
+            entries,
+            motion_mode: st.config.motion_mode.as_str(),
+        })
+        .unwrap_or_default();
+        (targets, json)
+    };
+    for wv in targets {
+        post_json_to_webview(&wv, &payload);
+    }
+}
+
+fn push_passwords_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, payload) = {
+        let st = state_rc.borrow();
+        let targets: Vec<ICoreWebView2> = st
+            .tabs
+            .iter()
+            .filter(|t| t.url == PASSWORDS_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let unlocked = st.vault.is_unlocked();
+        let entries = if unlocked {
             st.storage
                 .list_vault_credentials()
                 .into_iter()
-                .map(|r| VaultEntryDto {
-                    id: r.id,
-                    origin: r.origin,
-                    username: r.username,
+                .map(|r| {
+                    let password = st
+                        .vault
+                        .decrypt_password(
+                            &r.origin,
+                            &r.username,
+                            &r.password_nonce,
+                            &r.password_ct,
+                        )
+                        .unwrap_or_default();
+                    PasswordEntryDto {
+                        id: r.id,
+                        origin: r.origin,
+                        username: r.username,
+                        password,
+                    }
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let notes = st.storage.list_notes(q);
-        let active_origin = st
+        let json = serde_json::to_string(&PasswordsStatePayload {
+            msg_type: "passwords_state",
+            unlocked,
+            entries,
+            motion_mode: st.config.motion_mode.as_str(),
+        })
+        .unwrap_or_default();
+        (targets, json)
+    };
+    for wv in targets {
+        post_json_to_webview(&wv, &payload);
+    }
+}
+
+fn open_or_focus_internal_tab(state_rc: &Rc<RefCell<AppState>>, url: &str) {
+    let existing = state_rc
+        .borrow()
+        .tabs
+        .iter()
+        .find(|t| t.url == url)
+        .map(|t| (t.id, t.workspace_id));
+    if let Some((id, ws_id)) = existing {
+        state_rc.borrow_mut().active_workspace_id = ws_id;
+        handle_event(state_rc, AppEvent::SwitchTab(id));
+    } else {
+        handle_event(
+            state_rc,
+            AppEvent::NewTab {
+                url: url.to_string(),
+                activate: true,
+            },
+        );
+    }
+}
+
+fn show_brand_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
+    let dtos = vec![
+        OverlayItemDto { kind: "Ctrl+H", title: "History".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+Shift+O", title: "Bookmarks".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+J", title: "Downloads".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "", title: "Passwords".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+,", title: "Settings".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+T", title: "New Tab".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+N", title: "New Window".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+Shift+N", title: "New Private Window".to_string(), sub: String::new() },
+        OverlayItemDto { kind: "Ctrl+K", title: "Command Palette".to_string(), sub: String::new() },
+    ];
+    let actions = vec![
+        OverlayAction::OpenHistory,
+        OverlayAction::OpenBookmarks,
+        OverlayAction::OpenDownloadsPanel,
+        OverlayAction::OpenPasswords,
+        OverlayAction::OpenSettings,
+        OverlayAction::NewTab,
+        OverlayAction::NewWindow,
+        OverlayAction::NewPrivateWindow,
+        OverlayAction::OpenPalette,
+    ];
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn unix_timestamp_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadsStatePayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    items: Vec<DownloadItem>,
+    motion_mode: &'static str,
+    default_dir: String,
+}
+
+fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, payload) = {
+        let st = state_rc.borrow();
+        let targets: Vec<ICoreWebView2> = st
             .tabs
             .iter()
-            .find(|t| t.id == st.active_tab_id)
-            .and_then(|t| normalize_origin(&t.url))
-            .unwrap_or_default();
+            .filter(|t| t.url == DOWNLOADS_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut items: Vec<DownloadItem> = Vec::new();
+        let mut seen_history_ids = std::collections::HashSet::new();
 
-        let mut merged_downloads = st.downloads.clone();
+        for d in &st.downloads {
+            if let Some(hid) = d.history_id {
+                seen_history_ids.insert(hid);
+            }
+            items.push(d.clone());
+        }
+
+        let now_ts = unix_timestamp_now();
         for t in &st.torrents {
-            merged_downloads.push(DownloadItem {
+            let hid = st.recorded_torrent_history.get(&t.torrent_id).copied();
+            if let Some(h) = hid {
+                seen_history_ids.insert(h);
+            }
+            items.push(DownloadItem {
                 id: 1_000_000_000 + t.torrent_id as u64,
+                history_id: hid,
                 filename: t.name.clone(),
                 path: t.output_dir.clone(),
+                source_url: String::new(),
                 received_bytes: t.received_bytes,
                 total_bytes: t.total_bytes,
                 speed_bps: t.speed_bps,
@@ -1584,27 +1710,56 @@ fn push_sidebar_state(state_rc: &Rc<RefCell<AppState>>) {
                 peers: t.peers,
                 can_pause: t.can_pause,
                 can_resume: t.can_resume,
+                is_live: true,
+                started_at: now_ts,
+                last_speed_bytes: 0,
+                last_speed_at: None,
             });
         }
 
-        let snap = SidebarStateSnapshot {
-            msg_type: "sidebar_state",
-            panel: st.sidebar_panel.as_str(),
-            query: st.sidebar_query.clone(),
-            bookmarks,
-            history,
-            downloads: merged_downloads,
-            vault_unlocked,
-            vault_entries,
-            notes,
-            active_origin,
-            motion_mode: st.config.motion_mode.as_str(),
-        };
-        let json = serde_json::to_string(&snap).unwrap_or_default();
-        (sb_wv.clone(), json)
-    };
+        if !st.is_private {
+            for rec in st.storage.list_download_history(200) {
+                if seen_history_ids.contains(&rec.id) {
+                    continue;
+                }
+                items.push(DownloadItem {
+                    id: 0,
+                    history_id: Some(rec.id),
+                    filename: rec.filename,
+                    path: rec.path,
+                    source_url: rec.source_url,
+                    received_bytes: rec.received_bytes,
+                    total_bytes: rec.total_bytes,
+                    speed_bps: 0,
+                    status: rec.status,
+                    is_torrent: rec.is_torrent,
+                    torrent_id: None,
+                    peers: 0,
+                    can_pause: false,
+                    can_resume: false,
+                    is_live: false,
+                    started_at: rec.started_at,
+                    last_speed_bytes: 0,
+                    last_speed_at: None,
+                });
+            }
+        }
 
-    post_json_to_webview(&sb_wv, &payload);
+        let default_dir = crate::torrent::default_downloads_dir()
+            .to_string_lossy()
+            .to_string();
+        let json = serde_json::to_string(&DownloadsStatePayload {
+            msg_type: "downloads_state",
+            items,
+            motion_mode: st.config.motion_mode.as_str(),
+            default_dir,
+        })
+        .unwrap_or_default();
+        (targets, json)
+    };
+    for wv in targets {
+        post_json_to_webview(&wv, &payload);
+    }
 }
 
 fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
@@ -1876,7 +2031,10 @@ pub fn parse_chrome_message(raw: &str) {
     };
     let ev = match msg.msg_type.as_str() {
         "chrome_ready" => AppEvent::ChromeUiLoaded,
-        "toggle_sidebar" => AppEvent::ToggleSidebar,
+        "open_brand_menu" => AppEvent::OpenBrandMenu {
+            x: msg.x.unwrap_or(6.0),
+            y: msg.y.unwrap_or(36.0),
+        },
         "new_tab" => AppEvent::NewTab {
             url: NEWTAB_URL.to_string(),
             activate: true,
@@ -1956,124 +2114,13 @@ pub fn parse_chrome_message(raw: &str) {
             }
         }
         "open_downloads" => {
-            enqueue_event(AppEvent::SidebarSelectPanel(SidebarPanel::Downloads));
-            enqueue_event(AppEvent::ToggleSidebar);
+            enqueue_event(AppEvent::OpenDownloads);
             return;
         }
         "window_drag" => AppEvent::WindowDrag,
         "window_minimize" => AppEvent::WindowMinimize,
         "window_toggle_maximize" => AppEvent::WindowToggleMaximize,
         "window_close" => AppEvent::WindowClose,
-        _ => return,
-    };
-    enqueue_event(ev);
-}
-
-pub fn parse_sidebar_message(raw: &str) {
-    let Ok(msg) = serde_json::from_str::<RawSidebarMessage>(raw) else {
-        return;
-    };
-    let ev = match msg.msg_type.as_str() {
-        "sidebar_ready" => AppEvent::SidebarLoaded,
-        "sidebar_select_panel" => {
-            let p = SidebarPanel::from_str(msg.panel.as_deref().unwrap_or("bookmarks"));
-            AppEvent::SidebarSelectPanel(p)
-        }
-        "sidebar_search" => AppEvent::SidebarSearch {
-            query: msg.query.unwrap_or_default(),
-        },
-        "sidebar_open_url" => {
-            let Some(url) = msg.url else { return };
-            AppEvent::SidebarOpenUrl(url)
-        }
-        "sidebar_delete_bookmark" => {
-            let Some(url) = msg.url else { return };
-            AppEvent::SidebarDeleteBookmark(url)
-        }
-        "sidebar_clear_history" => AppEvent::SidebarClearHistory,
-        "sidebar_reveal_download" => {
-            let Some(path) = msg.path else { return };
-            AppEvent::SidebarRevealDownload(path)
-        }
-        "dl_pause" => {
-            let Some(id) = msg.dl_id else { return };
-            AppEvent::DownloadPause(id)
-        }
-        "dl_resume" => {
-            let Some(id) = msg.dl_id else { return };
-            AppEvent::DownloadResume(id)
-        }
-        "dl_cancel" => {
-            let Some(id) = msg.dl_id else { return };
-            AppEvent::DownloadCancel(id)
-        }
-        "dl_open_file" => {
-            let Some(path) = msg.path else { return };
-            AppEvent::DownloadOpenFile(path)
-        }
-        "torrent_add" => {
-            let Some(url) = msg.url else { return };
-            AppEvent::AddTorrentSource(url)
-        }
-        "torrent_pause" => {
-            let Some(id) = msg.torrent_id else { return };
-            AppEvent::TorrentPause(id)
-        }
-        "torrent_resume" => {
-            let Some(id) = msg.torrent_id else { return };
-            AppEvent::TorrentResume(id)
-        }
-        "torrent_remove" => {
-            let Some(id) = msg.torrent_id else { return };
-            AppEvent::TorrentRemove {
-                id,
-                delete_files: msg.delete_files.unwrap_or(false),
-            }
-        }
-        "vault_unlock" => AppEvent::VaultUnlockRequest(PendingVaultAction::JustUnlock),
-        "vault_lock" => AppEvent::VaultLock,
-        "vault_add" => {
-            let (Some(origin), Some(password)) = (msg.origin, msg.password) else {
-                return;
-            };
-            AppEvent::VaultAdd {
-                origin,
-                username: msg.username.unwrap_or_default(),
-                password,
-            }
-        }
-        "vault_fill_id" => {
-            let Some(id) = msg.id else { return };
-            AppEvent::VaultFillId(id)
-        }
-        "vault_copy_id" => {
-            let Some(id) = msg.id else { return };
-            AppEvent::VaultCopyId(id)
-        }
-        "vault_delete_id" => {
-            let Some(id) = msg.id else { return };
-            AppEvent::VaultDeleteId(id)
-        }
-        "vault_generate_password" => AppEvent::VaultGeneratePassword {
-            passphrase: msg.passphrase.unwrap_or(false),
-        },
-        "note_create" => AppEvent::NoteCreate {
-            title: msg.title.unwrap_or_default(),
-            body: msg.body.unwrap_or_default(),
-            source_url: msg.url.unwrap_or_default(),
-        },
-        "note_update" => {
-            let Some(id) = msg.id else { return };
-            AppEvent::NoteUpdate {
-                id,
-                title: msg.title.unwrap_or_default(),
-                body: msg.body.unwrap_or_default(),
-            }
-        }
-        "note_delete" => {
-            let Some(id) = msg.id else { return };
-            AppEvent::NoteDelete(id)
-        }
         _ => return,
     };
     enqueue_event(ev);
@@ -2279,9 +2326,6 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 enqueue_event(AppEvent::ZapperAddRule { tab_id, selector });
             }
         }
-        "clip_selection_result" => {
-            enqueue_event(AppEvent::ClipSelectionResult(msg.text.unwrap_or_default()));
-        }
         "settings_remove_zapper_rule" => {
             if let Some(rule) = msg.rule {
                 enqueue_event(AppEvent::SettingsRemoveZapperRule(rule));
@@ -2328,6 +2372,142 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
         "settings_copy_mcp_command" => {
             enqueue_event(AppEvent::CopyText(crate::agent::claude_code_mcp_command()));
         }
+        "downloads_ready" => enqueue_event(AppEvent::DownloadsReady),
+        "downloads_pause" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadPause(id));
+            }
+        }
+        "downloads_resume" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadResume(id));
+            }
+        }
+        "downloads_cancel" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadCancel(id));
+            }
+        }
+        "downloads_open_file" => {
+            if let Some(path) = msg.path {
+                enqueue_event(AppEvent::DownloadOpenFile(path));
+            }
+        }
+        "downloads_reveal" => {
+            if let Some(path) = msg.path {
+                enqueue_event(AppEvent::SidebarRevealDownload(path));
+            }
+        }
+        "downloads_copy_link" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::DownloadsCopyLink(url));
+            }
+        }
+        "downloads_remove_history" => {
+            if let Some(id) = msg.history_id {
+                enqueue_event(AppEvent::DownloadsRemoveHistory(id));
+            }
+        }
+        "downloads_pause_all" => enqueue_event(AppEvent::DownloadsPauseAll),
+        "downloads_resume_all" => enqueue_event(AppEvent::DownloadsResumeAll),
+        "downloads_clear_completed" => enqueue_event(AppEvent::DownloadsClearCompleted),
+        "downloads_add_torrent" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::AddTorrentSource(url));
+            }
+        }
+        "downloads_add_torrent_bytes" => {
+            if let Some(b64) = msg.data_base64 {
+                if let Some(bytes) = crate::webview::decode_base64(&b64) {
+                    enqueue_event(AppEvent::AddTorrentBytes {
+                        filename: msg.filename.unwrap_or_else(|| "file.torrent".to_string()),
+                        bytes,
+                    });
+                }
+            }
+        }
+        "torrent_pause" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentPause(id));
+            }
+        }
+        "torrent_resume" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentResume(id));
+            }
+        }
+        "torrent_remove" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentRemove {
+                    id,
+                    delete_files: msg.delete_files.unwrap_or(false),
+                });
+            }
+        }
+        "history_ready" => enqueue_event(AppEvent::HistoryReady),
+        "history_open" | "bookmarks_open" => {
+            if let Some(url) = msg.url {
+                if msg.new_tab.unwrap_or(false) {
+                    enqueue_event(AppEvent::NewTab {
+                        url,
+                        activate: true,
+                    });
+                } else {
+                    enqueue_event(AppEvent::NavigateInput(url));
+                }
+            }
+        }
+        "history_delete_url" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::HistoryDeleteUrl(url));
+            }
+        }
+        "history_clear_all" => enqueue_event(AppEvent::HistoryClearAll),
+        "bookmarks_ready" => enqueue_event(AppEvent::BookmarksReady),
+        "bookmarks_upsert" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::BookmarksUpsert {
+                    url,
+                    title: msg.title.unwrap_or_default(),
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "bookmarks_delete" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::BookmarksDeleteUrl(url));
+            }
+        }
+        "passwords_ready" => enqueue_event(AppEvent::PasswordsReady),
+        "vault_unlock" => enqueue_event(AppEvent::VaultUnlockRequest(PendingVaultAction::JustUnlock)),
+        "vault_lock" => enqueue_event(AppEvent::VaultLock),
+        "vault_add" => {
+            if let (Some(origin), Some(password)) = (msg.origin, msg.password) {
+                enqueue_event(AppEvent::VaultAdd {
+                    origin,
+                    username: msg.username.unwrap_or_default(),
+                    password,
+                });
+            }
+        }
+        "vault_copy_id" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::VaultCopyId(id));
+            }
+        }
+        "vault_delete_id" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::VaultDeleteId(id));
+            }
+        }
+        "vault_generate_password" => enqueue_event(AppEvent::VaultGeneratePassword {
+            passphrase: msg.passphrase.unwrap_or(false),
+        }),
+        "passwords_copy_text" | "copy_text" => {
+            if let Some(text) = msg.text {
+                enqueue_event(AppEvent::CopyText(text));
+            }
+        }
         _ => {}
     }
 }
@@ -2341,22 +2521,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 (st.hwnd, st.overlay_hwnd)
             };
             create_chrome_webview(&env, hwnd);
-            create_sidebar_webview(&env, hwnd);
             create_overlay_webview(&env, ov_hwnd);
-        }
-
-        AppEvent::SidebarReady(ctrl, wv) => {
-            {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_controller = Some(ctrl);
-                st.sidebar_webview = Some(wv);
-            }
-            layout_webviews(state_rc);
-            push_sidebar_state(state_rc);
-        }
-
-        AppEvent::SidebarLoaded => {
-            push_sidebar_state(state_rc);
         }
 
         AppEvent::OverlayReady(ctrl, wv) => {
@@ -2502,7 +2667,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             let wv_for_nav = webview.clone();
             let (activate, awaiting_first_load, attach_agent) = {
                 let mut st = state_rc.borrow_mut();
-                let awaiting = initial_url == NEWTAB_URL || initial_url == SETTINGS_URL;
+                let awaiting = is_internal_url(&initial_url);
                 let attach = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
@@ -2542,7 +2707,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -2552,9 +2717,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 handle_event(state_rc, AppEvent::AddTorrentSource(url));
                 return;
             }
-            let tab_id = {
+            let (tab_id, focus_url_bar) = {
                 let mut st = state_rc.borrow_mut();
                 let resolved = resolve_input_with_keywords(&url, &st.search_keywords);
+                let focus_url = activate && resolved == NEWTAB_URL;
                 let id = st.next_tab_id;
                 st.next_tab_id += 1;
                 let title = default_title_for_url(&resolved);
@@ -2564,14 +2730,17 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
                 }
-                id
+                (id, focus_url)
             };
             ensure_tab_loaded(state_rc, tab_id);
             if activate {
                 update_pdf_mouse_hook(state_rc);
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            if focus_url_bar {
+                handle_event(state_rc, AppEvent::FocusOmnibox);
+            }
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -2619,7 +2788,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::CloseTab(opt_id) => {
             hide_overlay_if_open(state_rc);
-            let need_switch_load = {
+            let (need_switch_load, spawned_newtab) = {
                 let mut st = state_rc.borrow_mut();
                 let target_id = opt_id.unwrap_or(st.active_tab_id);
                 let Some(idx) = st.tabs.iter().position(|t| t.id == target_id) else {
@@ -2654,7 +2823,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     ));
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
-                    Some(id)
+                    (Some(id), true)
                 } else {
                     if st.html_fullscreen_tab_id == Some(target_id) {
                         st.html_fullscreen_tab_id = None;
@@ -2677,9 +2846,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             .filter(|t| t.workspace_id == removed_ws)
                             .map(|t| t.id)
                             .collect();
-                        let next_id = if !same_ws_ids.is_empty() {
-                            pick_next_active_tab(&same_ws_ids, 0, &st.tab_mru)
-                                .expect("same_ws_ids is non-empty")
+                        let (next_id, made_newtab) = if !same_ws_ids.is_empty() {
+                            (
+                                pick_next_active_tab(&same_ws_ids, 0, &st.tab_mru)
+                                    .expect("same_ws_ids is non-empty"),
+                                false,
+                            )
                         } else {
                             // Keep user in their workspace by spawning a fresh Speed Dial tab
                             let id = st.next_tab_id;
@@ -2691,7 +2863,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                                 default_title_for_url(NEWTAB_URL),
                                 false,
                             ));
-                            id
+                            (id, true)
                         };
                         st.active_tab_id = next_id;
                         record_tab_active(&mut st.tab_mru, next_id);
@@ -2706,9 +2878,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                                 t.sleep_state = TabSleepState::Active;
                             }
                         }
-                        Some(next_id)
+                        (Some(next_id), made_newtab)
                     } else {
-                        None
+                        (None, false)
                     }
                 }
             };
@@ -2718,11 +2890,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             sync_fullscreen_state(state_rc);
             update_pdf_mouse_hook(state_rc);
-            if need_switch_load.is_some() {
+            if need_switch_load.is_some() && !spawned_newtab {
                 focus_active_webview(state_rc);
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            if spawned_newtab {
+                handle_event(state_rc, AppEvent::FocusOmnibox);
+            }
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -2781,7 +2956,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 update_pdf_mouse_hook(state_rc);
                 focus_active_webview(state_rc);
                 push_chrome_state(state_rc);
-                push_sidebar_state(state_rc);
+                push_history_state(state_rc);
                 save_session_now(state_rc);
             }
         }
@@ -2840,23 +3015,23 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::OpenSettings => {
-            let existing = state_rc
-                .borrow()
-                .tabs
-                .iter()
-                .find(|t| t.url == SETTINGS_URL)
-                .map(|t| t.id);
-            if let Some(id) = existing {
-                handle_event(state_rc, AppEvent::SwitchTab(id));
-            } else {
-                handle_event(
-                    state_rc,
-                    AppEvent::NewTab {
-                        url: SETTINGS_URL.to_string(),
-                        activate: true,
-                    },
-                );
-            }
+            open_or_focus_internal_tab(state_rc, SETTINGS_URL);
+        }
+
+        AppEvent::OpenHistory => {
+            open_or_focus_internal_tab(state_rc, HISTORY_URL);
+        }
+
+        AppEvent::OpenBookmarks => {
+            open_or_focus_internal_tab(state_rc, BOOKMARKS_URL);
+        }
+
+        AppEvent::OpenPasswords => {
+            open_or_focus_internal_tab(state_rc, PASSWORDS_URL);
+        }
+
+        AppEvent::OpenBrandMenu { x, y } => {
+            show_brand_menu(state_rc, x, y);
         }
 
         AppEvent::NavigateInput(raw) => {
@@ -2876,7 +3051,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.favicon_uri.clear();
                 tab.upgraded_from_http = None;
                 tab.last_active_at = Instant::now();
-                if target == NEWTAB_URL || target == SETTINGS_URL {
+                if is_internal_url(&target) {
                     tab.title = default_title_for_url(&target);
                     tab.blocked_count = 0;
                 }
@@ -2888,7 +3063,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 ensure_tab_loaded(state_rc, active_id);
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -2910,11 +3085,13 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.tabs
                     .iter()
                     .find(|t| t.id == st.active_tab_id)
-                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.is_loading)))
+                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.is_loading, t.url.clone())))
             };
-            if let Some((wv, loading)) = action {
+            if let Some((wv, loading, url)) = action {
                 if loading {
                     webview_stop(&wv);
+                } else if url.starts_with("edgey://") {
+                    crate::webview::navigate_tab(&wv, &url);
                 } else {
                     webview_reload(&wv);
                 }
@@ -2922,8 +3099,19 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::Reload => {
-            if let Some(wv) = active_webview(state_rc) {
-                webview_reload(&wv);
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.url.clone())))
+            };
+            if let Some((wv, url)) = target {
+                if url.starts_with("edgey://") {
+                    crate::webview::navigate_tab(&wv, &url);
+                } else {
+                    webview_reload(&wv);
+                }
             }
         }
 
@@ -2986,23 +3174,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             if let Some(text) = msg {
                 push_toast(state_rc, text);
-                push_sidebar_state(state_rc);
-            }
-        }
-
-        AppEvent::ToggleSidebar => {
-            let (just_opened, sb_wv) = {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_open = !st.sidebar_open;
-                (st.sidebar_open, st.sidebar_webview.clone())
-            };
-            layout_webviews(state_rc);
-            push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
-            if just_opened {
-                if let Some(wv) = sb_wv {
-                    post_json_to_webview(&wv, r#"{"type":"sidebar_opened"}"#);
-                }
+                push_bookmarks_state(state_rc);
             }
         }
 
@@ -3069,34 +3241,38 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
-        // --- Sidebar ---
-        AppEvent::SidebarSelectPanel(panel) => {
-            {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_panel = panel;
-                st.sidebar_query.clear();
-            }
-            push_sidebar_state(state_rc);
+        // --- Internal Pages ---
+        AppEvent::HistoryReady => {
+            push_history_state(state_rc);
         }
 
-        AppEvent::SidebarSearch { query } => {
-            state_rc.borrow_mut().sidebar_query = query;
-            push_sidebar_state(state_rc);
+        AppEvent::HistoryDeleteUrl(url) => {
+            state_rc.borrow().storage.delete_history_url(&url);
+            push_history_state(state_rc);
         }
 
-        AppEvent::SidebarOpenUrl(url) => {
-            handle_event(state_rc, AppEvent::NavigateInput(url));
-        }
-
-        AppEvent::SidebarDeleteBookmark(url) => {
-            state_rc.borrow().storage.toggle_bookmark(&url, "");
-            push_sidebar_state(state_rc);
-        }
-
-        AppEvent::SidebarClearHistory => {
+        AppEvent::HistoryClearAll => {
             state_rc.borrow().storage.clear_history();
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             push_toast(state_rc, "History cleared");
+        }
+
+        AppEvent::BookmarksReady => {
+            push_bookmarks_state(state_rc);
+        }
+
+        AppEvent::BookmarksUpsert { url, title, folder } => {
+            state_rc.borrow().storage.upsert_bookmark(&url, &title, &folder);
+            push_bookmarks_state(state_rc);
+        }
+
+        AppEvent::BookmarksDeleteUrl(url) => {
+            state_rc.borrow().storage.delete_bookmark_url(&url);
+            push_bookmarks_state(state_rc);
+        }
+
+        AppEvent::PasswordsReady => {
+            push_passwords_state(state_rc);
         }
 
         AppEvent::SidebarRevealDownload(path) => {
@@ -3166,8 +3342,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             broadcast_settings_state(state_rc);
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
+            push_bookmarks_state(state_rc);
+            push_passwords_state(state_rc);
             broadcast_speed_dial(state_rc);
+            push_downloads_state(state_rc);
         }
 
         AppEvent::SettingsRemoveHttpsException(host) => {
@@ -3265,7 +3444,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
             }
-            push_sidebar_state(state_rc);
+            push_bookmarks_state(state_rc);
             broadcast_settings_status(
                 state_rc,
                 "importBmStatus",
@@ -3296,7 +3475,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
             }
-            push_sidebar_state(state_rc);
+            push_bookmarks_state(state_rc);
             broadcast_settings_status(
                 state_rc,
                 "importPwStatus",
@@ -3341,7 +3520,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 push_toast(state_rc, &format!("Vault error: {err}"));
                 return;
             }
-            push_sidebar_state(state_rc);
+            push_passwords_state(state_rc);
             match pending_action {
                 PendingVaultAction::JustUnlock => push_toast(state_rc, "Vault unlocked"),
                 PendingVaultAction::AutofillActive => {
@@ -3361,7 +3540,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::VaultLock => {
             state_rc.borrow_mut().vault.lock();
-            push_sidebar_state(state_rc);
+            push_passwords_state(state_rc);
             push_toast(state_rc, "Vault locked");
         }
 
@@ -3383,7 +3562,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             match res {
                 Ok(()) => {
-                    push_sidebar_state(state_rc);
+                    push_passwords_state(state_rc);
                     push_toast(state_rc, "Login saved");
                 }
                 Err(e) => push_toast(state_rc, &e),
@@ -3456,7 +3635,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::VaultDeleteId(id) => {
             state_rc.borrow().storage.delete_vault_credential(id);
-            push_sidebar_state(state_rc);
+            push_passwords_state(state_rc);
         }
 
         AppEvent::VaultAutofillActive => {
@@ -3580,16 +3759,117 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         })
                 };
                 if res.is_ok() {
-                    push_sidebar_state(state_rc);
+                    push_passwords_state(state_rc);
                     push_toast(state_rc, "Login saved to local vault");
                 }
             }
         }
 
         // --- Downloads & Torrents ---
+        AppEvent::OpenDownloads => {
+            open_or_focus_internal_tab(state_rc, DOWNLOADS_URL);
+        }
+
+        AppEvent::DownloadsReady => {
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadsPauseAll => {
+            let dl_ops: Vec<_> = state_rc
+                .borrow()
+                .download_ops
+                .values()
+                .cloned()
+                .collect();
+            for op in dl_ops {
+                pause_download_op(&op);
+            }
+            let tids: Vec<usize> = state_rc
+                .borrow()
+                .torrents
+                .iter()
+                .filter(|t| t.can_pause)
+                .map(|t| t.torrent_id)
+                .collect();
+            for tid in tids {
+                crate::torrent::pause_torrent(tid);
+            }
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadsResumeAll => {
+            let dl_ops: Vec<_> = {
+                let st = state_rc.borrow();
+                st.downloads
+                    .iter()
+                    .filter(|d| d.can_resume && !d.is_torrent)
+                    .filter_map(|d| st.download_ops.get(&d.id).cloned())
+                    .collect()
+            };
+            for op in dl_ops {
+                resume_download_op(&op);
+            }
+            let tids: Vec<usize> = state_rc
+                .borrow()
+                .torrents
+                .iter()
+                .filter(|t| t.can_resume && t.status != "Complete")
+                .map(|t| t.torrent_id)
+                .collect();
+            for tid in tids {
+                crate::torrent::resume_torrent(tid);
+            }
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadsClearCompleted => {
+            let done_tids: Vec<usize> = {
+                let mut st = state_rc.borrow_mut();
+                st.downloads
+                    .retain(|d| d.status != "Complete" && d.status != "Interrupted");
+                if !st.is_private {
+                    st.storage.clear_completed_download_history();
+                }
+                let tids: Vec<usize> = st
+                    .torrents
+                    .iter()
+                    .filter(|t| t.status == "Complete" || t.status == "Error")
+                    .map(|t| t.torrent_id)
+                    .collect();
+                for tid in &tids {
+                    st.recorded_torrent_history.remove(tid);
+                }
+                st.torrents.retain(|t| !tids.contains(&t.torrent_id));
+                tids
+            };
+            for tid in done_tids {
+                crate::torrent::remove_torrent(tid, false);
+            }
+            push_chrome_state(state_rc);
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadsRemoveHistory(history_id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if !st.is_private {
+                    st.storage.delete_download_history(history_id);
+                }
+                st.downloads.retain(|d| d.history_id != Some(history_id));
+            }
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadsCopyLink(url) => {
+            if !url.is_empty() {
+                copy_to_clipboard(&url);
+            }
+        }
+
         AppEvent::DownloadStarted {
             id,
             path,
+            source_url,
             total_bytes,
             mime,
             op,
@@ -3599,16 +3879,34 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Download")
                 .to_string();
+            let toast_msg = format!("Downloading {filename}");
             let _ = mime;
+            let now_ts = unix_timestamp_now();
             {
                 let mut st = state_rc.borrow_mut();
+                let history_id = if !st.is_private {
+                    let hid = st.storage.insert_download_history(
+                        &filename,
+                        &path,
+                        &source_url,
+                        total_bytes,
+                        0,
+                        "Downloading",
+                        false,
+                    );
+                    if hid > 0 { Some(hid) } else { None }
+                } else {
+                    None
+                };
                 st.download_ops.insert(id, op);
                 st.downloads.insert(
                     0,
                     DownloadItem {
                         id,
+                        history_id,
                         filename,
                         path,
+                        source_url,
                         received_bytes: 0,
                         total_bytes,
                         speed_bps: 0,
@@ -3618,12 +3916,16 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         peers: 0,
                         can_pause: true,
                         can_resume: false,
+                        is_live: true,
+                        started_at: now_ts,
+                        last_speed_bytes: 0,
+                        last_speed_at: Some(Instant::now()),
                     },
                 );
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
-            push_toast(state_rc, "Download started");
+            push_downloads_state(state_rc);
+            push_toast(state_rc, &toast_msg);
         }
 
         AppEvent::DownloadUpdated {
@@ -3634,7 +3936,32 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         } => {
             {
                 let mut st = state_rc.borrow_mut();
+                let is_private = st.is_private;
+                let mut db_update: Option<(i64, u64, u64, String, bool)> = None;
                 if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == id) {
+                    let now = Instant::now();
+                    if status == "Downloading" {
+                        if let Some(prev_at) = dl.last_speed_at {
+                            let dt = now.duration_since(prev_at).as_secs_f64();
+                            if dt >= 0.25 {
+                                let delta = received_bytes.saturating_sub(dl.last_speed_bytes);
+                                let inst = (delta as f64 / dt) as u64;
+                                dl.speed_bps = if dl.speed_bps == 0 {
+                                    inst
+                                } else {
+                                    ((dl.speed_bps as f64 * 0.6) + (inst as f64 * 0.4)) as u64
+                                };
+                                dl.last_speed_bytes = received_bytes;
+                                dl.last_speed_at = Some(now);
+                            }
+                        } else {
+                            dl.last_speed_bytes = received_bytes;
+                            dl.last_speed_at = Some(now);
+                        }
+                    } else {
+                        dl.speed_bps = 0;
+                        dl.last_speed_at = None;
+                    }
                     dl.received_bytes = received_bytes;
                     if total_bytes > 0 {
                         dl.total_bytes = total_bytes;
@@ -3642,13 +3969,28 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     dl.can_pause = status == "Downloading";
                     dl.can_resume = status == "Paused";
                     dl.status = status.clone();
+                    if status == "Complete" || status == "Interrupted" {
+                        dl.is_live = false;
+                        if !is_private {
+                            if let Some(hid) = dl.history_id {
+                                db_update = Some((hid, dl.received_bytes, dl.total_bytes, status.clone(), true));
+                            }
+                        }
+                    } else if !is_private && status == "Paused" {
+                        if let Some(hid) = dl.history_id {
+                            db_update = Some((hid, dl.received_bytes, dl.total_bytes, status.clone(), false));
+                        }
+                    }
+                }
+                if let Some((hid, recv, tot, st_label, done)) = db_update {
+                    st.storage.update_download_history(hid, recv, tot, &st_label, done);
                 }
                 if status == "Complete" || status == "Interrupted" {
                     st.download_ops.remove(&id);
                 }
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_downloads_state(state_rc);
         }
 
         AppEvent::DownloadPause(id) => {
@@ -3670,9 +4012,22 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some(op) = op {
                 cancel_download_op(&op);
             }
-            state_rc.borrow_mut().downloads.retain(|d| d.id != id);
+            {
+                let mut st = state_rc.borrow_mut();
+                let hid = st
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.history_id);
+                if !st.is_private {
+                    if let Some(h) = hid {
+                        st.storage.delete_download_history(h);
+                    }
+                }
+                st.downloads.retain(|d| d.id != id);
+            }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_downloads_state(state_rc);
         }
 
         AppEvent::DownloadOpenFile(path) => {
@@ -3694,27 +4049,67 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             } else {
                 crate::torrent::add_magnet_or_url(src);
             }
-            {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_open = true;
-                st.sidebar_panel = SidebarPanel::Downloads;
-            }
-            layout_webviews(state_rc);
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
-            push_toast(state_rc, "Torrent added to Downloads");
+            push_downloads_state(state_rc);
+            push_toast(state_rc, "Torrent download started");
+        }
+
+        AppEvent::AddTorrentBytes { filename, bytes } => {
+            if bytes.is_empty() {
+                return;
+            }
+            crate::torrent::add_torrent_bytes(bytes);
+            push_chrome_state(state_rc);
+            push_downloads_state(state_rc);
+            push_toast(state_rc, &format!("Downloading {filename}"));
         }
 
         AppEvent::TorrentPause(id) => crate::torrent::pause_torrent(id),
         AppEvent::TorrentResume(id) => crate::torrent::resume_torrent(id),
         AppEvent::TorrentRemove { id, delete_files } => {
+            state_rc.borrow_mut().recorded_torrent_history.remove(&id);
             crate::torrent::remove_torrent(id, delete_files);
         }
 
         AppEvent::TorrentsSnapshot(list) => {
-            state_rc.borrow_mut().torrents = list;
+            {
+                let mut st = state_rc.borrow_mut();
+                if !st.is_private {
+                    let newly_done: Vec<_> = list
+                        .iter()
+                        .filter(|t| {
+                            t.status == "Complete"
+                                && !st.recorded_torrent_history.contains_key(&t.torrent_id)
+                        })
+                        .map(|t| {
+                            (
+                                t.torrent_id,
+                                t.name.clone(),
+                                t.output_dir.clone(),
+                                t.total_bytes,
+                                t.received_bytes,
+                            )
+                        })
+                        .collect();
+                    for (tid, name, out_dir, total, recv) in newly_done {
+                        let hid = st.storage.insert_download_history(
+                            &name,
+                            &out_dir,
+                            "",
+                            total,
+                            recv,
+                            "Complete",
+                            true,
+                        );
+                        if hid > 0 {
+                            st.recorded_torrent_history.insert(tid, hid);
+                        }
+                    }
+                }
+                st.torrents = list;
+            }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_downloads_state(state_rc);
         }
 
         // --- #5 Tab Groups & Drag-Out ---
@@ -4119,8 +4514,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if tab.id == active_id
                         || tab.pinned
                         || tab.is_playing_audio
-                        || tab.url == NEWTAB_URL
-                        || tab.url == SETTINGS_URL
+                        || is_internal_url(&tab.url)
                     {
                         continue;
                     }
@@ -4164,7 +4558,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 maybe_snapshot_session_cookies(state_rc, 25);
             }
             if vault_locked_now {
-                push_sidebar_state(state_rc);
+                push_passwords_state(state_rc);
             }
             if any_tab_changed {
                 push_chrome_state(state_rc);
@@ -4180,8 +4574,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if tab.id == active_id
                         || tab.pinned
                         || tab.is_playing_audio
-                        || tab.url == NEWTAB_URL
-                        || tab.url == SETTINGS_URL
+                        || is_internal_url(&tab.url)
                         || tab.sleep_state != TabSleepState::Active
                     {
                         continue;
@@ -4755,7 +5148,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let revealed = tab.awaiting_first_load;
                     tab.awaiting_first_load = false;
                     let is_nt = tab.url == NEWTAB_URL;
-                    let is_st = tab.url == SETTINGS_URL;
+                    let is_st = is_internal_url(&tab.url) && !is_nt;
 
                     let https_fail = if !success {
                         tab.upgraded_from_http
@@ -4818,15 +5211,19 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if became_visible {
                 layout_webviews(state_rc);
                 if is_active {
-                    let st = state_rc.borrow();
-                    if let Some(ctrl) = st
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .and_then(|t| t.controller.as_ref())
-                    {
-                        unsafe {
-                            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    if is_newtab {
+                        focus_omnibox_if_idle(state_rc);
+                    } else {
+                        let st = state_rc.borrow();
+                        if let Some(ctrl) = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.controller.as_ref())
+                        {
+                            unsafe {
+                                let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                            }
                         }
                     }
                 }
@@ -4859,7 +5256,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             maybe_snapshot_session_cookies(state_rc, 15);
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -4882,7 +5279,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             update_pdf_mouse_hook(state_rc);
             maybe_apply_video_resume(state_rc, tab_id);
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -4893,7 +5290,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if !title.is_empty() && !title.starts_with("data:") {
                         tab.title = title.clone();
-                        if !is_private && tab.url != NEWTAB_URL && tab.url != SETTINGS_URL {
+                        if !is_private && !is_internal_url(&tab.url) {
                             Some((tab.url.clone(), title))
                         } else {
                             None
@@ -4909,7 +5306,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 state_rc.borrow().storage.record_visit(&url, &title);
             }
             push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             save_session_now(state_rc);
         }
 
@@ -4995,38 +5392,22 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             copy_to_clipboard(&text);
         }
 
-        // --- M6: Scratchpad + Password Generator ---
-        AppEvent::NoteCreate {
-            title,
-            body,
-            source_url,
-        } => {
-            state_rc
-                .borrow()
-                .storage
-                .create_note(&title, &body, &source_url);
-            push_sidebar_state(state_rc);
-        }
-
-        AppEvent::NoteUpdate { id, title, body } => {
-            state_rc.borrow().storage.update_note(id, &title, &body);
-            push_sidebar_state(state_rc);
-        }
-
-        AppEvent::NoteDelete(id) => {
-            state_rc.borrow().storage.delete_note(id);
-            push_sidebar_state(state_rc);
-        }
-
+        // --- M6: Password Generator ---
         AppEvent::VaultGeneratePassword { passphrase } => {
             let pw = generate_password(20, passphrase);
             copy_to_clipboard(&pw);
-            let sb_wv = state_rc.borrow().sidebar_webview.clone();
-            if let Some(wv) = sb_wv {
-                if let Ok(json) = serde_json::to_string(&serde_json::json!({
-                    "type": "generated_password",
-                    "password": pw,
-                })) {
+            let targets: Vec<ICoreWebView2> = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .filter(|t| t.url == PASSWORDS_URL)
+                .filter_map(|t| t.webview.clone())
+                .collect();
+            if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                "type": "generated_password",
+                "password": pw,
+            })) {
+                for wv in targets {
                     post_json_to_webview(&wv, &json);
                 }
             }
@@ -5038,44 +5419,6 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     "Password generated & copied"
                 },
             );
-        }
-
-        AppEvent::ClipSelectionRequest => {
-            if let Some(wv) = active_webview(state_rc) {
-                clip_active_selection(&wv);
-            }
-        }
-
-        AppEvent::ClipSelectionResult(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                push_toast(state_rc, "Select text on the page first");
-                return;
-            }
-            let (tab_title, tab_url) = {
-                let mut st = state_rc.borrow_mut();
-                let info = st
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == st.active_tab_id)
-                    .map(|t| (t.title.clone(), t.url.clone()))
-                    .unwrap_or_default();
-                let note_title = if info.0.trim().is_empty() {
-                    "Clipped snippet".to_string()
-                } else {
-                    format!("Clip: {}", info.0.trim())
-                };
-                st.storage.create_note(&note_title, trimmed, &info.1);
-                st.sidebar_open = true;
-                st.sidebar_panel = SidebarPanel::Notes;
-                st.sidebar_query.clear();
-                info
-            };
-            let _ = (tab_title, tab_url);
-            layout_webviews(state_rc);
-            push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
-            push_toast(state_rc, "Clipped to Scratchpad");
         }
 
         // --- M7: Zapper + Tracking Stripper + Site CSS/Data ---
@@ -5632,6 +5975,14 @@ fn default_title_for_url(url: &str) -> String {
         "Speed Dial".to_string()
     } else if url == SETTINGS_URL {
         "Settings".to_string()
+    } else if url == DOWNLOADS_URL {
+        "Downloads".to_string()
+    } else if url == HISTORY_URL {
+        "History".to_string()
+    } else if url == BOOKMARKS_URL {
+        "Bookmarks".to_string()
+    } else if url == PASSWORDS_URL {
+        "Passwords".to_string()
     } else {
         "New Tab".to_string()
     }
@@ -5648,6 +5999,28 @@ fn blur_chrome_omnibox(state_rc: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn focus_omnibox_if_idle(state_rc: &Rc<RefCell<AppState>>) {
+    let (overlay_mode, chrome_ctrl, chrome_wv) = {
+        let st = state_rc.borrow();
+        (
+            st.overlay_mode,
+            st.chrome_controller.clone(),
+            st.chrome_webview.clone(),
+        )
+    };
+    if overlay_mode != OverlayMode::Omnibox {
+        hide_overlay_without_focus(state_rc);
+    }
+    if let Some(ctrl) = chrome_ctrl {
+        unsafe {
+            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+    if let Some(wv) = chrome_wv {
+        post_json_to_webview(&wv, r#"{"type":"focus_omnibox_if_idle"}"#);
+    }
+}
+
 fn collect_known_url_candidates(st: &AppState, query: &str) -> Vec<String> {
     let mut cands = st.storage.autocomplete_url_candidates(query, 40);
     for tile in st.storage.list_speed_dial() {
@@ -5656,7 +6029,7 @@ fn collect_known_url_candidates(st: &AppState, query: &str) -> Vec<String> {
         }
     }
     for tab in &st.tabs {
-        if tab.url != NEWTAB_URL && tab.url != SETTINGS_URL && !cands.contains(&tab.url) {
+        if !is_internal_url(&tab.url) && !cands.contains(&tab.url) {
             cands.push(tab.url.clone());
         }
     }
@@ -5984,9 +6357,9 @@ fn build_palette_entries_ex(
         ("Reopen Closed Tab".to_string(), reopen_sub, OverlayAction::ReopenClosedTab),
         (pin_label.to_string(), "Right-click any tab to toggle pin".to_string(), OverlayAction::TogglePinActive),
         ("Find in Page".to_string(), "Search text on current page (Ctrl+F)".to_string(), OverlayAction::OpenFind),
-        ("Toggle Sidebar".to_string(), "Bookmarks, History, Downloads, Vault & Notes (Ctrl+B)".to_string(), OverlayAction::ToggleSidebar),
-        ("Open Scratchpad Notes".to_string(), "Open sidebar Scratchpad panel".to_string(), OverlayAction::OpenScratchpad),
-        ("Clip Selection to Scratchpad".to_string(), "Save highlighted page text tagged with URL".to_string(), OverlayAction::ClipSelectionToScratchpad),
+        ("Open History".to_string(), "Full browsing history page (Ctrl+H)".to_string(), OverlayAction::OpenHistory),
+        ("Open Bookmarks".to_string(), "Full bookmarks manager (Ctrl+Shift+O)".to_string(), OverlayAction::OpenBookmarks),
+        ("Open Passwords".to_string(), "Local password vault (Windows Hello)".to_string(), OverlayAction::OpenPasswords),
         ("Toggle Reader Mode".to_string(), "Distraction-free reading view (Ctrl+Alt+R)".to_string(), OverlayAction::ToggleReaderMode),
         ("Element Zapper".to_string(), "Pick & permanently hide any page element (right-click Shield)".to_string(), OverlayAction::StartElementZapper),
         ("Per-Site Custom CSS".to_string(), "Edit user CSS stylesheet for current host".to_string(), OverlayAction::OpenSiteCssForCurrentHost),
@@ -6014,7 +6387,7 @@ fn build_palette_entries_ex(
         ("Stop Auto-Refresh".to_string(), "Disable auto-refresh on current tab".to_string(), OverlayAction::StopAutoRefresh),
         ("QR Code for Current Tab".to_string(), "Show scannable QR code to open on phone".to_string(), OverlayAction::ShowQrCode),
         ("Add Magnet / Torrent Link…".to_string(), "Download via built-in BitTorrent client".to_string(), OverlayAction::PromptAddTorrent),
-        ("Open Downloads".to_string(), "Downloads & BitTorrent manager in sidebar".to_string(), OverlayAction::OpenDownloadsPanel),
+        ("Open Downloads".to_string(), "Downloads & BitTorrent manager (Ctrl+J)".to_string(), OverlayAction::OpenDownloadsPanel),
         ("Check for Updates".to_string(), "Check GitHub Releases (robbss/edgey-browser) for updates".to_string(), OverlayAction::CheckForUpdates),
         ("Set Edgey as Default Browser".to_string(), "Register Edgey and open Windows Default Apps".to_string(), OverlayAction::RegisterDefaultBrowser),
         ("Share Current Tab with AI Agent".to_string(), "Toggle AI Agent access for the active tab".to_string(), OverlayAction::ToggleShareTabWithAgent(st.active_tab_id)),
@@ -6325,6 +6698,11 @@ fn show_or_update_omnibox_overlay(
     let prep = {
         let mut st = state_rc.borrow_mut();
         st.omnibox_rect_dip = Some((left_dip, width_dip, CHROME_HEIGHT_DIP));
+        if query.trim().is_empty() {
+            st.overlay_mode = OverlayMode::Hidden;
+            st.overlay_items.clear();
+            return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+        }
         let (dtos, actions, inline_match) =
             build_omnibox_entries(&st, &query, allow_autocomplete);
         if dtos.is_empty() {
@@ -6507,7 +6885,10 @@ fn execute_overlay_action(
         OverlayAction::ReopenClosedTab => handle_event(state_rc, AppEvent::ReopenClosedTab),
         OverlayAction::ToggleBookmark => handle_event(state_rc, AppEvent::ToggleBookmark),
         OverlayAction::ToggleShield => handle_event(state_rc, AppEvent::ToggleShield),
-        OverlayAction::ToggleSidebar => handle_event(state_rc, AppEvent::ToggleSidebar),
+        OverlayAction::OpenHistory => handle_event(state_rc, AppEvent::OpenHistory),
+        OverlayAction::OpenBookmarks => handle_event(state_rc, AppEvent::OpenBookmarks),
+        OverlayAction::OpenPasswords => handle_event(state_rc, AppEvent::OpenPasswords),
+        OverlayAction::OpenPalette => handle_event(state_rc, AppEvent::OpenPalette),
         OverlayAction::TogglePinActive => {
             let id = state_rc.borrow().active_tab_id;
             handle_event(state_rc, AppEvent::TogglePin(id));
@@ -6546,7 +6927,7 @@ fn execute_overlay_action(
         OverlayAction::Reload => handle_event(state_rc, AppEvent::Reload),
         OverlayAction::ClearHistory => {
             state_rc.borrow().storage.clear_history();
-            push_sidebar_state(state_rc);
+            push_history_state(state_rc);
             push_toast(state_rc, "History cleared");
         }
         OverlayAction::OpenGesturesConfig => {
@@ -6644,8 +7025,11 @@ fn execute_overlay_action(
                 },
             );
         }
-        OverlayAction::ClipSelectionToScratchpad => {
-            handle_event(state_rc, AppEvent::ClipSelectionRequest);
+        OverlayAction::ApplyUpdateAndRestart => {
+            handle_event(state_rc, AppEvent::ApplyUpdateAndRestart);
+        }
+        OverlayAction::PromptNewTabGroup(tab_id) => {
+            show_prompt_overlay(state_rc, "New Tab Group", &format!("new_tab_group:{tab_id}"), "");
         }
         OverlayAction::CheckForUpdates => {
             handle_event(state_rc, AppEvent::CheckForUpdates { manual: true });
@@ -6670,23 +7054,6 @@ fn execute_overlay_action(
                     activate: true,
                 },
             );
-        }
-        OverlayAction::ApplyUpdateAndRestart => {
-            handle_event(state_rc, AppEvent::ApplyUpdateAndRestart);
-        }
-        OverlayAction::OpenScratchpad => {
-            {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_open = true;
-                st.sidebar_panel = SidebarPanel::Notes;
-                st.sidebar_query.clear();
-            }
-            layout_webviews(state_rc);
-            push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
-        }
-        OverlayAction::PromptNewTabGroup(tab_id) => {
-            show_prompt_overlay(state_rc, "New Tab Group", &format!("new_tab_group:{tab_id}"), "");
         }
         OverlayAction::PromptRenameTabGroup(gid) => {
             let cur = state_rc
@@ -6732,14 +7099,7 @@ fn execute_overlay_action(
             show_prompt_overlay(state_rc, "Add Magnet or .torrent Path/URL", "add_torrent", "");
         }
         OverlayAction::OpenDownloadsPanel => {
-            {
-                let mut st = state_rc.borrow_mut();
-                st.sidebar_open = true;
-                st.sidebar_panel = SidebarPanel::Downloads;
-            }
-            layout_webviews(state_rc);
-            push_chrome_state(state_rc);
-            push_sidebar_state(state_rc);
+            handle_event(state_rc, AppEvent::OpenDownloads);
         }
     }
 }
@@ -6783,7 +7143,6 @@ fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
     update_pdf_mouse_hook(state_rc);
     focus_active_webview(state_rc);
     push_chrome_state(state_rc);
-    push_sidebar_state(state_rc);
     save_session_now(state_rc);
 }
 
@@ -6812,7 +7171,7 @@ fn show_context_menu_overlay(
         let client_w = (rc.right - rc.left).max(400);
         let client_h = (rc.bottom - rc.top).max(300);
         let scale = (st.dpi.max(96) as f32) / 96.0;
-        let w_px = (228.0 * scale).round() as i32;
+        let w_px = (256.0 * scale).round() as i32;
         let h_px = ((dtos.len() as f32 * 34.0 + 10.0) * scale).round() as i32;
         let x_local = (x_dip * scale)
             .round()
@@ -7198,15 +7557,9 @@ fn show_autofill_overlay(
         let client_h = (rc.bottom - rc.top).max(300);
         let scale = (st.dpi.max(96) as f32) / 96.0;
         let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
-        let sidebar_w_dip = if st.sidebar_open {
-            SIDEBAR_WIDTH_DIP
-        } else {
-            0.0
-        };
-
         let w_px = ((width_css * zoom).clamp(240.0, 380.0) * scale).round() as i32;
         let h_px = ((dtos.len() as f32 * 44.0 + 10.0) * scale).round() as i32;
-        let x_local = ((sidebar_w_dip + left_css * zoom) * scale)
+        let x_local = ((left_css * zoom) * scale)
             .round()
             .clamp(8.0, (client_w - w_px - 8).max(8) as f32) as i32;
         let y_below = ((CHROME_HEIGHT_DIP + bottom_css * zoom + 4.0) * scale).round() as i32;
@@ -7383,13 +7736,6 @@ fn execute_gesture_action(
         GestureAction::CopyText => {
             if !context.text.is_empty() {
                 handle_event(state_rc, AppEvent::CopyText(context.text));
-            }
-        }
-        GestureAction::ClipToScratchpad => {
-            if context.text.trim().is_empty() {
-                handle_event(state_rc, AppEvent::ClipSelectionRequest);
-            } else {
-                handle_event(state_rc, AppEvent::ClipSelectionResult(context.text));
             }
         }
     }

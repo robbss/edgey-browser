@@ -26,6 +26,7 @@ pub struct TorrentSnapshot {
 enum TorrentCmd {
     AddMagnetOrUrl(String),
     AddTorrentFile(PathBuf),
+    AddTorrentBytes(Vec<u8>),
     Pause(usize),
     Resume(usize),
     Remove { id: usize, delete_files: bool },
@@ -97,6 +98,15 @@ fn ensure_engine() -> &'static mpsc::UnboundedSender<TorrentCmd> {
                                 }
                                 TorrentCmd::AddTorrentFile(path) => {
                                     if let Ok(bytes) = tokio::fs::read(&path).await {
+                                        let add_opts = AddTorrentOptions {
+                                            overwrite: true,
+                                            ..Default::default()
+                                        };
+                                        let _ = session.add_torrent(AddTorrent::from_bytes(bytes), Some(add_opts)).await;
+                                    }
+                                }
+                                TorrentCmd::AddTorrentBytes(bytes) => {
+                                    if !bytes.is_empty() {
                                         let add_opts = AddTorrentOptions {
                                             overwrite: true,
                                             ..Default::default()
@@ -228,6 +238,10 @@ pub fn add_magnet_or_url(url: String) {
 
 pub fn add_torrent_file(path: PathBuf) {
     let _ = ensure_engine().send(TorrentCmd::AddTorrentFile(path));
+}
+
+pub fn add_torrent_bytes(bytes: Vec<u8>) {
+    let _ = ensure_engine().send(TorrentCmd::AddTorrentBytes(bytes));
 }
 
 pub fn pause_torrent(id: usize) {

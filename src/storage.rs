@@ -32,15 +32,6 @@ pub struct SpeedDialTile {
     pub folder_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteEntry {
-    pub id: i64,
-    pub title: String,
-    pub body: String,
-    pub source_url: String,
-    pub updated_at: i64,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SitePref {
     pub host: String,
@@ -96,6 +87,21 @@ pub struct VaultRecord {
     pub password_nonce: Vec<u8>,
     pub password_ct: Vec<u8>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadHistoryRecord {
+    pub id: i64,
+    pub filename: String,
+    pub path: String,
+    pub source_url: String,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+    pub status: String,
+    pub is_torrent: bool,
+    pub started_at: i64,
+    pub completed_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +310,20 @@ impl Storage {
                 updated_at INTEGER NOT NULL,
                 UNIQUE(origin, username)
             );
+
+            CREATE TABLE IF NOT EXISTS download_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL,
+                path TEXT NOT NULL,
+                source_url TEXT NOT NULL DEFAULT '',
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                received_bytes INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'Complete',
+                is_torrent INTEGER NOT NULL DEFAULT 0,
+                started_at INTEGER NOT NULL,
+                completed_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_download_history_started ON download_history(started_at DESC);
             "#,
         )?;
 
@@ -638,6 +658,12 @@ impl Storage {
         let _ = self.conn.execute("DELETE FROM history", []);
     }
 
+    pub fn delete_history_url(&self, url: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM history WHERE url = ?1", params![url.trim()]);
+    }
+
     pub fn autocomplete_url_candidates(&self, query: &str, limit: usize) -> Vec<String> {
         let mut q = query.trim();
         let lower = q.to_ascii_lowercase();
@@ -742,6 +768,37 @@ impl Storage {
             )
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    /// Inserts or updates a bookmark's title and folder for `url`, preserving `created_at` on update.
+    pub fn upsert_bookmark(&self, url: &str, title: &str, folder: &str) {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return;
+        }
+        let clean_title = if title.trim().is_empty() {
+            clean_url
+        } else {
+            title.trim()
+        };
+        let clean_folder = folder.trim();
+        if self.is_bookmarked(clean_url) {
+            let _ = self.conn.execute(
+                "UPDATE bookmarks SET title = ?2, folder = ?3 WHERE url = ?1",
+                params![clean_url, clean_title, clean_folder],
+            );
+        } else {
+            let _ = self.conn.execute(
+                "INSERT INTO bookmarks (url, title, folder, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![clean_url, clean_title, clean_folder, unix_now()],
+            );
+        }
+    }
+
+    pub fn delete_bookmark_url(&self, url: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url.trim()]);
     }
 
     pub fn search_bookmarks(&self, query: &str, limit: usize) -> Vec<BookmarkEntry> {
@@ -946,64 +1003,6 @@ impl Storage {
         self.conn
             .query_row("SELECT 1 FROM host_favicons WHERE host = ?1", params![h], |_| Ok(()))
             .is_ok()
-    }
-
-    pub fn list_notes(&self, query: &str) -> Vec<NoteEntry> {
-        let q = query.trim().to_ascii_lowercase();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, title, body, source_url, updated_at FROM notes ORDER BY updated_at DESC, id DESC",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |r| {
-            Ok(NoteEntry {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                body: r.get(2)?,
-                source_url: r.get(3)?,
-                updated_at: r.get(4)?,
-            })
-        })
-        .map(|rows| {
-            rows.flatten()
-                .filter(|n| {
-                    q.is_empty()
-                        || n.title.to_ascii_lowercase().contains(&q)
-                        || n.body.to_ascii_lowercase().contains(&q)
-                        || n.source_url.to_ascii_lowercase().contains(&q)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-    }
-
-    pub fn create_note(&self, title: &str, body: &str, source_url: &str) -> i64 {
-        let clean_title = if title.trim().is_empty() {
-            "Untitled note"
-        } else {
-            title.trim()
-        };
-        let _ = self.conn.execute(
-            "INSERT INTO notes (title, body, source_url, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![clean_title, body, source_url.trim(), unix_now()],
-        );
-        self.conn.last_insert_rowid()
-    }
-
-    pub fn update_note(&self, id: i64, title: &str, body: &str) {
-        let clean_title = if title.trim().is_empty() {
-            "Untitled note"
-        } else {
-            title.trim()
-        };
-        let _ = self.conn.execute(
-            "UPDATE notes SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4",
-            params![clean_title, body, unix_now(), id],
-        );
-    }
-
-    pub fn delete_note(&self, id: i64) {
-        let _ = self.conn.execute("DELETE FROM notes WHERE id = ?1", params![id]);
     }
 
     pub fn get_site_prefs(&self, host: &str) -> Option<SitePref> {
@@ -1317,6 +1316,109 @@ impl Storage {
                 |r| r.get(0),
             )
             .ok()
+    }
+
+    pub fn insert_download_history(
+        &self,
+        filename: &str,
+        path: &str,
+        source_url: &str,
+        total_bytes: u64,
+        received_bytes: u64,
+        status: &str,
+        is_torrent: bool,
+    ) -> i64 {
+        let now = unix_now();
+        let completed_at = if status == "Complete" || status == "Interrupted" {
+            now
+        } else {
+            0
+        };
+        if self
+            .conn
+            .execute(
+                "INSERT INTO download_history (filename, path, source_url, total_bytes, received_bytes, status, is_torrent, started_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    filename,
+                    path,
+                    source_url,
+                    total_bytes as i64,
+                    received_bytes as i64,
+                    status,
+                    if is_torrent { 1i64 } else { 0i64 },
+                    now,
+                    completed_at
+                ],
+            )
+            .is_ok()
+        {
+            self.conn.last_insert_rowid()
+        } else {
+            0
+        }
+    }
+
+    pub fn update_download_history(
+        &self,
+        id: i64,
+        received_bytes: u64,
+        total_bytes: u64,
+        status: &str,
+        completed: bool,
+    ) {
+        if id <= 0 {
+            return;
+        }
+        let completed_at = if completed { unix_now() } else { 0 };
+        let _ = self.conn.execute(
+            "UPDATE download_history SET received_bytes = ?2, total_bytes = CASE WHEN ?3 > 0 THEN ?3 ELSE total_bytes END, status = ?4, completed_at = CASE WHEN ?5 > 0 THEN ?5 ELSE completed_at END WHERE id = ?1",
+            params![id, received_bytes as i64, total_bytes as i64, status, completed_at],
+        );
+    }
+
+    pub fn list_download_history(&self, limit: usize) -> Vec<DownloadHistoryRecord> {
+        let mut out = Vec::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, filename, path, source_url, total_bytes, received_bytes, status, is_torrent, started_at, completed_at FROM download_history ORDER BY started_at DESC, id DESC LIMIT ?1",
+        ) else {
+            return out;
+        };
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let total: i64 = r.get(4)?;
+            let received: i64 = r.get(5)?;
+            let is_t: i64 = r.get(7)?;
+            Ok(DownloadHistoryRecord {
+                id: r.get(0)?,
+                filename: r.get(1)?,
+                path: r.get(2)?,
+                source_url: r.get(3)?,
+                total_bytes: total.max(0) as u64,
+                received_bytes: received.max(0) as u64,
+                status: r.get(6)?,
+                is_torrent: is_t != 0,
+                started_at: r.get(8)?,
+                completed_at: r.get(9)?,
+            })
+        });
+        if let Ok(iter) = rows {
+            for item in iter.flatten() {
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    pub fn delete_download_history(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM download_history WHERE id = ?1", params![id]);
+    }
+
+    pub fn clear_completed_download_history(&self) {
+        let _ = self.conn.execute(
+            "DELETE FROM download_history WHERE status IN ('Complete', 'Interrupted')",
+            [],
+        );
     }
 
     #[cfg(test)]
@@ -2028,23 +2130,6 @@ mod tests {
     }
 
     #[test]
-    fn notes_crud_and_search() {
-        let db = Storage::open_in_memory().unwrap();
-        let id = db.create_note("API Ideas", "Try WebView2 CDP", "https://docs.microsoft.com");
-        assert_eq!(db.list_notes("").len(), 1);
-        assert_eq!(db.list_notes("cdp").len(), 1);
-        assert!(db.list_notes("nonexistent").is_empty());
-
-        db.update_note(id, "CDP Ideas", "Screenshots & site data");
-        let updated = db.list_notes("screenshots");
-        assert_eq!(updated.len(), 1);
-        assert_eq!(updated[0].title, "CDP Ideas");
-
-        db.delete_note(id);
-        assert!(db.list_notes("").is_empty());
-    }
-
-    #[test]
     fn site_prefs_zoom_and_css_crud() {
         let db = Storage::open_in_memory().unwrap();
         assert!(db.get_site_prefs("example.com").is_none());
@@ -2226,5 +2311,82 @@ mod tests {
         assert_eq!(db.get_video_resume("yt:abc123"), Some(320));
         db.delete_video_resume("yt:abc123");
         assert!(db.get_video_resume("yt:abc123").is_none());
+    }
+
+    #[test]
+    fn download_history_crud_and_clear_completed() {
+        let db = Storage::open_in_memory().unwrap();
+        let id1 = db.insert_download_history(
+            "setup.exe",
+            "C:\\Downloads\\setup.exe",
+            "https://example.com/setup.exe",
+            1024,
+            0,
+            "Downloading",
+            false,
+        );
+        assert!(id1 > 0);
+        db.update_download_history(id1, 1024, 1024, "Complete", true);
+
+        let id2 = db.insert_download_history(
+            "ubuntu.iso",
+            "C:\\Downloads\\ubuntu.iso",
+            "magnet:?xt=urn:btih:123",
+            4096,
+            2048,
+            "Downloading",
+            true,
+        );
+        let id3 = db.insert_download_history(
+            "broken.zip",
+            "C:\\Downloads\\broken.zip",
+            "https://example.com/broken.zip",
+            2048,
+            100,
+            "Interrupted",
+            false,
+        );
+
+        let list = db.list_download_history(20);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, id3);
+        assert!(list.iter().any(|r| r.id == id1 && r.status == "Complete" && r.completed_at > 0));
+        assert!(list.iter().any(|r| r.id == id2 && r.is_torrent));
+
+        db.clear_completed_download_history();
+        let after_clear = db.list_download_history(20);
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].id, id2);
+
+        db.delete_download_history(id2);
+        assert!(db.list_download_history(20).is_empty());
+    }
+
+    #[test]
+    fn history_delete_and_bookmark_upsert_delete() {
+        let db = Storage::open_in_memory().unwrap();
+        db.record_visit("https://a.example", "Site A");
+        db.record_visit("https://b.example", "Site B");
+        db.delete_history_url("https://a.example");
+        let hist = db.search_history("", 20);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].url, "https://b.example");
+
+        db.upsert_bookmark("https://rust-lang.org", "Rust", "Dev");
+        let b1 = db.search_bookmarks("", 20);
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].title, "Rust");
+        assert_eq!(b1[0].folder, "Dev");
+        let created = b1[0].created_at;
+
+        db.upsert_bookmark("https://rust-lang.org", "Rust Lang", "Systems");
+        let b2 = db.search_bookmarks("", 20);
+        assert_eq!(b2.len(), 1);
+        assert_eq!(b2[0].title, "Rust Lang");
+        assert_eq!(b2[0].folder, "Systems");
+        assert_eq!(b2[0].created_at, created);
+
+        db.delete_bookmark_url("https://rust-lang.org");
+        assert!(db.search_bookmarks("", 20).is_empty());
     }
 }

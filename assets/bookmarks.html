@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bookmarks</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 100ms;
+      --dur-med: 155ms;
+    }
+    html.motion-reduced { --dur-fast: 60ms; --dur-med: 90ms; }
+    html.motion-off *, html.motion-off *::before, html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      color-scheme: dark; background: #0c0e13; color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 12.5px; -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: "Cascadia Mono", Consolas, ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    .layout { display: flex; width: 100%; height: 100%; }
+
+    .rail {
+      width: 224px; flex-shrink: 0; background: #101217;
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; flex-direction: column; padding: 18px 12px 12px; user-select: none;
+    }
+    .rail-title {
+      font-size: 14px; font-weight: 600; color: #f8fafc;
+      padding: 0 10px 12px; margin-bottom: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-wrap { position: relative; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; flex: 1; min-height: 0; }
+    .nav-indicator {
+      position: absolute; left: 0; right: 0; top: 0; height: 32px; border-radius: 5px;
+      background: #161922; border: 1px solid rgba(255, 255, 255, 0.08);
+      pointer-events: none; transition: transform var(--dur-med) var(--ease-out);
+    }
+    .nav-btn {
+      position: relative; z-index: 1; height: 32px; padding: 0 10px; border: 0; border-radius: 5px;
+      background: transparent; color: #8f98a8; font-family: inherit; font-size: 12.5px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer;
+      flex-shrink: 0; transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+    .nav-btn span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .nav-btn:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.03); }
+    .nav-btn.active { color: #f8fafc; font-weight: 500; background: transparent; }
+    .nav-count { font-size: 11px; color: #64748b; flex-shrink: 0; }
+    .nav-btn.active .nav-count { color: #cbd5e1; }
+
+    .add-rail-btn {
+      margin-top: 10px; height: 32px; padding: 0 10px; border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.14); background: transparent;
+      color: #e2e8f0; font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .add-rail-btn:hover { background: rgba(255, 255, 255, 0.06); border-color: rgba(203, 213, 225, 0.35); }
+
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #0c0e13; }
+    .toolbar {
+      display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+      background: #0f1116; border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-shrink: 0;
+    }
+    .search-wrap { position: relative; flex: 1; max-width: 420px; }
+    .search-icon {
+      position: absolute; left: 9px; top: 50%; transform: translateY(-50%);
+      pointer-events: none; color: #64748b; display: flex;
+    }
+    .input {
+      height: 30px; padding: 0 10px; border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.11); background: #101217; color: #f8fafc;
+      font-family: inherit; font-size: 12.5px; outline: none;
+    }
+    .input::placeholder { color: #64748b; }
+    .input:focus { border-color: #cbd5e1; }
+    .search-input { width: 100%; padding-left: 30px; }
+
+    .btn {
+      height: 30px; padding: 0 12px; border-radius: 4px; font-family: inherit; font-size: 12px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .btn-primary { border: 0; background: #e2e8f0; color: #090a0d; }
+    .btn-primary:hover { background: #f8fafc; }
+    .btn-ghost { border: 1px solid rgba(255, 255, 255, 0.13); background: transparent; color: #cbd5e1; }
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.06); color: #f8fafc; }
+
+    .form-bar {
+      display: none; flex-wrap: wrap; align-items: center; gap: 8px;
+      padding: 10px 16px; background: #12151c;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-shrink: 0;
+    }
+    .form-bar.open { display: flex; }
+    .form-bar .input { flex: 1; min-width: 160px; }
+    .form-bar .input.folder-in { max-width: 170px; }
+
+    .table-row {
+      display: grid; grid-template-columns: minmax(220px, 1fr) 130px 92px 124px;
+      gap: 12px; align-items: center; padding: 9px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      cursor: pointer; transition: background-color 90ms ease;
+    }
+    .table-head {
+      padding: 8px 16px; font-size: 11px; font-weight: 500; text-transform: uppercase;
+      letter-spacing: 0.05em; color: #64748b; background: #0e1015;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08); cursor: default; user-select: none;
+    }
+    .table-body { flex: 1; min-height: 0; overflow-y: auto; }
+    .table-body::-webkit-scrollbar { width: 7px; }
+    .table-body::-webkit-scrollbar-track { background: transparent; }
+    .table-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; }
+    .table-body .table-row:hover { background: rgba(255, 255, 255, 0.035); }
+
+    .name-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .domain-badge {
+      width: 28px; height: 28px; border-radius: 5px; background: #101217;
+      border: 1px solid rgba(255, 255, 255, 0.09); color: #cbd5e1;
+      font-size: 11px; font-weight: 600; text-transform: uppercase;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .name-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .title-txt { font-size: 12.5px; font-weight: 500; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .url-txt { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .folder-pill {
+      display: inline-flex; align-items: center; max-width: 100%; height: 20px; padding: 0 7px;
+      border-radius: 4px; background: rgba(255, 255, 255, 0.06); color: #cbd5e1;
+      font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .folder-pill.empty { background: transparent; color: #475569; padding: 0; }
+    .num-cell { text-align: right; font-size: 11.5px; color: #8f98a8; white-space: nowrap; }
+    .actions-cell { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+
+    .btn-icon {
+      width: 26px; height: 26px; padding: 0; border-radius: 4px;
+      border: 1px solid transparent; background: transparent; color: #8f98a8;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .btn-icon:hover { background: rgba(255, 255, 255, 0.08); color: #f8fafc; border-color: rgba(255, 255, 255, 0.1); }
+    .btn-icon.danger:hover { background: rgba(244, 63, 94, 0.14); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+
+    .empty {
+      padding: 64px 20px; text-align: center; color: #64748b;
+      display: flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    .empty-title { font-size: 13.5px; font-weight: 500; color: #cbd5e1; }
+    .toast {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(8px);
+      background: #161922; border: 1px solid rgba(255, 255, 255, 0.14); color: #f8fafc;
+      font-size: 12px; padding: 7px 14px; border-radius: 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      opacity: 0; pointer-events: none; transition: opacity 140ms ease, transform 160ms var(--ease-out);
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="rail">
+      <div class="rail-title">Bookmarks</div>
+      <nav class="nav-wrap" id="folderNav">
+        <div class="nav-indicator" id="navIndicator"></div>
+      </nav>
+      <button type="button" class="add-rail-btn" id="addRailBtn">+ Add Bookmark</button>
+    </aside>
+
+    <main class="main">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <span class="search-icon">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </span>
+          <input type="text" class="input search-input" id="searchInput" placeholder="Search bookmarks..." />
+        </div>
+        <button type="button" class="btn btn-primary" id="addTopBtn" style="margin-left:auto;">+ Add Bookmark</button>
+      </div>
+
+      <form class="form-bar" id="bmForm">
+        <input type="text" class="input" id="bmTitle" placeholder="Title" />
+        <input type="text" class="input" id="bmUrl" placeholder="https://example.com" required />
+        <input type="text" class="input folder-in" id="bmFolder" placeholder="Folder (optional)" />
+        <button type="submit" class="btn btn-primary">Save</button>
+        <button type="button" class="btn btn-ghost" id="bmCancel">Cancel</button>
+      </form>
+
+      <div class="table-row table-head">
+        <div>Bookmark / URL</div>
+        <div>Folder</div>
+        <div style="text-align:right;">Added</div>
+        <div style="text-align:right;">Actions</div>
+      </div>
+
+      <div class="table-body" id="tableBody"></div>
+    </main>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (() => {
+      const UNSORTED_KEY = "__unsorted__";
+      const ICONS = {
+        edit: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>`,
+        open: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`,
+        copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
+      };
+
+      let state = { folder: "all", search: "", entries: [] };
+      let editingOriginalUrl = null;
+      let toastTimer = null;
+
+      const folderNav = document.getElementById("folderNav");
+      const navIndicator = document.getElementById("navIndicator");
+      const searchInput = document.getElementById("searchInput");
+      const bmForm = document.getElementById("bmForm");
+      const bmTitle = document.getElementById("bmTitle");
+      const bmUrl = document.getElementById("bmUrl");
+      const bmFolder = document.getElementById("bmFolder");
+      const tableBody = document.getElementById("tableBody");
+      const toastEl = document.getElementById("toast");
+
+      function send(payload) {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify(payload));
+        }
+      }
+
+      function applyMotionMode(mode) {
+        document.documentElement.classList.remove("motion-reduced", "motion-off");
+        if (mode === "reduced") document.documentElement.classList.add("motion-reduced");
+        else if (mode === "off") document.documentElement.classList.add("motion-off");
+      }
+
+      function showToast(text) {
+        toastEl.textContent = text;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+      }
+
+      function hostOf(url) {
+        try { return new URL(url).hostname.replace(/^www\./i, ""); } catch (_) { return ""; }
+      }
+
+      function fmtDate(entry) {
+        const ts = Number(entry.created_at ?? entry.createdAt) || 0;
+        if (ts <= 0) return "";
+        return new Date(ts * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+      }
+
+      function openForm(entry) {
+        editingOriginalUrl = entry ? entry.url : null;
+        bmTitle.value = entry ? (entry.title || "") : "";
+        bmUrl.value = entry ? (entry.url || "") : "";
+        bmFolder.value = entry ? (entry.folder || "") : (state.folder !== "all" && state.folder !== UNSORTED_KEY ? state.folder : "");
+        bmForm.classList.add("open");
+        bmTitle.focus();
+      }
+
+      function closeForm() {
+        editingOriginalUrl = null;
+        bmForm.classList.remove("open");
+        bmForm.reset();
+      }
+
+      function buildFolders() {
+        const folders = new Set();
+        let hasUnsorted = false;
+        state.entries.forEach(e => {
+          const f = String(e.folder || "").trim();
+          if (f) folders.add(f);
+          else hasUnsorted = true;
+        });
+        const items = [{ id: "all", label: "All Bookmarks" }];
+        [...folders].sort((a, b) => a.localeCompare(b)).forEach(f => items.push({ id: f, label: f }));
+        if (hasUnsorted && folders.size > 0) items.push({ id: UNSORTED_KEY, label: "Unsorted" });
+        return items;
+      }
+
+      function renderNav() {
+        const items = buildFolders();
+        if (!items.some(i => i.id === state.folder)) state.folder = "all";
+        folderNav.querySelectorAll(".nav-btn").forEach(el => el.remove());
+        items.forEach(item => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "nav-btn" + (state.folder === item.id ? " active" : "");
+          const count = state.entries.filter(e => {
+            const f = String(e.folder || "").trim();
+            if (item.id === "all") return true;
+            if (item.id === UNSORTED_KEY) return !f;
+            return f === item.id;
+          }).length;
+          const labelSpan = document.createElement("span");
+          labelSpan.textContent = item.label;
+          const cntSpan = document.createElement("span");
+          cntSpan.className = "nav-count mono";
+          cntSpan.textContent = String(count);
+          btn.appendChild(labelSpan);
+          btn.appendChild(cntSpan);
+          btn.addEventListener("click", () => { state.folder = item.id; render(); });
+          folderNav.appendChild(btn);
+        });
+        const idx = Math.max(0, items.findIndex(i => i.id === state.folder));
+        navIndicator.style.transform = `translateY(${idx * 34}px)`;
+      }
+
+      function makeBtn(icon, title, cls, onClick) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-icon" + (cls ? ` ${cls}` : "");
+        b.title = title;
+        b.innerHTML = icon;
+        b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+        return b;
+      }
+
+      function renderRows() {
+        const q = state.search.trim().toLowerCase();
+        const filtered = state.entries.filter(e => {
+          const f = String(e.folder || "").trim();
+          if (state.folder === UNSORTED_KEY && f) return false;
+          if (state.folder !== "all" && state.folder !== UNSORTED_KEY && f !== state.folder) return false;
+          if (!q) return true;
+          return String(e.title || "").toLowerCase().includes(q)
+            || String(e.url || "").toLowerCase().includes(q)
+            || f.toLowerCase().includes(q);
+        });
+
+        tableBody.innerHTML = "";
+        if (!filtered.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.innerHTML = state.entries.length
+            ? `<div class="empty-title">No matching bookmarks</div><div>Try another search or folder.</div>`
+            : `<div class="empty-title">No bookmarks yet</div><div>Press Ctrl+D on any page or click + Add Bookmark.</div>`;
+          tableBody.appendChild(empty);
+          return;
+        }
+
+        filtered.forEach(e => {
+          const h = hostOf(e.url);
+          const f = String(e.folder || "").trim();
+          const row = document.createElement("div");
+          row.className = "table-row";
+          row.addEventListener("click", (ev) => send({ type: "bookmarks_open", url: e.url, newTab: !!(ev.ctrlKey || ev.metaKey) }));
+          row.addEventListener("auxclick", (ev) => {
+            if (ev.button === 1) { ev.preventDefault(); send({ type: "bookmarks_open", url: e.url, newTab: true }); }
+          });
+
+          const nameCell = document.createElement("div");
+          nameCell.className = "name-cell";
+          const badge = document.createElement("div");
+          badge.className = "domain-badge";
+          badge.textContent = (h || e.title || "?").charAt(0).toUpperCase();
+          const meta = document.createElement("div");
+          meta.className = "name-meta";
+          const t = document.createElement("div");
+          t.className = "title-txt";
+          t.textContent = e.title || e.url;
+          const u = document.createElement("div");
+          u.className = "url-txt";
+          u.textContent = e.url;
+          meta.appendChild(t); meta.appendChild(u);
+          nameCell.appendChild(badge); nameCell.appendChild(meta);
+          row.appendChild(nameCell);
+
+          const fCell = document.createElement("div");
+          const pill = document.createElement("span");
+          pill.className = "folder-pill" + (f ? "" : " empty");
+          pill.textContent = f || "—";
+          fCell.appendChild(pill);
+          row.appendChild(fCell);
+
+          const dCell = document.createElement("div");
+          dCell.className = "num-cell mono";
+          dCell.textContent = fmtDate(e);
+          row.appendChild(dCell);
+
+          const acts = document.createElement("div");
+          acts.className = "actions-cell";
+          acts.appendChild(makeBtn(ICONS.edit, "Edit", "", () => openForm(e)));
+          acts.appendChild(makeBtn(ICONS.open, "Open in new tab", "", () => send({ type: "bookmarks_open", url: e.url, newTab: true })));
+          acts.appendChild(makeBtn(ICONS.copy, "Copy URL", "", () => { send({ type: "copy_text", text: e.url }); showToast("URL copied"); }));
+          acts.appendChild(makeBtn(ICONS.trash, "Delete", "danger", () => send({ type: "bookmarks_delete", url: e.url })));
+          row.appendChild(acts);
+
+          tableBody.appendChild(row);
+        });
+      }
+
+      function render() {
+        renderNav();
+        renderRows();
+      }
+
+      document.getElementById("addRailBtn").addEventListener("click", () => openForm(null));
+      document.getElementById("addTopBtn").addEventListener("click", () => openForm(null));
+      document.getElementById("bmCancel").addEventListener("click", closeForm);
+
+      bmForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = bmUrl.value.trim();
+        if (!url) return;
+        if (editingOriginalUrl && editingOriginalUrl !== url) {
+          send({ type: "bookmarks_delete", url: editingOriginalUrl });
+        }
+        send({
+          type: "bookmarks_upsert",
+          url,
+          title: bmTitle.value.trim() || url,
+          folder: bmFolder.value.trim()
+        });
+        closeForm();
+        showToast("Bookmark saved");
+      });
+
+      searchInput.addEventListener("input", () => {
+        state.search = searchInput.value;
+        renderRows();
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "f" || e.key === "F")) {
+          e.preventDefault(); searchInput.focus(); searchInput.select();
+        } else if (e.key === "Escape" && bmForm.classList.contains("open")) {
+          closeForm();
+        }
+      });
+
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener("message", (event) => {
+          let msg = event.data;
+          if (typeof msg === "string") {
+            try { msg = JSON.parse(msg); } catch (_) { return; }
+          }
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "bookmarks_state") {
+            applyMotionMode(msg.motionMode);
+            state.entries = Array.isArray(msg.entries) ? msg.entries : [];
+            render();
+          }
+        });
+      }
+
+      render();
+      send({ type: "bookmarks_ready" });
+    })();
+  </script>
+</body>
+</html>

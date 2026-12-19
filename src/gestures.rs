@@ -32,7 +32,6 @@ pub enum GestureAction {
     DuplicateTab,
     CopyLink,
     CopyText,
-    ClipToScratchpad,
 }
 
 /// Complete configurable gesture map persisted in %LOCALAPPDATA%\Edgey\gestures.toml.

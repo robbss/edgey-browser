@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>History</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 100ms;
+      --dur-med: 155ms;
+    }
+    html.motion-reduced { --dur-fast: 60ms; --dur-med: 90ms; }
+    html.motion-off *, html.motion-off *::before, html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      color-scheme: dark; background: #0c0e13; color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 12.5px; -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: "Cascadia Mono", Consolas, ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+    .layout { display: flex; width: 100%; height: 100%; }
+
+    .rail {
+      width: 224px; flex-shrink: 0; background: #101217;
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; flex-direction: column; padding: 18px 12px 12px; user-select: none;
+    }
+    .rail-title {
+      font-size: 14px; font-weight: 600; color: #f8fafc;
+      padding: 0 10px 12px; margin-bottom: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-wrap { position: relative; display: flex; flex-direction: column; gap: 2px; }
+    .nav-indicator {
+      position: absolute; left: 0; right: 0; top: 0; height: 32px; border-radius: 5px;
+      background: #161922; border: 1px solid rgba(255, 255, 255, 0.08);
+      pointer-events: none; transition: transform var(--dur-med) var(--ease-out);
+    }
+    .nav-btn {
+      position: relative; z-index: 1; height: 32px; padding: 0 10px; border: 0; border-radius: 5px;
+      background: transparent; color: #8f98a8; font-family: inherit; font-size: 12.5px;
+      display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+      transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+    .nav-btn:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.03); }
+    .nav-btn.active { color: #f8fafc; font-weight: 500; background: transparent; }
+    .nav-count { font-size: 11px; color: #64748b; }
+    .nav-btn.active .nav-count { color: #cbd5e1; }
+
+    .top-sites {
+      margin-top: 20px; padding: 10px; border-radius: 6px;
+      background: #0c0e13; border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .section-label {
+      font-size: 10.5px; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.05em; color: #64748b; padding: 0 2px;
+    }
+    .site-chip {
+      height: 26px; padding: 0 6px; border: 0; border-radius: 4px;
+      background: transparent; color: #cbd5e1; font-family: inherit; font-size: 11.5px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer;
+      text-align: left;
+    }
+    .site-chip:hover { background: rgba(255, 255, 255, 0.06); color: #f8fafc; }
+    .site-chip span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .site-chip span:last-child { color: #64748b; font-size: 10.5px; flex-shrink: 0; }
+
+    .clear-btn {
+      margin-top: auto; height: 32px; padding: 0 10px; border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.12); background: transparent;
+      color: #cbd5e1; font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    }
+    .clear-btn:hover { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
+    .clear-btn.confirm { background: rgba(244, 63, 94, 0.22); border-color: rgba(244, 63, 94, 0.55); color: #fecdd3; }
+    .clear-btn:disabled { opacity: 0.4; cursor: default; }
+
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #0c0e13; }
+    .toolbar {
+      display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+      background: #0f1116; border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-shrink: 0;
+    }
+    .search-wrap { position: relative; flex: 1; max-width: 420px; }
+    .search-icon {
+      position: absolute; left: 9px; top: 50%; transform: translateY(-50%);
+      pointer-events: none; color: #64748b; display: flex;
+    }
+    .input {
+      width: 100%; height: 30px; padding: 0 10px 0 30px; border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.11); background: #101217; color: #f8fafc;
+      font-family: inherit; font-size: 12.5px; outline: none;
+    }
+    .input::placeholder { color: #64748b; }
+    .input:focus { border-color: #cbd5e1; }
+    .total-label { margin-left: auto; font-size: 11.5px; color: #64748b; white-space: nowrap; }
+
+    .table-row {
+      display: grid; grid-template-columns: minmax(220px, 1fr) 72px 86px 96px;
+      gap: 12px; align-items: center; padding: 9px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      cursor: pointer; transition: background-color 90ms ease;
+    }
+    .table-head {
+      padding: 8px 16px; font-size: 11px; font-weight: 500; text-transform: uppercase;
+      letter-spacing: 0.05em; color: #64748b; background: #0e1015;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08); cursor: default; user-select: none;
+    }
+    .table-body { flex: 1; min-height: 0; overflow-y: auto; }
+    .table-body::-webkit-scrollbar { width: 7px; }
+    .table-body::-webkit-scrollbar-track { background: transparent; }
+    .table-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; }
+    .table-body .table-row:hover { background: rgba(255, 255, 255, 0.035); }
+
+    .group-header {
+      padding: 6px 16px; font-size: 10.5px; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.06em; color: #64748b; background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05); user-select: none;
+    }
+    .name-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .domain-badge {
+      width: 28px; height: 28px; border-radius: 5px; background: #101217;
+      border: 1px solid rgba(255, 255, 255, 0.09); color: #cbd5e1;
+      font-size: 11px; font-weight: 600; text-transform: uppercase;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .name-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .title-txt { font-size: 12.5px; font-weight: 500; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .url-txt { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .num-cell { text-align: right; font-size: 11.5px; color: #8f98a8; white-space: nowrap; }
+    .actions-cell { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+
+    .btn-icon {
+      width: 26px; height: 26px; padding: 0; border-radius: 4px;
+      border: 1px solid transparent; background: transparent; color: #8f98a8;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .btn-icon:hover { background: rgba(255, 255, 255, 0.08); color: #f8fafc; border-color: rgba(255, 255, 255, 0.1); }
+    .btn-icon.danger:hover { background: rgba(244, 63, 94, 0.14); color: #fda4af; border-color: rgba(244, 63, 94, 0.3); }
+
+    .empty {
+      padding: 64px 20px; text-align: center; color: #64748b;
+      display: flex; flex-direction: column; align-items: center; gap: 6px;
+    }
+    .empty-title { font-size: 13.5px; font-weight: 500; color: #cbd5e1; }
+    .toast {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(8px);
+      background: #161922; border: 1px solid rgba(255, 255, 255, 0.14); color: #f8fafc;
+      font-size: 12px; padding: 7px 14px; border-radius: 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      opacity: 0; pointer-events: none; transition: opacity 140ms ease, transform 160ms var(--ease-out);
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="rail">
+      <div class="rail-title">History</div>
+      <nav class="nav-wrap" id="filterNav">
+        <div class="nav-indicator" id="navIndicator"></div>
+      </nav>
+
+      <div class="top-sites" id="topSitesBox" style="display:none;">
+        <div class="section-label">Top Sites</div>
+        <div id="topSitesList" style="display:flex;flex-direction:column;gap:2px;"></div>
+      </div>
+
+      <button type="button" class="clear-btn" id="clearAllBtn">Clear All History</button>
+    </aside>
+
+    <main class="main">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <span class="search-icon">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </span>
+          <input type="text" class="input" id="searchInput" placeholder="Search history..." />
+        </div>
+        <span class="total-label mono" id="totalLabel">0 entries</span>
+      </div>
+
+      <div class="table-row table-head">
+        <div>Page / URL</div>
+        <div style="text-align:right;">Visits</div>
+        <div style="text-align:right;">Visited</div>
+        <div style="text-align:right;">Actions</div>
+      </div>
+
+      <div class="table-body" id="tableBody"></div>
+    </main>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (() => {
+      const FILTERS = [
+        { id: "all", label: "All" },
+        { id: "today", label: "Today" },
+        { id: "yesterday", label: "Yesterday" },
+        { id: "week", label: "Past 7 Days" },
+        { id: "earlier", label: "Earlier" }
+      ];
+
+      const ICONS = {
+        open: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`,
+        copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
+      };
+
+      let state = { filter: "all", search: "", entries: [] };
+      let clearConfirm = false;
+      let clearTimer = null;
+      let toastTimer = null;
+
+      const filterNav = document.getElementById("filterNav");
+      const navIndicator = document.getElementById("navIndicator");
+      const topSitesBox = document.getElementById("topSitesBox");
+      const topSitesList = document.getElementById("topSitesList");
+      const clearAllBtn = document.getElementById("clearAllBtn");
+      const searchInput = document.getElementById("searchInput");
+      const totalLabel = document.getElementById("totalLabel");
+      const tableBody = document.getElementById("tableBody");
+      const toastEl = document.getElementById("toast");
+
+      function send(payload) {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify(payload));
+        }
+      }
+
+      function applyMotionMode(mode) {
+        document.documentElement.classList.remove("motion-reduced", "motion-off");
+        if (mode === "reduced") document.documentElement.classList.add("motion-reduced");
+        else if (mode === "off") document.documentElement.classList.add("motion-off");
+      }
+
+      function showToast(text) {
+        toastEl.textContent = text;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+      }
+
+      function hostOf(url) {
+        try { return new URL(url).hostname.replace(/^www\./i, ""); } catch (_) { return ""; }
+      }
+
+      function dayBounds() {
+        const now = new Date();
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        return {
+          today,
+          yesterday: today - 86400 * 1000,
+          week: today - 6 * 86400 * 1000
+        };
+      }
+
+      function bucketOf(entry) {
+        const ms = (Number(entry.last_visited ?? entry.lastVisited) || 0) * 1000;
+        const b = dayBounds();
+        if (ms >= b.today) return "today";
+        if (ms >= b.yesterday) return "yesterday";
+        if (ms >= b.week) return "week";
+        return "earlier";
+      }
+
+      function groupLabel(entry) {
+        const k = bucketOf(entry);
+        if (k === "today") return "Today";
+        if (k === "yesterday") return "Yesterday";
+        return "Earlier";
+      }
+
+      function fmtTime(entry) {
+        const ts = Number(entry.last_visited ?? entry.lastVisited) || 0;
+        if (ts <= 0) return "";
+        const d = new Date(ts * 1000);
+        if (d.getTime() >= dayBounds().today) {
+          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+        }
+        return d.toLocaleDateString([], { month: "short", day: "numeric" });
+      }
+
+      function renderNav() {
+        filterNav.querySelectorAll(".nav-btn").forEach(el => el.remove());
+        FILTERS.forEach((f) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "nav-btn" + (state.filter === f.id ? " active" : "");
+          const count = f.id === "all"
+            ? state.entries.length
+            : state.entries.filter(e => {
+                const k = bucketOf(e);
+                return f.id === "week" ? (k === "today" || k === "yesterday" || k === "week") : k === f.id;
+              }).length;
+          btn.innerHTML = `<span>${f.label}</span><span class="nav-count mono">${count}</span>`;
+          btn.addEventListener("click", () => { state.filter = f.id; render(); });
+          filterNav.appendChild(btn);
+        });
+        const idx = Math.max(0, FILTERS.findIndex(f => f.id === state.filter));
+        navIndicator.style.transform = `translateY(${idx * 34}px)`;
+      }
+
+      function renderTopSites() {
+        const counts = new Map();
+        state.entries.forEach(e => {
+          const h = hostOf(e.url);
+          if (!h) return;
+          counts.set(h, (counts.get(h) || 0) + (Number(e.visit_count ?? e.visitCount) || 1));
+        });
+        const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+        if (!top.length) { topSitesBox.style.display = "none"; return; }
+        topSitesBox.style.display = "flex";
+        topSitesList.innerHTML = "";
+        top.forEach(([host, n]) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "site-chip";
+          b.title = `Filter by ${host}`;
+          const name = document.createElement("span");
+          name.textContent = host;
+          const cnt = document.createElement("span");
+          cnt.className = "mono";
+          cnt.textContent = `${n}`;
+          b.appendChild(name);
+          b.appendChild(cnt);
+          b.addEventListener("click", () => {
+            state.search = host;
+            searchInput.value = host;
+            renderRows();
+          });
+          topSitesList.appendChild(b);
+        });
+      }
+
+      function makeBtn(icon, title, cls, onClick) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-icon" + (cls ? ` ${cls}` : "");
+        b.title = title;
+        b.innerHTML = icon;
+        b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+        return b;
+      }
+
+      function renderRows() {
+        const q = state.search.trim().toLowerCase();
+        const filtered = state.entries.filter(e => {
+          if (state.filter !== "all") {
+            const k = bucketOf(e);
+            if (state.filter === "week") {
+              if (k !== "today" && k !== "yesterday" && k !== "week") return false;
+            } else if (k !== state.filter) {
+              return false;
+            }
+          }
+          if (!q) return true;
+          return String(e.title || "").toLowerCase().includes(q) || String(e.url || "").toLowerCase().includes(q);
+        });
+
+        totalLabel.textContent = `${filtered.length} ${filtered.length === 1 ? "entry" : "entries"}`;
+        clearAllBtn.disabled = state.entries.length === 0;
+        tableBody.innerHTML = "";
+
+        if (!filtered.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.innerHTML = state.entries.length
+            ? `<div class="empty-title">No matching history</div><div>Try a different search or time range.</div>`
+            : `<div class="empty-title">No browsing history</div><div>Pages you visit will show up here.</div>`;
+          tableBody.appendChild(empty);
+          return;
+        }
+
+        ["Today", "Yesterday", "Earlier"].forEach(label => {
+          const list = filtered.filter(e => groupLabel(e) === label);
+          if (!list.length) return;
+          const gh = document.createElement("div");
+          gh.className = "group-header";
+          gh.textContent = label;
+          tableBody.appendChild(gh);
+
+          list.forEach(e => {
+            const h = hostOf(e.url);
+            const visits = Number(e.visit_count ?? e.visitCount) || 1;
+            const row = document.createElement("div");
+            row.className = "table-row";
+            row.addEventListener("click", (ev) => send({ type: "history_open", url: e.url, newTab: !!(ev.ctrlKey || ev.metaKey) }));
+            row.addEventListener("auxclick", (ev) => {
+              if (ev.button === 1) { ev.preventDefault(); send({ type: "history_open", url: e.url, newTab: true }); }
+            });
+
+            const nameCell = document.createElement("div");
+            nameCell.className = "name-cell";
+            const badge = document.createElement("div");
+            badge.className = "domain-badge";
+            badge.textContent = (h || e.title || "?").charAt(0).toUpperCase();
+            const meta = document.createElement("div");
+            meta.className = "name-meta";
+            const t = document.createElement("div");
+            t.className = "title-txt";
+            t.textContent = e.title || e.url;
+            const u = document.createElement("div");
+            u.className = "url-txt";
+            u.textContent = e.url;
+            meta.appendChild(t); meta.appendChild(u);
+            nameCell.appendChild(badge); nameCell.appendChild(meta);
+            row.appendChild(nameCell);
+
+            const vCell = document.createElement("div");
+            vCell.className = "num-cell mono";
+            vCell.textContent = `${visits}×`;
+            row.appendChild(vCell);
+
+            const tCell = document.createElement("div");
+            tCell.className = "num-cell mono";
+            tCell.textContent = fmtTime(e);
+            row.appendChild(tCell);
+
+            const acts = document.createElement("div");
+            acts.className = "actions-cell";
+            acts.appendChild(makeBtn(ICONS.open, "Open in new tab", "", () => send({ type: "history_open", url: e.url, newTab: true })));
+            acts.appendChild(makeBtn(ICONS.copy, "Copy URL", "", () => { send({ type: "copy_text", text: e.url }); showToast("URL copied"); }));
+            acts.appendChild(makeBtn(ICONS.trash, "Delete", "danger", () => send({ type: "history_delete_url", url: e.url })));
+            row.appendChild(acts);
+
+            tableBody.appendChild(row);
+          });
+        });
+      }
+
+      function render() {
+        renderNav();
+        renderTopSites();
+        renderRows();
+      }
+
+      searchInput.addEventListener("input", () => {
+        state.search = searchInput.value;
+        renderRows();
+      });
+
+      clearAllBtn.addEventListener("click", () => {
+        if (!clearConfirm) {
+          clearConfirm = true;
+          clearAllBtn.textContent = "Confirm Clear?";
+          clearAllBtn.classList.add("confirm");
+          clearTimeout(clearTimer);
+          clearTimer = setTimeout(() => {
+            clearConfirm = false;
+            clearAllBtn.textContent = "Clear All History";
+            clearAllBtn.classList.remove("confirm");
+          }, 3500);
+          return;
+        }
+        clearConfirm = false;
+        clearTimeout(clearTimer);
+        clearAllBtn.textContent = "Clear All History";
+        clearAllBtn.classList.remove("confirm");
+        send({ type: "history_clear_all" });
+        showToast("History cleared");
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "f" || e.key === "F")) {
+          e.preventDefault(); searchInput.focus(); searchInput.select();
+        }
+      });
+
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener("message", (event) => {
+          let msg = event.data;
+          if (typeof msg === "string") {
+            try { msg = JSON.parse(msg); } catch (_) { return; }
+          }
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "history_state") {
+            applyMotionMode(msg.motionMode);
+            state.entries = Array.isArray(msg.entries) ? msg.entries : [];
+            render();
+          }
+        });
+      }
+
+      render();
+      send({ type: "history_ready" });
+    })();
+  </script>
+</body>
+</html>

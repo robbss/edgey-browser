@@ -1,9 +1,11 @@
 use crate::adblock::AdblockService;
 use crate::app::{
-    enqueue_event, parse_chrome_message, parse_content_message, parse_overlay_message,
-    parse_sidebar_message, AppEvent,
+    enqueue_event, parse_chrome_message, parse_content_message, parse_overlay_message, AppEvent,
 };
-use crate::omnibox::{extract_host, NEWTAB_URL, SETTINGS_URL};
+use crate::omnibox::{
+    extract_host, BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, NEWTAB_URL, PASSWORDS_URL,
+    SETTINGS_URL,
+};
 use std::path::Path;
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -38,10 +40,9 @@ use webview2_com::{
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_B, VK_CONTROL, VK_D, VK_F, VK_F11, VK_F5, VK_K, VK_L, VK_LEFT,
-    VK_MENU,
-    VK_N, VK_NUMPAD0, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_RIGHT, VK_S,
-    VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
+    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_F, VK_F11, VK_F5, VK_H, VK_J, VK_K, VK_L,
+    VK_LEFT, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_R, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
@@ -51,8 +52,11 @@ use windows_core::{Interface, HSTRING, PCWSTR};
 const CHROME_HTML: &str = include_str!("../assets/chrome.html");
 const NEWTAB_HTML: &str = include_str!("../assets/newtab.html");
 const SETTINGS_HTML: &str = include_str!("../assets/settings.html");
+const DOWNLOADS_HTML: &str = include_str!("../assets/downloads.html");
+const HISTORY_HTML: &str = include_str!("../assets/history.html");
+const BOOKMARKS_HTML: &str = include_str!("../assets/bookmarks.html");
+const PASSWORDS_HTML: &str = include_str!("../assets/passwords.html");
 const OVERLAY_HTML: &str = include_str!("../assets/overlay.html");
-const SIDEBAR_HTML: &str = include_str!("../assets/sidebar.html");
 const GESTURE_JS: &str = include_str!("../assets/gesture_inject.js");
 const AUTOFILL_JS: &str = include_str!("../assets/autofill_inject.js");
 const ZAPPER_JS: &str = include_str!("../assets/zapper_inject.js");
@@ -147,61 +151,6 @@ pub fn create_chrome_webview(env: &ICoreWebView2Environment, hwnd: HWND) {
             }
 
             enqueue_event(AppEvent::ChromeReady(controller, webview));
-            Ok(())
-        },
-    ));
-
-    unsafe {
-        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
-    }
-}
-
-pub fn create_sidebar_webview(env: &ICoreWebView2Environment, hwnd: HWND) {
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-        |result, controller| {
-            if result.is_err() {
-                return Ok(());
-            }
-            let Some(controller) = controller else {
-                return Ok(());
-            };
-            let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
-                return Ok(());
-            };
-
-            set_controller_visible(&controller, false);
-            set_controller_bg_color(&controller, 0x16, 0x19, 0x22);
-            set_dark_color_scheme(&webview);
-            configure_chrome_settings(&webview);
-            register_accelerators(&controller);
-
-            let focus_handler = FocusChangedEventHandler::create(Box::new(|_, _| {
-                enqueue_event(AppEvent::ContentFocused);
-                Ok(())
-            }));
-            unsafe {
-                let mut focus_token = 0i64;
-                let _ = controller.add_GotFocus(&focus_handler, &mut focus_token);
-            }
-
-            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                if let Some(args) = args {
-                    let mut pw = windows_core::PWSTR::null();
-                    if unsafe { args.TryGetWebMessageAsString(&mut pw) }.is_ok() {
-                        let msg = take_pwstr(pw);
-                        parse_sidebar_message(&msg);
-                    }
-                }
-                Ok(())
-            }));
-            unsafe {
-                let mut token = 0i64;
-                let _ = webview.add_WebMessageReceived(&msg_handler, &mut token);
-                let html = HSTRING::from(SIDEBAR_HTML);
-                let _ = webview.NavigateToString(&html);
-            }
-
-            enqueue_event(AppEvent::SidebarReady(controller, webview));
             Ok(())
         },
     ));
@@ -592,10 +541,17 @@ pub fn create_tab_webview(
                         } else {
                             String::new()
                         };
+                        let mut uri_pw = windows_core::PWSTR::null();
+                        let source_url = if op.Uri(&mut uri_pw).is_ok() {
+                            take_pwstr(uri_pw)
+                        } else {
+                            String::new()
+                        };
                         let dl_id = crate::app::next_download_id_sync();
                         enqueue_event(AppEvent::DownloadStarted {
                             id: dl_id,
                             path: path.clone(),
+                            source_url,
                             total_bytes: total_bytes.max(0) as u64,
                             mime: mime.clone(),
                             op: op.clone(),
@@ -873,8 +829,16 @@ fn register_accelerators(controller: &ICoreWebView2Controller) {
                 enqueue_event(AppEvent::ToggleBookmark);
                 true
             }
-            (true, false, false, v) if v == VK_B.0 => {
-                enqueue_event(AppEvent::ToggleSidebar);
+            (true, false, false, v) if v == VK_H.0 => {
+                enqueue_event(AppEvent::OpenHistory);
+                true
+            }
+            (true, true, false, v) if v == VK_O.0 => {
+                enqueue_event(AppEvent::OpenBookmarks);
+                true
+            }
+            (true, false, false, v) if v == VK_J.0 => {
+                enqueue_event(AppEvent::OpenDownloads);
                 true
             }
             (true, false, false, v) if v == VK_OEM_COMMA.0 => {
@@ -964,6 +928,18 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) {
             let _ = webview.NavigateToString(&html);
         } else if url.eq_ignore_ascii_case(SETTINGS_URL) {
             let html = HSTRING::from(SETTINGS_HTML);
+            let _ = webview.NavigateToString(&html);
+        } else if url.eq_ignore_ascii_case(DOWNLOADS_URL) {
+            let html = HSTRING::from(DOWNLOADS_HTML);
+            let _ = webview.NavigateToString(&html);
+        } else if url.eq_ignore_ascii_case(HISTORY_URL) {
+            let html = HSTRING::from(HISTORY_HTML);
+            let _ = webview.NavigateToString(&html);
+        } else if url.eq_ignore_ascii_case(BOOKMARKS_URL) {
+            let html = HSTRING::from(BOOKMARKS_HTML);
+            let _ = webview.NavigateToString(&html);
+        } else if url.eq_ignore_ascii_case(PASSWORDS_URL) {
+            let html = HSTRING::from(PASSWORDS_HTML);
             let _ = webview.NavigateToString(&html);
         } else {
             let target = HSTRING::from(url);
@@ -1122,17 +1098,6 @@ pub fn start_element_zapper(webview: &ICoreWebView2) {
 pub fn toggle_reader_mode(webview: &ICoreWebView2) {
     unsafe {
         let h = HSTRING::from(READER_JS);
-        let _ = webview.ExecuteScript(&h, None);
-    }
-}
-
-pub fn clip_active_selection(webview: &ICoreWebView2) {
-    let script = r#"(() => {
-        const text = String(window.getSelection ? window.getSelection().toString() : '').trim();
-        window.chrome?.webview?.postMessage(JSON.stringify({ type: 'clip_selection_result', text }));
-    })();"#;
-    unsafe {
-        let h = HSTRING::from(script);
         let _ = webview.ExecuteScript(&h, None);
     }
 }

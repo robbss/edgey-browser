@@ -3,6 +3,39 @@ use url::Url;
 
 pub const NEWTAB_URL: &str = "edgey://newtab";
 pub const SETTINGS_URL: &str = "edgey://settings";
+pub const DOWNLOADS_URL: &str = "edgey://downloads";
+pub const HISTORY_URL: &str = "edgey://history";
+pub const BOOKMARKS_URL: &str = "edgey://bookmarks";
+pub const PASSWORDS_URL: &str = "edgey://passwords";
+
+/// Returns true for any built-in `edgey://` internal page (ignoring `#fragment`).
+pub fn is_internal_url(url: &str) -> bool {
+    let base = url.split('#').next().unwrap_or(url).trim();
+    base.eq_ignore_ascii_case(NEWTAB_URL)
+        || base.eq_ignore_ascii_case(SETTINGS_URL)
+        || base.eq_ignore_ascii_case(DOWNLOADS_URL)
+        || base.eq_ignore_ascii_case(HISTORY_URL)
+        || base.eq_ignore_ascii_case(BOOKMARKS_URL)
+        || base.eq_ignore_ascii_case(PASSWORDS_URL)
+}
+
+fn match_internal_url(trimmed: &str) -> Option<&'static str> {
+    if trimmed.eq_ignore_ascii_case(NEWTAB_URL) {
+        Some(NEWTAB_URL)
+    } else if trimmed.eq_ignore_ascii_case(SETTINGS_URL) {
+        Some(SETTINGS_URL)
+    } else if trimmed.eq_ignore_ascii_case(DOWNLOADS_URL) {
+        Some(DOWNLOADS_URL)
+    } else if trimmed.eq_ignore_ascii_case(HISTORY_URL) {
+        Some(HISTORY_URL)
+    } else if trimmed.eq_ignore_ascii_case(BOOKMARKS_URL) {
+        Some(BOOKMARKS_URL)
+    } else if trimmed.eq_ignore_ascii_case(PASSWORDS_URL) {
+        Some(PASSWORDS_URL)
+    } else {
+        None
+    }
+}
 
 /// Percent-encodes a search query string for query parameters.
 pub fn google_search_url(query: &str) -> String {
@@ -55,11 +88,8 @@ pub fn resolve_input_with_keywords(raw: &str, keywords: &[SearchKeyword]) -> Str
     if trimmed.is_empty() {
         return NEWTAB_URL.to_string();
     }
-    if trimmed.eq_ignore_ascii_case(NEWTAB_URL) {
-        return NEWTAB_URL.to_string();
-    }
-    if trimmed.eq_ignore_ascii_case(SETTINGS_URL) {
-        return SETTINGS_URL.to_string();
+    if let Some(internal) = match_internal_url(trimmed) {
+        return internal.to_string();
     }
     if let Some((_, _, url)) = match_keyword_preview(trimmed, keywords) {
         return url;
@@ -75,11 +105,8 @@ pub fn resolve_input(raw: &str) -> String {
         return NEWTAB_URL.to_string();
     }
 
-    if trimmed.eq_ignore_ascii_case(NEWTAB_URL) {
-        return NEWTAB_URL.to_string();
-    }
-    if trimmed.eq_ignore_ascii_case(SETTINGS_URL) {
-        return SETTINGS_URL.to_string();
+    if let Some(internal) = match_internal_url(trimmed) {
+        return internal.to_string();
     }
 
     // Built-in search keywords (case-insensitive prefix)
@@ -160,7 +187,7 @@ pub fn is_direct_url(raw: &str) -> bool {
 }
 
 pub fn extract_host(url_str: &str) -> String {
-    if url_str.eq_ignore_ascii_case(NEWTAB_URL) || url_str.eq_ignore_ascii_case(SETTINGS_URL) {
+    if is_internal_url(url_str) {
         return String::new();
     }
     Url::parse(url_str)
@@ -719,6 +746,20 @@ mod tests {
         assert_eq!(resolve_input("   "), NEWTAB_URL);
         assert_eq!(resolve_input("edgey://newtab"), NEWTAB_URL);
         assert_eq!(resolve_input("EDGEY://NEWTAB"), NEWTAB_URL);
+        assert_eq!(resolve_input("edgey://downloads"), DOWNLOADS_URL);
+        assert_eq!(resolve_input("EDGEY://DOWNLOADS"), DOWNLOADS_URL);
+        assert_eq!(extract_host(DOWNLOADS_URL), "");
+        assert_eq!(resolve_input("edgey://history"), HISTORY_URL);
+        assert_eq!(resolve_input("EDGEY://HISTORY"), HISTORY_URL);
+        assert_eq!(extract_host(HISTORY_URL), "");
+        assert_eq!(resolve_input("edgey://bookmarks"), BOOKMARKS_URL);
+        assert_eq!(resolve_input("EDGEY://BOOKMARKS"), BOOKMARKS_URL);
+        assert_eq!(extract_host(BOOKMARKS_URL), "");
+        assert_eq!(resolve_input("edgey://passwords"), PASSWORDS_URL);
+        assert_eq!(resolve_input("EDGEY://PASSWORDS"), PASSWORDS_URL);
+        assert_eq!(extract_host(PASSWORDS_URL), "");
+        assert!(is_internal_url("edgey://settings#agents"));
+        assert!(!is_internal_url("https://example.com"));
     }
 
     #[test]

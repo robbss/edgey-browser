@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Downloads</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 100ms;
+      --dur-med: 155ms;
+    }
+    html.motion-reduced {
+      --dur-fast: 60ms;
+      --dur-med: 90ms;
+    }
+    html.motion-off *,
+    html.motion-off *::before,
+    html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0ms !important;
+        animation-duration: 0ms !important;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      color-scheme: dark;
+      background: #0c0e13;
+      color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 12.5px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .mono {
+      font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .layout {
+      display: flex;
+      width: 100%;
+      height: 100%;
+      position: relative;
+    }
+
+    /* Left Rail (Option B: Power Manager) */
+    .rail {
+      width: 224px;
+      flex-shrink: 0;
+      background: #101217;
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      padding: 18px 12px 12px;
+      user-select: none;
+    }
+    .rail-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #f8fafc;
+      padding: 0 10px 12px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-wrap {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .nav-indicator {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 32px;
+      border-radius: 5px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      pointer-events: none;
+      transition: transform var(--dur-med) var(--ease-out);
+    }
+    .nav-btn {
+      position: relative;
+      z-index: 1;
+      height: 32px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: #8f98a8;
+      font-family: inherit;
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+    .nav-btn:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.03); }
+    .nav-btn.active { color: #f8fafc; font-weight: 500; background: transparent; }
+    .nav-count {
+      font-size: 11px;
+      color: #64748b;
+    }
+    .nav-btn.active .nav-count { color: #cbd5e1; }
+
+    /* Bandwidth Card */
+    .bw-card {
+      margin-top: 20px;
+      padding: 12px;
+      border-radius: 6px;
+      background: #0c0e13;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .bw-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .bw-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #64748b;
+    }
+    .bw-active {
+      font-size: 11px;
+      color: #64748b;
+    }
+    .bw-active.live { color: #6ee7b7; }
+    .bw-speed {
+      font-size: 17px;
+      font-weight: 600;
+      color: #f8fafc;
+      line-height: 1.1;
+    }
+    .bw-chart {
+      width: 100%;
+      height: 44px;
+      display: block;
+    }
+
+    /* Drop Zone Button */
+    .drop-btn {
+      margin-top: auto;
+      padding: 12px 10px;
+      border-radius: 6px;
+      border: 1px dashed rgba(255, 255, 255, 0.16);
+      background: transparent;
+      color: #cbd5e1;
+      font-family: inherit;
+      text-align: center;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .drop-btn:hover {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: rgba(203, 213, 225, 0.35);
+    }
+    .drop-btn-title { font-size: 12px; font-weight: 500; color: #e2e8f0; }
+    .drop-btn-sub { font-size: 11px; color: #64748b; }
+
+    /* Right Workspace */
+    .main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: #0c0e13;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      background: #0f1116;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      flex-shrink: 0;
+    }
+    .search-wrap {
+      position: relative;
+      width: 220px;
+      flex-shrink: 0;
+    }
+    .search-icon {
+      position: absolute;
+      left: 9px;
+      top: 50%;
+      transform: translateY(-50%);
+      pointer-events: none;
+      color: #64748b;
+      display: flex;
+    }
+    .input {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      background: #101217;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color var(--dur-fast) ease;
+    }
+    .input::placeholder { color: #64748b; }
+    .input:focus { border-color: #cbd5e1; }
+    .search-input { width: 100%; padding-left: 30px; }
+
+    .magnet-form {
+      flex: 1;
+      min-width: 220px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .magnet-input { flex: 1; min-width: 0; }
+
+    .btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 4px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .btn:active:not(:disabled) { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.4; cursor: default; }
+    .btn-primary { border: 0; background: #e2e8f0; color: #090a0d; }
+    .btn-primary:hover:not(:disabled) { background: #f8fafc; }
+    .btn-ghost { border: 1px solid rgba(255, 255, 255, 0.13); background: transparent; color: #cbd5e1; }
+    .btn-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: #f8fafc; border-color: rgba(255, 255, 255, 0.22); }
+
+    .btn-icon {
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: #8f98a8;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .btn-icon:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+      border-color: rgba(255, 255, 255, 0.1);
+    }
+    .btn-icon.danger:hover {
+      background: rgba(244, 63, 94, 0.14);
+      color: #fda4af;
+      border-color: rgba(244, 63, 94, 0.3);
+    }
+
+    /* Table */
+    .table-row {
+      display: grid;
+      grid-template-columns: minmax(220px, 1.9fr) 150px 118px 88px 84px 120px;
+      gap: 12px;
+      align-items: center;
+      padding: 10px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+      transition: background-color 90ms ease;
+    }
+    .table-head {
+      padding: 8px 16px;
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #64748b;
+      background: #0e1015;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .table-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+    }
+    .table-body::-webkit-scrollbar { width: 7px; }
+    .table-body::-webkit-scrollbar-track { background: transparent; }
+    .table-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; }
+    .table-body::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+
+    .table-body .table-row:hover { background: rgba(255, 255, 255, 0.03); }
+
+    .group-header {
+      padding: 6px 16px;
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #64748b;
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      user-select: none;
+    }
+
+    .name-cell {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .type-badge {
+      width: 28px;
+      height: 28px;
+      border-radius: 5px;
+      background: #101217;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #cbd5e1;
+    }
+    .type-badge.torrent {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.3);
+      background: rgba(16, 185, 129, 0.08);
+    }
+    .type-badge.media { color: #bae6fd; }
+    .type-badge.archive { color: #fde68a; }
+    .type-badge.installer { color: #e2e8f0; }
+
+    .name-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .file-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #f1f5f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .file-source {
+      font-size: 11px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .file-source .torrent-tag { color: rgba(110, 231, 183, 0.9); }
+
+    .prog-cell { display: flex; flex-direction: column; gap: 4px; }
+    .prog-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      gap: 6px;
+    }
+    .status-text { color: #cbd5e1; }
+    .status-text.complete { color: #34d399; }
+    .status-text.paused { color: #fcd34d; }
+    .status-text.interrupted, .status-text.error { color: #fda4af; }
+    .status-text.seeding { color: #7dd3fc; }
+    .pct-text { color: #94a3b8; }
+
+    .pbar {
+      height: 3px;
+      width: 100%;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .pbar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: #cbd5e1;
+      transition: width 260ms var(--ease-out);
+    }
+    .pbar-fill.complete { background: #10b981; }
+    .pbar-fill.paused { background: #64748b; }
+    .pbar-fill.interrupted, .pbar-fill.error { background: #f43f5e; }
+    .pbar-fill.seeding { background: #38bdf8; }
+
+    .num-cell {
+      text-align: right;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    .num-cell.dim { color: #64748b; }
+    .num-cell.bright { color: #f1f5f9; }
+    .actions-cell {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 2px;
+    }
+
+    .empty {
+      padding: 64px 20px;
+      text-align: center;
+      color: #64748b;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .empty-title { font-size: 13.5px; font-weight: 500; color: #cbd5e1; }
+    .empty-sub { font-size: 12px; color: #64748b; }
+
+    /* Drag & Drop Overlay */
+    .drop-overlay {
+      position: absolute;
+      inset: 12px;
+      border-radius: 8px;
+      background: rgba(12, 14, 19, 0.92);
+      border: 1.5px dashed rgba(16, 185, 129, 0.65);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 40;
+      pointer-events: none;
+    }
+    .drop-overlay.show { display: flex; }
+    .drop-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 10px;
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #6ee7b7;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .drop-title { font-size: 15px; font-weight: 600; color: #f8fafc; }
+    .drop-sub { font-size: 12px; color: #94a3b8; }
+
+    /* Toast */
+    .toast {
+      position: absolute;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%) translateY(8px);
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      font-size: 12px;
+      padding: 7px 14px;
+      border-radius: 6px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 140ms ease, transform 160ms var(--ease-out);
+      z-index: 50;
+      white-space: nowrap;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 920px) {
+      .rail { width: 176px; }
+      .table-row {
+        grid-template-columns: minmax(160px, 1.6fr) 120px 88px 82px 104px;
+      }
+      .col-eta { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout" id="root">
+    <aside class="rail">
+      <div class="rail-title">Downloads</div>
+      <nav class="nav-wrap" id="catNav">
+        <div class="nav-indicator" id="navIndicator"></div>
+      </nav>
+
+      <div class="bw-card">
+        <div class="bw-top">
+          <span class="bw-label">Bandwidth</span>
+          <span class="bw-active mono" id="bwActive">0 active</span>
+        </div>
+        <div class="bw-speed mono" id="bwSpeed">0 B/s</div>
+        <div class="bw-chart" id="bwChart"></div>
+      </div>
+
+      <button type="button" class="drop-btn" id="dropBtn">
+        <span class="drop-btn-title">Drop .torrent file</span>
+        <span class="drop-btn-sub">or click to browse</span>
+      </button>
+      <input type="file" id="torrentFileInput" accept=".torrent,application/x-bittorrent" hidden />
+    </aside>
+
+    <main class="main">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <span class="search-icon">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          </span>
+          <input type="text" class="input search-input" id="searchInput" placeholder="Filter files..." />
+        </div>
+
+        <form class="magnet-form" id="magnetForm">
+          <input type="text" class="input magnet-input" id="magnetInput" placeholder="Paste magnet:? link or torrent URL to start..." />
+          <button type="submit" class="btn btn-primary">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+            <span>Add</span>
+          </button>
+        </form>
+
+        <button type="button" class="btn btn-ghost" id="pauseAllBtn" disabled>Pause All</button>
+        <button type="button" class="btn btn-ghost" id="clearDoneBtn" disabled>Clear Done</button>
+      </div>
+
+      <div class="table-row table-head">
+        <div>Name / Source</div>
+        <div>Progress</div>
+        <div style="text-align:right;">Size</div>
+        <div style="text-align:right;">Speed</div>
+        <div class="col-eta" style="text-align:right;">ETA</div>
+        <div style="text-align:right;">Actions</div>
+      </div>
+
+      <div class="table-body" id="tableBody"></div>
+    </main>
+
+    <div class="drop-overlay" id="dropOverlay">
+      <div class="drop-icon">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+      </div>
+      <div class="drop-title">Drop .torrent file or magnet link to add</div>
+      <div class="drop-sub" id="dropSub">Saves to Downloads · auto-stops seeding at 100%</div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <script>
+    (() => {
+      const CATEGORIES = [
+        { id: "all", label: "All" },
+        { id: "active", label: "Active" },
+        { id: "torrent", label: "Torrents" },
+        { id: "archive", label: "Archives" },
+        { id: "media", label: "Media" },
+        { id: "installer", label: "Installers" }
+      ];
+
+      const ARCHIVE_RE = /\.(zip|7z|rar|tar|gz|tgz|xz|bz2|zst)$/i;
+      const MEDIA_RE = /\.(mp4|mkv|webm|mov|avi|mp3|flac|wav|ogg|m4a|png|jpg|jpeg|webp|gif|svg)$/i;
+      const INSTALLER_RE = /\.(exe|msi|msix|appx|dmg|deb|rpm|iso|img)$/i;
+
+      const ICONS = {
+        torrent: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="8"/><path d="M12 7v10M8.5 11.5 12 15l3.5-3.5"/></svg>`,
+        archive: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg>`,
+        media: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="5" width="18" height="14" rx="2"/><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>`,
+        installer: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/></svg>`,
+        file: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>`,
+        pause: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M8 5v14M16 5v14"/></svg>`,
+        play: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+        open: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`,
+        folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+        copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
+      };
+
+      let state = {
+        filter: "all",
+        search: "",
+        items: [],
+        defaultDir: "",
+        speedSamples: Array(20).fill(0)
+      };
+
+      const catNav = document.getElementById("catNav");
+      const navIndicator = document.getElementById("navIndicator");
+      const tableBody = document.getElementById("tableBody");
+      const searchInput = document.getElementById("searchInput");
+      const magnetForm = document.getElementById("magnetForm");
+      const magnetInput = document.getElementById("magnetInput");
+      const pauseAllBtn = document.getElementById("pauseAllBtn");
+      const clearDoneBtn = document.getElementById("clearDoneBtn");
+      const bwActive = document.getElementById("bwActive");
+      const bwSpeed = document.getElementById("bwSpeed");
+      const bwChart = document.getElementById("bwChart");
+      const dropBtn = document.getElementById("dropBtn");
+      const torrentFileInput = document.getElementById("torrentFileInput");
+      const dropOverlay = document.getElementById("dropOverlay");
+      const dropSub = document.getElementById("dropSub");
+      const toastEl = document.getElementById("toast");
+      let toastTimer = null;
+
+      function send(payload) {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify(payload));
+        }
+      }
+
+      function applyMotionMode(mode) {
+        document.documentElement.classList.remove("motion-reduced", "motion-off");
+        if (mode === "reduced") document.documentElement.classList.add("motion-reduced");
+        else if (mode === "off") document.documentElement.classList.add("motion-off");
+      }
+
+      function showToast(text) {
+        toastEl.textContent = text;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+      }
+
+      function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g, c => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        }[c]));
+      }
+
+      function categoryOf(item) {
+        if (item.isTorrent) return "torrent";
+        const name = String(item.filename || "");
+        if (ARCHIVE_RE.test(name)) return "archive";
+        if (MEDIA_RE.test(name)) return "media";
+        if (INSTALLER_RE.test(name)) return "installer";
+        return "file";
+      }
+
+      function isActiveItem(item) {
+        return item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Seeding";
+      }
+
+      function matchesFilter(item, filter) {
+        if (filter === "all") return true;
+        if (filter === "active") return isActiveItem(item);
+        if (filter === "torrent") return !!item.isTorrent;
+        return categoryOf(item) === filter;
+      }
+
+      function extractDomain(sourceUrl, isTorrent) {
+        const s = String(sourceUrl || "").trim();
+        if (!s) return isTorrent ? "torrent" : "local";
+        if (/^magnet:/i.test(s)) return "magnet";
+        try {
+          const u = new URL(s);
+          return u.hostname.replace(/^www\./i, "") || s;
+        } catch (_) {
+          return isTorrent ? "torrent" : s;
+        }
+      }
+
+      function fmtBytes(b) {
+        const n = Number(b) || 0;
+        if (n <= 0) return "0 B";
+        const u = ["B", "KB", "MB", "GB", "TB"];
+        let i = 0, v = n;
+        while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+        return (v >= 100 || i === 0) ? `${v.toFixed(0)} ${u[i]}` : `${v.toFixed(i >= 3 ? 2 : 1)} ${u[i]}`;
+      }
+
+      function fmtSpeed(bps) {
+        const n = Number(bps) || 0;
+        if (n <= 0) return "";
+        return `${fmtBytes(n)}/s`;
+      }
+
+      function fmtEta(item) {
+        if (item.status !== "Downloading" || !item.speedBps || item.speedBps <= 0) return "";
+        if (!item.totalBytes || item.totalBytes <= item.receivedBytes) return "";
+        const secs = Math.max(1, Math.round((item.totalBytes - item.receivedBytes) / item.speedBps));
+        if (secs < 60) return `${secs}s`;
+        const m = Math.floor(secs / 60), s = secs % 60;
+        if (m < 60) return `${m}m ${s}s`;
+        return `${Math.floor(m / 60)}h ${m % 60}m`;
+      }
+
+      function fmtTime(epochSec) {
+        const ts = Number(epochSec) || 0;
+        if (ts <= 0) return "";
+        const d = new Date(ts * 1000);
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        if (d.getTime() >= todayStart) {
+          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+        }
+        return d.toLocaleDateString([], { month: "short", day: "numeric" });
+      }
+
+      function dayGroupOf(item) {
+        if (isActiveItem(item)) return "Today";
+        const ts = Number(item.startedAt) || 0;
+        if (ts <= 0) return "Earlier";
+        const dMs = ts * 1000;
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        const yesterdayStart = todayStart - 86400 * 1000;
+        if (dMs >= todayStart) return "Today";
+        if (dMs >= yesterdayStart) return "Yesterday";
+        return "Earlier";
+      }
+
+      function pctOf(item) {
+        if (item.status === "Complete") return 100;
+        if (!item.totalBytes || item.totalBytes <= 0) return 0;
+        return Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100));
+      }
+
+      function statusClass(status) {
+        const s = String(status || "").toLowerCase();
+        if (s === "complete") return "complete";
+        if (s === "paused") return "paused";
+        if (s === "interrupted" || s === "error") return "interrupted";
+        if (s === "seeding") return "seeding";
+        return "";
+      }
+
+      function renderSparkline() {
+        const vals = state.speedSamples;
+        const w = 184, h = 44;
+        const max = Math.max(1, ...vals) * 1.15;
+        const step = w / Math.max(1, vals.length - 1);
+        const pts = vals.map((v, i) => `${(i * step).toFixed(1)},${(h - 2 - (v / max) * (h - 6)).toFixed(1)}`);
+        const area = `M0,${h} L${pts.join(" L")} L${w},${h} Z`;
+        const line = `M${pts.join(" L")}`;
+        bwChart.innerHTML = `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="bwGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#10b981" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+            </linearGradient>
+          </defs>
+          <path d="${area}" fill="url(#bwGrad)"/>
+          <path d="${line}" fill="none" stroke="#34d399" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>`;
+      }
+
+      function renderNav() {
+        catNav.querySelectorAll(".nav-btn").forEach(el => el.remove());
+        CATEGORIES.forEach((c) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "nav-btn" + (state.filter === c.id ? " active" : "");
+          const count = state.items.filter(it => matchesFilter(it, c.id)).length;
+          btn.innerHTML = `<span>${c.label}</span><span class="nav-count mono">${count}</span>`;
+          btn.addEventListener("click", () => {
+            state.filter = c.id;
+            render();
+          });
+          catNav.appendChild(btn);
+        });
+        const idx = Math.max(0, CATEGORIES.findIndex(c => c.id === state.filter));
+        navIndicator.style.transform = `translateY(${idx * 34}px)`;
+      }
+
+      function renderToolbarAndBw() {
+        const downloading = state.items.filter(i => i.status === "Downloading" || i.status === "Initializing");
+        const paused = state.items.filter(i => i.status === "Paused");
+        const done = state.items.filter(i => i.status === "Complete" || i.status === "Interrupted");
+        const totalSpeed = downloading.reduce((s, i) => s + (Number(i.speedBps) || 0), 0);
+
+        bwActive.textContent = `${downloading.length} active`;
+        bwActive.className = "bw-active mono" + (downloading.length > 0 ? " live" : "");
+        bwSpeed.textContent = totalSpeed > 0 ? fmtSpeed(totalSpeed) : "0 B/s";
+        renderSparkline();
+
+        if (downloading.length > 0) {
+          pauseAllBtn.textContent = "Pause All";
+          pauseAllBtn.disabled = false;
+          pauseAllBtn.dataset.mode = "pause";
+        } else if (paused.length > 0) {
+          pauseAllBtn.textContent = "Resume All";
+          pauseAllBtn.disabled = false;
+          pauseAllBtn.dataset.mode = "resume";
+        } else {
+          pauseAllBtn.textContent = "Pause All";
+          pauseAllBtn.disabled = true;
+          pauseAllBtn.dataset.mode = "pause";
+        }
+        clearDoneBtn.disabled = done.length === 0;
+      }
+
+      function makeActionBtn(iconHtml, title, cls, onClick) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn-icon" + (cls ? ` ${cls}` : "");
+        b.title = title;
+        b.innerHTML = iconHtml;
+        b.addEventListener("click", (e) => { e.stopPropagation(); onClick(); });
+        return b;
+      }
+
+      function renderRows() {
+        const q = state.search.trim().toLowerCase();
+        const filtered = state.items.filter(it => {
+          if (!matchesFilter(it, state.filter)) return false;
+          if (!q) return true;
+          return String(it.filename || "").toLowerCase().includes(q)
+            || String(it.sourceUrl || "").toLowerCase().includes(q)
+            || extractDomain(it.sourceUrl, it.isTorrent).toLowerCase().includes(q);
+        });
+
+        tableBody.innerHTML = "";
+        if (!filtered.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.innerHTML = state.items.length
+            ? `<div class="empty-title">No matching downloads</div><div class="empty-sub">Try clearing your search or switching category filters.</div>`
+            : `<div class="empty-title">No downloads yet</div><div class="empty-sub">Files you download, magnet links, and dropped .torrent files will appear here.</div>`;
+          tableBody.appendChild(empty);
+          return;
+        }
+
+        ["Today", "Yesterday", "Earlier"].forEach(day => {
+          const group = filtered.filter(it => dayGroupOf(it) === day);
+          if (!group.length) return;
+          const gh = document.createElement("div");
+          gh.className = "group-header";
+          gh.textContent = day;
+          tableBody.appendChild(gh);
+
+          group.forEach(it => {
+            const cat = categoryOf(it);
+            const pct = pctOf(it);
+            const sc = statusClass(it.status);
+            const isComplete = it.status === "Complete";
+            const isLive = !!it.isLive;
+            const domain = extractDomain(it.sourceUrl, it.isTorrent);
+            const eta = fmtEta(it);
+            const spd = fmtSpeed(it.speedBps);
+
+            const row = document.createElement("div");
+            row.className = "table-row";
+
+            // Name / Source
+            const nameCell = document.createElement("div");
+            nameCell.className = "name-cell";
+            const badge = document.createElement("div");
+            badge.className = `type-badge ${cat}`;
+            badge.innerHTML = ICONS[cat] || ICONS.file;
+            const meta = document.createElement("div");
+            meta.className = "name-meta";
+            const fn = document.createElement("div");
+            fn.className = "file-name";
+            fn.title = it.filename || "";
+            fn.textContent = it.filename || "Download";
+            const src = document.createElement("div");
+            src.className = "file-source";
+            if (it.isTorrent) {
+              const peerTxt = it.peers > 0 ? ` (${it.peers} peers)` : "";
+              src.innerHTML = `${esc(domain)} <span class="torrent-tag">· torrent${esc(peerTxt)}</span>`;
+            } else {
+              src.textContent = domain;
+            }
+            meta.appendChild(fn);
+            meta.appendChild(src);
+            nameCell.appendChild(badge);
+            nameCell.appendChild(meta);
+            row.appendChild(nameCell);
+
+            // Progress
+            const prog = document.createElement("div");
+            prog.className = "prog-cell";
+            prog.innerHTML = `
+              <div class="prog-top">
+                <span class="status-text ${sc}">${esc(it.status)}</span>
+                <span class="pct-text mono">${pct}%</span>
+              </div>
+              <div class="pbar"><div class="pbar-fill ${sc}" style="width:${pct}%"></div></div>
+            `;
+            row.appendChild(prog);
+
+            // Size
+            const size = document.createElement("div");
+            size.className = "num-cell mono";
+            if (isComplete || it.totalBytes === 0) {
+              size.textContent = fmtBytes(it.totalBytes || it.receivedBytes);
+            } else {
+              size.textContent = `${fmtBytes(it.receivedBytes)} / ${fmtBytes(it.totalBytes)}`;
+            }
+            row.appendChild(size);
+
+            // Speed
+            const speed = document.createElement("div");
+            speed.className = "num-cell mono " + (spd ? "bright" : "dim");
+            speed.textContent = spd || "—";
+            row.appendChild(speed);
+
+            // ETA / Time
+            const etaCell = document.createElement("div");
+            etaCell.className = "num-cell mono dim col-eta";
+            etaCell.textContent = eta || fmtTime(it.startedAt) || "—";
+            row.appendChild(etaCell);
+
+            // Actions
+            const actions = document.createElement("div");
+            actions.className = "actions-cell";
+            if (isLive && it.canPause) {
+              actions.appendChild(makeActionBtn(ICONS.pause, "Pause", "", () => {
+                if (it.isTorrent) send({ type: "torrent_pause", torrentId: it.torrentId });
+                else send({ type: "downloads_pause", dlId: it.id });
+              }));
+            } else if (isLive && it.canResume) {
+              const label = (it.isTorrent && isComplete) ? "Seed" : "Resume";
+              actions.appendChild(makeActionBtn(ICONS.play, label, "", () => {
+                if (it.isTorrent) send({ type: "torrent_resume", torrentId: it.torrentId });
+                else send({ type: "downloads_resume", dlId: it.id });
+              }));
+            } else if (!it.isTorrent && isComplete && it.path) {
+              actions.appendChild(makeActionBtn(ICONS.open, "Open file", "", () => {
+                send({ type: "downloads_open_file", path: it.path });
+              }));
+            }
+            if (it.path) {
+              actions.appendChild(makeActionBtn(ICONS.folder, "Show in folder", "", () => {
+                send({ type: "downloads_reveal", path: it.path });
+              }));
+            }
+            if (it.sourceUrl) {
+              actions.appendChild(makeActionBtn(ICONS.copy, "Copy link", "", () => {
+                send({ type: "downloads_copy_link", url: it.sourceUrl });
+                showToast("Link copied");
+              }));
+            }
+            actions.appendChild(makeActionBtn(ICONS.trash, isLive ? (it.isTorrent ? "Remove torrent" : "Cancel") : "Remove from list", "danger", () => {
+              if (it.isTorrent && isLive) {
+                send({ type: "torrent_remove", torrentId: it.torrentId, deleteFiles: false });
+              } else if (isLive && it.id > 0) {
+                send({ type: "downloads_cancel", dlId: it.id });
+              } else if (it.historyId) {
+                send({ type: "downloads_remove_history", historyId: it.historyId });
+              }
+            }));
+            row.appendChild(actions);
+
+            tableBody.appendChild(row);
+          });
+        });
+      }
+
+      function render() {
+        renderNav();
+        renderToolbarAndBw();
+        renderRows();
+      }
+
+      function arrayBufferToBase64(buf) {
+        const bytes = new Uint8Array(buf);
+        const chunk = 0x8000;
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(binary);
+      }
+
+      function submitTorrentFile(file) {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          const b64 = arrayBufferToBase64(reader.result);
+          send({ type: "downloads_add_torrent_bytes", filename: file.name || "file.torrent", dataBase64: b64 });
+          showToast(`Added ${file.name || "torrent"}`);
+        };
+        reader.readAsArrayBuffer(file);
+      }
+
+      // Events
+      searchInput.addEventListener("input", () => {
+        state.search = searchInput.value;
+        renderRows();
+      });
+
+      magnetForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = magnetInput.value.trim();
+        if (!url) return;
+        send({ type: "downloads_add_torrent", url });
+        magnetInput.value = "";
+        showToast("Added torrent");
+      });
+
+      pauseAllBtn.addEventListener("click", () => {
+        if (pauseAllBtn.dataset.mode === "resume") send({ type: "downloads_resume_all" });
+        else send({ type: "downloads_pause_all" });
+      });
+
+      clearDoneBtn.addEventListener("click", () => {
+        send({ type: "downloads_clear_completed" });
+        showToast("Cleared completed downloads");
+      });
+
+      dropBtn.addEventListener("click", () => torrentFileInput.click());
+      torrentFileInput.addEventListener("change", () => {
+        if (torrentFileInput.files && torrentFileInput.files[0]) {
+          submitTorrentFile(torrentFileInput.files[0]);
+          torrentFileInput.value = "";
+        }
+      });
+
+      // Full-page Drag & Drop
+      let dragDepth = 0;
+      window.addEventListener("dragenter", (e) => {
+        e.preventDefault();
+        dragDepth++;
+        dropOverlay.classList.add("show");
+      });
+      window.addEventListener("dragover", (e) => e.preventDefault());
+      window.addEventListener("dragleave", () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dropOverlay.classList.remove("show");
+      });
+      window.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dragDepth = 0;
+        dropOverlay.classList.remove("show");
+        const dt = e.dataTransfer;
+        if (!dt) return;
+        if (dt.files && dt.files.length > 0) {
+          const f = dt.files[0];
+          if (/\.torrent$/i.test(f.name) || f.type === "application/x-bittorrent") {
+            submitTorrentFile(f);
+            return;
+          }
+          showToast("Drop a .torrent file or magnet link");
+          return;
+        }
+        const text = (dt.getData("text/uri-list") || dt.getData("text/plain") || "").trim();
+        if (text && (/^magnet:/i.test(text) || /^https?:\/\//i.test(text))) {
+          send({ type: "downloads_add_torrent", url: text });
+          showToast("Added torrent link");
+        }
+      });
+
+      // Ctrl+F focuses filter input
+      document.addEventListener("keydown", (e) => {
+        if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "f" || e.key === "F")) {
+          e.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        }
+      });
+
+      // WebView2 messages
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.addEventListener("message", (event) => {
+          let msg = event.data;
+          if (typeof msg === "string") {
+            try { msg = JSON.parse(msg); } catch (_) { return; }
+          }
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "downloads_state") {
+            applyMotionMode(msg.motionMode);
+            state.items = Array.isArray(msg.items) ? msg.items : [];
+            if (msg.defaultDir) {
+              state.defaultDir = msg.defaultDir;
+              dropSub.textContent = `Saves to ${msg.defaultDir} · auto-stops seeding at 100%`;
+            }
+            const totalSpeed = state.items
+              .filter(i => i.status === "Downloading" || i.status === "Initializing")
+              .reduce((s, i) => s + (Number(i.speedBps) || 0), 0);
+            state.speedSamples.push(totalSpeed / (1024 * 1024));
+            if (state.speedSamples.length > 20) state.speedSamples.shift();
+
+            const activeEl = document.activeElement;
+            const keepId = activeEl && (activeEl.id === "searchInput" || activeEl.id === "magnetInput") ? activeEl.id : null;
+            const selStart = keepId ? activeEl.selectionStart : null;
+            const selEnd = keepId ? activeEl.selectionEnd : null;
+
+            render();
+
+            if (keepId) {
+              const target = document.getElementById(keepId);
+              if (target && document.activeElement !== target) {
+                target.focus();
+                if (typeof selStart === "number") target.setSelectionRange(selStart, selEnd ?? selStart);
+              }
+            }
+          }
+        });
+      }
+
+      render();
+      send({ type: "downloads_ready" });
+    })();
+  </script>
+</body>
+</html>
