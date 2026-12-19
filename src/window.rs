@@ -18,13 +18,14 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -33,23 +34,28 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows,
-    GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic,
-    IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowPlacement, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, CW_USEDEFAULT, HHOOK, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
-    MINMAXINFO, MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXFRAME,
+    AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CW_USEDEFAULT,
+    GWL_STYLE, HHOOK, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, MINMAXINFO,
+    MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXFRAME,
     SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WH_MOUSE_LL, WINDOWPLACEMENT,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    WH_MOUSE_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{w, BOOL, PCWSTR};
 
 const RESIZE_BORDER_PX: i32 = 6;
 const MAINTENANCE_TIMER_ID: usize = 1;
 const MAINTENANCE_INTERVAL_MS: u32 = 30_000;
+const AUTO_REFRESH_TIMER_ID: usize = 2;
+const AUTO_REFRESH_INTERVAL_MS: u32 = 2_000;
 const PDF_GESTURE_DEADZONE: f64 = 18.0;
 // Win32 COLORREF is 0x00BBGGRR -> Content Carbon Matte #0c0e13 = 0x00130E0C
 const CARBON_MATTE_BG: COLORREF = COLORREF(0x0013_0E0C);
@@ -61,8 +67,109 @@ static PDF_LAST_X: AtomicI32 = AtomicI32::new(0);
 static PDF_LAST_Y: AtomicI32 = AtomicI32::new(0);
 static PDF_STROKE: Mutex<String> = Mutex::new(String::new());
 static MAIN_HWND_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static WINDOW_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone)]
+pub struct SavedFullscreenState {
+    pub style: i32,
+    pub placement: WINDOWPLACEMENT,
+    pub saved_wp: Option<WindowPlacement>,
+}
+
+pub fn enter_window_fullscreen(hwnd: HWND) -> Option<SavedFullscreenState> {
+    if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetWindowPlacement(hwnd, &mut wp);
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    let saved_wp = capture_window_placement(hwnd);
+    WINDOW_IS_FULLSCREEN.store(true, Ordering::Relaxed);
+
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let r = if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+        mi.rcMonitor
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }
+    };
+
+    unsafe {
+        // Clear both WS_OVERLAPPEDWINDOW and WS_MAXIMIZE (WS_MAXIMIZE is not part of WS_OVERLAPPEDWINDOW).
+        let fs_style = (style & !((WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0) as i32))
+            | (WS_VISIBLE.0 as i32)
+            | (WS_CLIPCHILDREN.0 as i32);
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, fs_style);
+
+        let corner = DWMWCP_DONOTROUND.0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+    }
+
+    Some(SavedFullscreenState {
+        style,
+        placement: wp,
+        saved_wp,
+    })
+}
+
+pub fn exit_window_fullscreen(hwnd: HWND, prev: SavedFullscreenState) {
+    if !WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+        return;
+    }
+    WINDOW_IS_FULLSCREEN.store(false, Ordering::Relaxed);
+    unsafe {
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, prev.style);
+        apply_dark_dwm_frame(hwnd);
+        let _ = SetWindowPlacement(hwnd, &prev.placement);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
 
 pub const WM_APP_EXIT_ALL: u32 = WM_APP + 2;
+pub const EDGY_COPYDATA_OPEN_URL: usize = 0x4544_4759;
 
 const NORMAL_WINDOW_CLASS_NAME: &str = "EdgeyBrowserWindowClass";
 const PRIVATE_WINDOW_CLASS_NAME: &str = "EdgeyPrivateWindowClass";
@@ -73,6 +180,7 @@ pub struct WindowLaunchConfig {
     pub is_private: bool,
     pub force_new_window: bool,
     pub restore_window_id: Option<String>,
+    pub initial_pos: Option<(i32, i32)>,
 }
 
 struct EnumWindowsCtx {
@@ -132,6 +240,32 @@ pub fn broadcast_exit_all(self_hwnd: HWND) {
     }
 }
 
+pub fn try_forward_url_to_running_window(url: &str) -> bool {
+    let Some(target) = enumerate_edgey_windows(false).into_iter().next() else {
+        return false;
+    };
+    let bytes = url.as_bytes();
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: EDGY_COPYDATA_OPEN_URL,
+            cbData: bytes.len() as u32,
+            lpData: bytes.as_ptr() as *mut core::ffi::c_void,
+        };
+        let res = SendMessageW(
+            target,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+        );
+        res.0 == 1
+    }
+}
+
 fn generate_window_id() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -174,6 +308,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         is_private,
         force_new_window,
         restore_window_id,
+        initial_pos,
     } = launch;
 
     unsafe {
@@ -234,7 +369,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
                 ),
             };
             (rid, true, true, ws_id, placement)
-        } else if !other_normal_running && !force_new_window && !has_explicit_url {
+        } else if !other_normal_running && !force_new_window {
             storage.prune_empty_session_windows();
             let saved_windows = storage.list_session_windows();
             if let Some(first) = saved_windows.first() {
@@ -266,7 +401,11 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
             }
         } else {
             let placement = storage.load_window_placement().map(|mut wp| {
-                if other_normal_running && !wp.maximized {
+                if let Some((px, py)) = initial_pos {
+                    wp.x = px;
+                    wp.y = py;
+                    wp.maximized = false;
+                } else if other_normal_running && !wp.maximized {
                     wp.x += 28;
                     wp.y += 28;
                 }
@@ -280,6 +419,9 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
     apply_dark_dwm_frame(hwnd);
     let overlay_hwnd = create_overlay_window(hwnd)?;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+
+    let tab_groups = storage.list_tab_groups();
+    let fx_rates = storage.load_fx_rates().map(|(m, _)| m).unwrap_or_default();
 
     let state = Rc::new(RefCell::new(AppState {
         hwnd,
@@ -315,9 +457,14 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         next_tab_id: 1,
         workspaces,
         active_workspace_id,
+        tab_groups,
+        fx_rates,
         downloads: Vec::new(),
+        download_ops: std::collections::HashMap::new(),
+        torrents: Vec::new(),
         next_download_id: 1,
         initial_url,
+        open_initial_url_after_restore: has_explicit_url,
         save_session_enabled,
         filters_dir,
         config,
@@ -329,6 +476,15 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         gestures,
         adblock,
         pending_events: VecDeque::new(),
+        agent_connected_count: 0,
+        agent_paused: false,
+        agent_status_text: String::new(),
+        agent_status_until: None,
+        pending_agent_tab_waits: Vec::new(),
+        pending_agent_nav_waits: Vec::new(),
+        html_fullscreen_tab_id: None,
+        browser_fullscreen: false,
+        pre_fullscreen_state: None,
     }));
 
     install_app_state(state.clone());
@@ -364,6 +520,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetTimer(Some(hwnd), MAINTENANCE_TIMER_ID, MAINTENANCE_INTERVAL_MS, None);
+        let _ = SetTimer(Some(hwnd), AUTO_REFRESH_TIMER_ID, AUTO_REFRESH_INTERVAL_MS, None);
     }
 
     // Install native Win32 mouse hook fallback for PDF pages where injected JS doesn't run.
@@ -394,6 +551,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
             let _ = UnhookWindowsHookEx(hook);
         }
         let _ = KillTimer(Some(hwnd), MAINTENANCE_TIMER_ID);
+        let _ = KillTimer(Some(hwnd), AUTO_REFRESH_TIMER_ID);
         CoUninitialize();
     }
 
@@ -497,7 +655,7 @@ pub fn capture_window_placement(hwnd: HWND) -> Option<WindowPlacement> {
 }
 
 fn save_current_window_placement(hwnd: HWND, s: &AppState) {
-    if s.is_private {
+    if s.is_private || WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
         return;
     }
     let Some(wp) = capture_window_placement(hwnd) else {
@@ -617,6 +775,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     match msg {
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
+                if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+                    return LRESULT(0);
+                }
                 unsafe {
                     let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
                     if IsZoomed(hwnd).as_bool() {
@@ -647,6 +808,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_NCACTIVATE => unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) },
 
         WM_NCHITTEST => unsafe {
+            if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+                return LRESULT(HTCLIENT as isize);
+            }
             if !IsZoomed(hwnd).as_bool() {
                 let pt = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
@@ -684,7 +848,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
                 with_app_state(|st| {
-                    if lparam.0 != st.borrow().overlay_hwnd.0 as isize {
+                    let is_other = st
+                        .try_borrow()
+                        .map(|s| lparam.0 != s.overlay_hwnd.0 as isize)
+                        .unwrap_or(false);
+                    if is_other {
                         enqueue_event(AppEvent::WindowDeactivated);
                     }
                 });
@@ -703,6 +871,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                                 | OverlayMode::Find
                                 | OverlayMode::Menu
                                 | OverlayMode::Prompt
+                                | OverlayMode::QrCode
                         )
                     })
                     .unwrap_or(false);
@@ -750,6 +919,36 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
 
+        WM_COPYDATA => {
+            if lparam.0 != 0 {
+                let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+                if cds.dwData == EDGY_COPYDATA_OPEN_URL
+                    && !cds.lpData.is_null()
+                    && cds.cbData > 0
+                    && cds.cbData <= 32_768
+                {
+                    let slice = unsafe {
+                        std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+                    };
+                    let url = String::from_utf8_lossy(slice).into_owned();
+                    if !url.is_empty() {
+                        unsafe {
+                            if IsIconic(hwnd).as_bool() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                            }
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        enqueue_event(AppEvent::NewTab {
+                            url,
+                            activate: true,
+                        });
+                        return LRESULT(1);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_APP_EXIT_ALL => {
             with_app_state(|st| {
                 st.borrow_mut().preserve_session_on_close = true;
@@ -773,7 +972,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     )
                 };
                 if !is_private {
-                    if let Some(wp) = capture_window_placement(hwnd) {
+                    let wp_opt = if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+                        st.borrow()
+                            .pre_fullscreen_state
+                            .as_ref()
+                            .and_then(|f| f.saved_wp)
+                    } else {
+                        capture_window_placement(hwnd)
+                    };
+                    if let Some(wp) = wp_opt {
                         st.borrow().storage.save_window_placement(&wp);
                     }
                     if save_enabled && !window_id.is_empty() {
@@ -800,6 +1007,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_TIMER => {
             if wparam.0 == MAINTENANCE_TIMER_ID {
                 enqueue_event(AppEvent::MaintenanceTick);
+            } else if wparam.0 == AUTO_REFRESH_TIMER_ID {
+                enqueue_event(AppEvent::AutoRefreshTick);
             }
             LRESULT(0)
         }

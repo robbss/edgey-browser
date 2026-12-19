@@ -46,6 +46,8 @@ pub struct SitePref {
     pub host: String,
     pub zoom_factor: f64,
     pub custom_css: String,
+    pub auto_dark: bool,
+    pub disable_js: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,15 @@ pub struct SavedSessionTab {
     pub is_active: bool,
     pub is_pinned: bool,
     pub workspace_id: i64,
+    pub group_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub collapsed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +245,15 @@ impl Storage {
                 is_active INTEGER NOT NULL,
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 workspace_id INTEGER NOT NULL DEFAULT 1,
+                group_id INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (window_id, position)
+            );
+
+            CREATE TABLE IF NOT EXISTS tab_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT 'ice',
+                collapsed INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS workspaces (
@@ -299,6 +318,19 @@ impl Storage {
         );
         let _ = self.conn.execute(
             "ALTER TABLE speed_dial ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // Safe migrations for Tab Groups & Power-User Site Toggles
+        let _ = self.conn.execute(
+            "ALTER TABLE window_session_tabs ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE site_prefs ADD COLUMN auto_dark INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE site_prefs ADD COLUMN disable_js INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -975,13 +1007,17 @@ impl Storage {
         }
         self.conn
             .query_row(
-                "SELECT host, zoom_factor, custom_css FROM site_prefs WHERE host = ?1",
+                "SELECT host, zoom_factor, custom_css, auto_dark, disable_js FROM site_prefs WHERE host = ?1",
                 params![h],
                 |r| {
+                    let ad: i64 = r.get(3)?;
+                    let dj: i64 = r.get(4)?;
                     Ok(SitePref {
                         host: r.get(0)?,
                         zoom_factor: r.get(1)?,
                         custom_css: r.get(2)?,
+                        auto_dark: ad != 0,
+                        disable_js: dj != 0,
                     })
                 },
             )
@@ -1024,22 +1060,138 @@ impl Storage {
         );
     }
 
+    pub fn set_site_auto_dark(&self, host: &str, enabled: bool) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO site_prefs (host, zoom_factor, custom_css, auto_dark, disable_js) VALUES (?1, 1.0, '', ?2, 0)
+            ON CONFLICT(host) DO UPDATE SET auto_dark = excluded.auto_dark
+            "#,
+            params![h, if enabled { 1i64 } else { 0i64 }],
+        );
+    }
+
+    pub fn set_site_disable_js(&self, host: &str, disabled: bool) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO site_prefs (host, zoom_factor, custom_css, auto_dark, disable_js) VALUES (?1, 1.0, '', 0, ?2)
+            ON CONFLICT(host) DO UPDATE SET disable_js = excluded.disable_js
+            "#,
+            params![h, if disabled { 1i64 } else { 0i64 }],
+        );
+    }
+
     pub fn list_site_prefs(&self) -> Vec<SitePref> {
         let Ok(mut stmt) = self
             .conn
-            .prepare("SELECT host, zoom_factor, custom_css FROM site_prefs ORDER BY host ASC")
+            .prepare("SELECT host, zoom_factor, custom_css, auto_dark, disable_js FROM site_prefs ORDER BY host ASC")
         else {
             return Vec::new();
         };
         stmt.query_map([], |r| {
+            let ad: i64 = r.get(3)?;
+            let dj: i64 = r.get(4)?;
             Ok(SitePref {
                 host: r.get(0)?,
                 zoom_factor: r.get(1)?,
                 custom_css: r.get(2)?,
+                auto_dark: ad != 0,
+                disable_js: dj != 0,
             })
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
+    }
+
+    pub fn load_fx_rates(&self) -> Option<(std::collections::HashMap<String, f64>, i64)> {
+        let raw = self.get_meta("fx_rates_json")?;
+        let fetched_at = self
+            .get_meta("fx_rates_updated_at")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let map: std::collections::HashMap<String, f64> = serde_json::from_str(&raw).ok()?;
+        Some((map, fetched_at))
+    }
+
+    pub fn save_fx_rates(&self, rates_json: &str, fetched_at: i64) {
+        self.set_meta_value("fx_rates_json", rates_json);
+        self.set_meta_value("fx_rates_updated_at", &fetched_at.to_string());
+    }
+
+    pub fn list_tab_groups(&self) -> Vec<TabGroup> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, name, color, collapsed FROM tab_groups ORDER BY id ASC")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let collapsed: i64 = r.get(3)?;
+            Ok(TabGroup {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                collapsed: collapsed != 0,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn create_tab_group(&self, name: &str, color: &str) -> TabGroup {
+        let clean = name.trim();
+        let final_name = if clean.is_empty() { "Group" } else { clean };
+        let clean_color = if color.trim().is_empty() { "ice" } else { color.trim() };
+        let _ = self.conn.execute(
+            "INSERT INTO tab_groups (name, color, collapsed) VALUES (?1, ?2, 0)",
+            params![final_name, clean_color],
+        );
+        TabGroup {
+            id: self.conn.last_insert_rowid(),
+            name: final_name.to_string(),
+            color: clean_color.to_string(),
+            collapsed: false,
+        }
+    }
+
+    pub fn rename_tab_group(&self, id: i64, name: &str) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            "UPDATE tab_groups SET name = ?1 WHERE id = ?2",
+            params![clean, id],
+        );
+    }
+
+    pub fn set_tab_group_color(&self, id: i64, color: &str) {
+        let _ = self.conn.execute(
+            "UPDATE tab_groups SET color = ?1 WHERE id = ?2",
+            params![color.trim(), id],
+        );
+    }
+
+    pub fn set_tab_group_collapsed(&self, id: i64, collapsed: bool) {
+        let _ = self.conn.execute(
+            "UPDATE tab_groups SET collapsed = ?1 WHERE id = ?2",
+            params![if collapsed { 1i64 } else { 0i64 }, id],
+        );
+    }
+
+    pub fn delete_tab_group(&self, id: i64) {
+        let _ = self.conn.execute(
+            "UPDATE window_session_tabs SET group_id = 0 WHERE group_id = ?1",
+            params![id],
+        );
+        let _ = self.conn.execute("DELETE FROM tab_groups WHERE id = ?1", params![id]);
     }
 
     pub fn remove_speed_dial(&self, id: i64) -> Vec<SpeedDialTile> {
@@ -1171,6 +1323,7 @@ impl Storage {
                 is_active: active != 0,
                 is_pinned: pinned != 0,
                 workspace_id: r.get(4)?,
+                group_id: 0,
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -1182,7 +1335,7 @@ impl Storage {
         window_id: &str,
         active_workspace_id: i64,
         placement: &WindowPlacement,
-        tabs: &[(String, String, bool, bool, i64)],
+        tabs: &[(String, String, bool, bool, i64, i64)],
     ) {
         if window_id.is_empty() {
             return;
@@ -1231,9 +1384,9 @@ impl Storage {
                 "DELETE FROM window_session_tabs WHERE window_id = ?1",
                 params![window_id],
             );
-            for (idx, (url, title, is_active, is_pinned, workspace_id)) in tabs.iter().enumerate() {
+            for (idx, (url, title, is_active, is_pinned, workspace_id, group_id)) in tabs.iter().enumerate() {
                 let _ = tx.execute(
-                    "INSERT INTO window_session_tabs (window_id, position, url, title, is_active, is_pinned, workspace_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO window_session_tabs (window_id, position, url, title, is_active, is_pinned, workspace_id, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         window_id,
                         idx as i64,
@@ -1241,7 +1394,8 @@ impl Storage {
                         title,
                         if *is_active { 1i64 } else { 0i64 },
                         if *is_pinned { 1i64 } else { 0i64 },
-                        workspace_id
+                        workspace_id,
+                        group_id
                     ],
                 );
             }
@@ -1328,7 +1482,7 @@ impl Storage {
 
     pub fn load_window_tabs(&self, window_id: &str) -> Vec<SavedSessionTab> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT url, title, is_active, is_pinned, workspace_id
+            "SELECT url, title, is_active, is_pinned, workspace_id, group_id
              FROM window_session_tabs
              WHERE window_id = ?1
              ORDER BY position ASC",
@@ -1344,6 +1498,7 @@ impl Storage {
                 is_active: active != 0,
                 is_pinned: pinned != 0,
                 workspace_id: r.get(4)?,
+                group_id: r.get(5)?,
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -1867,15 +2022,15 @@ mod tests {
             "w1",
             1,
             &wp1,
-            &[("https://one.example".into(), "One".into(), true, false, 1)],
+            &[("https://one.example".into(), "One".into(), true, false, 1, 0)],
         );
         db.save_window_session(
             "w2",
             2,
             &wp2,
             &[
-                ("https://two-a.example".into(), "TwoA".into(), false, true, 2),
-                ("https://two-b.example".into(), "TwoB".into(), true, false, 2),
+                ("https://two-a.example".into(), "TwoA".into(), false, true, 2, 0),
+                ("https://two-b.example".into(), "TwoB".into(), true, false, 2, 0),
             ],
         );
         db.save_window_session("w-empty", 1, &wp1, &[]);
@@ -1901,5 +2056,66 @@ mod tests {
         let after = db.list_session_windows();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].window_id, "w2");
+    }
+
+    #[test]
+    fn tab_groups_crud_and_session_group_id() {
+        let db = Storage::open_in_memory().unwrap();
+        let g = db.create_tab_group("Research", "sage");
+        assert_eq!(g.name, "Research");
+        assert_eq!(g.color, "sage");
+        assert!(!g.collapsed);
+        db.rename_tab_group(g.id, "Docs");
+        db.set_tab_group_color(g.id, "amber");
+        db.set_tab_group_collapsed(g.id, true);
+        let list = db.list_tab_groups();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Docs");
+        assert_eq!(list[0].color, "amber");
+        assert!(list[0].collapsed);
+
+        let wp = WindowPlacement {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        db.save_window_session(
+            "wg",
+            1,
+            &wp,
+            &[("https://rust-lang.org".into(), "Rust".into(), true, false, 1, g.id)],
+        );
+        assert_eq!(db.load_window_tabs("wg")[0].group_id, g.id);
+
+        db.delete_tab_group(g.id);
+        assert!(db.list_tab_groups().is_empty());
+        assert_eq!(db.load_window_tabs("wg")[0].group_id, 0);
+    }
+
+    #[test]
+    fn site_prefs_auto_dark_and_disable_js() {
+        let db = Storage::open_in_memory().unwrap();
+        db.set_site_auto_dark("news.example", true);
+        db.set_site_disable_js("news.example", true);
+        let p = db.get_site_prefs("news.example").unwrap();
+        assert!(p.auto_dark);
+        assert!(p.disable_js);
+        assert!((p.zoom_factor - 1.0).abs() < 0.001);
+        db.set_site_auto_dark("news.example", false);
+        let p2 = db.get_site_prefs("news.example").unwrap();
+        assert!(!p2.auto_dark);
+        assert!(p2.disable_js);
+    }
+
+    #[test]
+    fn fx_rates_meta_round_trip() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.load_fx_rates().is_none());
+        db.save_fx_rates(r#"{"EUR":1.0,"USD":1.1}"#, 12345);
+        let (map, ts) = db.load_fx_rates().unwrap();
+        assert_eq!(ts, 12345);
+        assert!((map["USD"] - 1.1).abs() < 0.0001);
     }
 }

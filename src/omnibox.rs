@@ -110,8 +110,21 @@ fn resolve_non_keyword(trimmed: &str) -> String {
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("edgey://")
+        || lower.starts_with("magnet:")
     {
         return trimmed.to_string();
+    }
+
+    // Local Windows drive or UNC file path
+    let bytes = trimmed.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_drive || trimmed.starts_with("\\\\") {
+        if let Ok(url) = Url::from_file_path(trimmed) {
+            return url.into();
+        }
     }
 
     // No whitespace -> check for localhost / IP / domain
@@ -896,6 +909,22 @@ mod tests {
         assert_eq!(
             strip_tracking_params("https://example.com/search?q=rust&page=2"),
             None
+        );
+    }
+
+    #[test]
+    fn resolves_magnet_and_windows_file_paths() {
+        assert_eq!(
+            resolve_input("magnet:?xt=urn:btih:deadbeef"),
+            "magnet:?xt=urn:btih:deadbeef"
+        );
+        assert_eq!(
+            resolve_input(r"C:\Users\test\My Page.html"),
+            "file:///C:/Users/test/My%20Page.html"
+        );
+        assert_eq!(
+            resolve_input("D:/docs/sample.pdf"),
+            "file:///D:/docs/sample.pdf"
         );
     }
 }

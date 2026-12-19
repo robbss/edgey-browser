@@ -70,6 +70,10 @@ pub struct Config {
     pub vault_auto_lock_minutes: u64,
     pub motion_mode: MotionMode,
     pub strip_tracking_params: bool,
+    pub agent_enabled: bool,
+    pub agent_read_only: bool,
+    pub agent_allow_eval: bool,
+    pub agent_allow_file_urls: bool,
 }
 
 impl Default for Config {
@@ -85,6 +89,10 @@ impl Default for Config {
             vault_auto_lock_minutes: 15,
             motion_mode: MotionMode::Full,
             strip_tracking_params: true,
+            agent_enabled: true,
+            agent_read_only: false,
+            agent_allow_eval: true,
+            agent_allow_file_urls: false,
         }
     }
 }

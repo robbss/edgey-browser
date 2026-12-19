@@ -204,6 +204,7 @@
       <button class="nav-item" data-sec="adblock">Adblock &amp; Filters</button>
       <button class="nav-item" data-sec="sites">Sites &amp; CSS</button>
       <button class="nav-item" data-sec="import">Import Data</button>
+      <button class="nav-item" data-sec="agents">AI Agents</button>
       <button class="nav-item" data-sec="updates">Updates</button>
     </nav>
 
@@ -211,7 +212,6 @@
       <!-- Privacy & Network -->
       <section class="section active" id="sec-privacy">
         <h2>Privacy &amp; Network</h2>
-        <p class="sub">Local-first defaults. Zero telemetry.</p>
         <div class="card">
           <div class="row">
             <div>
@@ -258,10 +258,10 @@
           <div class="row">
             <div>
               <div class="label">UI &amp; Motion</div>
-              <div class="hint">Snappy machined transitions across tabs, overlays, sidebar, and Speed Dial.</div>
+              <div class="hint">Controls transition animations across the interface.</div>
             </div>
             <select id="motionMode">
-              <option value="full">Full (Snappy)</option>
+              <option value="full">Full</option>
               <option value="reduced">Reduced</option>
               <option value="off">Off</option>
             </select>
@@ -272,7 +272,7 @@
       <!-- Opera Mouse Gestures -->
       <section class="section" id="sec-gestures">
         <h2>Opera Mouse Gestures</h2>
-        <p class="sub">Invisible muscle-memory right-drag gestures. Changes apply immediately.</p>
+        <p class="sub">Right-click drag gestures. Changes apply immediately.</p>
         <div class="card">
           <div class="row">
             <div class="ctx-tabs" id="ctxTabs">
@@ -301,7 +301,7 @@
       <!-- Search Keywords -->
       <section class="section" id="sec-keywords">
         <h2>Search Keywords</h2>
-        <p class="sub">Default search engine is Google. Type a keyword + space in the omnibox.</p>
+        <p class="sub">Type a keyword followed by a space in the address bar.</p>
         <div class="card">
           <table>
             <thead><tr><th>Keyword</th><th>Name</th><th>URL Template</th><th style="width:70px;"></th></tr></thead>
@@ -320,18 +320,18 @@
       <!-- Hibernation & Vault -->
       <section class="section" id="sec-hibernation">
         <h2>Hibernation &amp; Vault</h2>
-        <p class="sub">Control RAM savings and local DPAPI + Windows Hello vault locking.</p>
+        <p class="sub">Tab sleep timers and password vault locking.</p>
         <div class="card">
           <div class="row">
-            <div><div class="label">Stage 1 Soft Sleep (minutes)</div><div class="hint">TrySuspend inactive tabs (0 disables).</div></div>
+            <div><div class="label">Stage 1 Soft Sleep (minutes)</div><div class="hint">Suspend inactive tabs (0 disables).</div></div>
             <input type="number" id="softMin" min="0" max="1440" style="width:90px;" />
           </div>
           <div class="row">
-            <div><div class="label">Stage 2 Deep Discard (minutes)</div><div class="hint">Release 100% of renderer RAM (0 disables).</div></div>
+            <div><div class="label">Stage 2 Deep Discard (minutes)</div><div class="hint">Unload inactive tabs to free memory (0 disables).</div></div>
             <input type="number" id="deepMin" min="0" max="1440" style="width:90px;" />
           </div>
           <div class="row">
-            <div><div class="label">Require Windows Hello to unlock Vault</div><div class="hint">Falls back to OS-bound DPAPI if unavailable.</div></div>
+            <div><div class="label">Require Windows Hello to unlock Vault</div><div class="hint">Falls back to Windows account protection if unavailable.</div></div>
             <input type="checkbox" id="requireHello" />
           </div>
           <div class="row">
@@ -348,7 +348,6 @@
       <!-- Adblock & Filter Lists -->
       <section class="section" id="sec-adblock">
         <h2>Adblock &amp; Filter Lists</h2>
-        <p class="sub">Powered by Brave's native <span class="mono">adblock-rust</span> engine with binary cache (<span class="mono">engine.dat</span>).</p>
         <div class="card">
           <div class="row">
             <div>
@@ -374,7 +373,7 @@
       <!-- Sites & Custom CSS -->
       <section class="section" id="sec-sites">
         <h2>Sites &amp; Custom CSS</h2>
-        <p class="sub">Per-domain remembered zoom levels and custom User-CSS overrides.</p>
+        <p class="sub">Per-site zoom, dark mode, JavaScript, and custom CSS.</p>
         <div class="card">
           <div class="label">Add / Edit Site User-CSS</div>
           <div class="inline-form">
@@ -404,7 +403,7 @@
         </div>
         <div class="card">
           <div class="label">Import Passwords from CSV</div>
-          <div class="hint">Export passwords from Opera / Chrome / Edge Settings as CSV, then paste below (encrypted into local DPAPI + AES-256-GCM vault).</div>
+          <div class="hint">Export passwords from Opera, Chrome, or Edge as CSV and paste below.</div>
           <textarea id="csvInput" placeholder="name,url,username,password&#10;GitHub,https://github.com,you,secret"></textarea>
           <div class="row">
             <span class="status-msg" id="importPwStatus"></span>
@@ -415,7 +414,7 @@
           <div class="row">
             <div>
               <div class="label">Windows Default Browser</div>
-              <div class="hint">Per-user HKCU registration (no Admin/UAC needed). Opens Windows Default Apps to Edgey.</div>
+              <div class="hint">Opens Windows Default Apps so you can set Edgey as your default browser.</div>
             </div>
             <button class="btn btn-primary" id="defaultBrowserBtn">Register &amp; Open Default Apps</button>
           </div>
@@ -423,10 +422,69 @@
         </div>
       </section>
 
+      <!-- AI Agents -->
+      <section class="section" id="sec-agents">
+        <h2>AI Agents</h2>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Claude Code MCP Setup</div>
+              <div class="hint" id="agentConnStatus">No agent connected.</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="copyMcpCmdBtn">Copy Command</button>
+          </div>
+          <div class="pill"><span class="mono" id="agentMcpCmd" style="word-break:break-all;"></span></div>
+          <div class="status-msg" id="agentCopyStatus"></div>
+        </div>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Enable MCP Server</div>
+              <div class="hint">Allows Claude Code and stdio MCP clients to connect.</div>
+            </div>
+            <input type="checkbox" id="agentEnabled" />
+          </div>
+          <div class="row">
+            <div>
+              <div class="label">Permission Mode</div>
+              <div class="hint">Standard allows interaction only on agent-opened or shared tabs.</div>
+            </div>
+            <select id="agentMode">
+              <option value="standard">Standard (Tab-Scoped)</option>
+              <option value="read_only">Read-Only</option>
+            </select>
+          </div>
+          <div class="row">
+            <div>
+              <div class="label">Allow eval_js</div>
+              <div class="hint">Permit JavaScript evaluation in agent-scoped tabs.</div>
+            </div>
+            <input type="checkbox" id="agentAllowEval" />
+          </div>
+          <div class="row">
+            <div>
+              <div class="label">Allow file:// URLs</div>
+              <div class="hint">Allow agents to open local HTML files.</div>
+            </div>
+            <input type="checkbox" id="agentAllowFileUrls" />
+          </div>
+          <div class="row">
+            <span class="status-msg" id="agentStatus"></span>
+            <button class="btn btn-primary" id="saveAgentBtn">Save Agent Settings</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="row">
+            <div class="label">Agent-Scoped Tabs</div>
+            <button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Revoke All</button>
+          </div>
+          <div class="pill-list" id="agentTabsList"></div>
+        </div>
+      </section>
+
       <!-- Updates -->
       <section class="section" id="sec-updates">
         <h2>Updates</h2>
-        <p class="sub">OTA delta updates delivered via Velopack &amp; GitHub Releases.</p>
         <div class="card">
           <div class="row">
             <div>
@@ -708,10 +766,22 @@
             lbl.textContent = sp.host;
             const hint = document.createElement("div");
             hint.className = "hint";
-            hint.textContent = `Zoom: ${Math.round((sp.zoom_factor || 1) * 100)}%` + (sp.custom_css ? ` · Custom CSS (${sp.custom_css.length} chars)` : "");
+            hint.textContent =
+              `Zoom: ${Math.round((sp.zoom_factor || 1) * 100)}%` +
+              (sp.auto_dark ? " · Auto-Dark" : "") +
+              (sp.disable_js ? " · JS Off" : "") +
+              (sp.custom_css ? ` · Custom CSS (${sp.custom_css.length} chars)` : "");
             info.appendChild(lbl); info.appendChild(hint);
             const btns = document.createElement("div");
-            btns.style.cssText = "display:flex;gap:6px;";
+            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+            const darkBtn = document.createElement("button");
+            darkBtn.className = sp.auto_dark ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+            darkBtn.textContent = sp.auto_dark ? "Dark: On" : "Dark: Off";
+            darkBtn.addEventListener("click", () => send({ type: "settings_toggle_site_auto_dark", host: sp.host }));
+            const jsBtn = document.createElement("button");
+            jsBtn.className = sp.disable_js ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+            jsBtn.textContent = sp.disable_js ? "JS: Off" : "JS: On";
+            jsBtn.addEventListener("click", () => send({ type: "settings_toggle_site_disable_js", host: sp.host }));
             const editBtn = document.createElement("button");
             editBtn.className = "btn btn-ghost btn-sm"; editBtn.textContent = "Edit CSS";
             editBtn.addEventListener("click", () => {
@@ -722,8 +792,56 @@
             const rst = document.createElement("button");
             rst.className = "btn btn-ghost btn-sm"; rst.textContent = "Reset";
             rst.addEventListener("click", () => send({ type: "settings_reset_site_pref", host: sp.host }));
-            btns.appendChild(editBtn); btns.appendChild(rst);
+            btns.appendChild(darkBtn); btns.appendChild(jsBtn); btns.appendChild(editBtn); btns.appendChild(rst);
             p.appendChild(info); p.appendChild(btns); spList.appendChild(p);
+          });
+        }
+
+        // Default browser status
+        const dbBtn = document.getElementById("defaultBrowserBtn");
+        const dbStatus = document.getElementById("defaultBrowserStatus");
+        if (s.isDefaultBrowser) {
+          dbBtn.textContent = "Open Windows Default Apps";
+          dbStatus.textContent = "Edgey is currently set as your default browser.";
+        } else {
+          dbBtn.textContent = "Set as Default Browser";
+        }
+
+        // AI Agents
+        document.getElementById("agentEnabled").checked = s.config.agent_enabled !== false;
+        document.getElementById("agentMode").value = s.config.agent_read_only ? "read_only" : "standard";
+        document.getElementById("agentAllowEval").checked = s.config.agent_allow_eval !== false;
+        document.getElementById("agentAllowFileUrls").checked = !!s.config.agent_allow_file_urls;
+        document.getElementById("agentMcpCmd").textContent = s.agentMcpCommand || "";
+        const connN = s.agentConnectedCount || 0;
+        const connEl = document.getElementById("agentConnStatus");
+        connEl.textContent = connN > 0
+          ? `${connN} client${connN === 1 ? "" : "s"} connected${s.agentPaused ? " (paused)" : ""}.`
+          : "No agent connected.";
+        const agList = document.getElementById("agentTabsList");
+        agList.innerHTML = "";
+        if (!s.agentTabs || !s.agentTabs.length) {
+          agList.innerHTML = `<div class="hint">No tabs are currently shared with AI agents.</div>`;
+        } else {
+          s.agentTabs.forEach((t) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const info = document.createElement("div");
+            const title = document.createElement("div");
+            title.className = "label";
+            title.textContent = `${t.title || t.url} (${t.workspaceName})`;
+            const sub = document.createElement("div");
+            sub.className = "hint mono";
+            sub.textContent = `${t.url}${t.owned ? " · opened by agent" : " · shared"}`;
+            info.appendChild(title);
+            info.appendChild(sub);
+            const rev = document.createElement("button");
+            rev.className = "btn btn-ghost btn-sm";
+            rev.textContent = "Revoke";
+            rev.addEventListener("click", () => send({ type: "settings_revoke_agent_tab", tabId: t.id }));
+            p.appendChild(info);
+            p.appendChild(rev);
+            agList.appendChild(p);
           });
         }
 
@@ -791,7 +909,7 @@
 
       document.getElementById("resetGesturesBtn").addEventListener("click", () => {
         send({ type: "settings_reset_gestures" });
-        document.getElementById("gesturesStatus").textContent = "Reset to latest Opera defaults.";
+        document.getElementById("gesturesStatus").textContent = "Reset to Opera defaults.";
       });
 
       document.getElementById("addKwBtn").addEventListener("click", () => {
@@ -834,7 +952,7 @@
 
       document.getElementById("defaultBrowserBtn").addEventListener("click", () => {
         send({ type: "register_default_browser" });
-        setStatus("defaultBrowserStatus", "Registered in HKCU. Opening Windows Default Apps…");
+        setStatus("defaultBrowserStatus", "Opening Windows Default Apps…");
       });
 
       document.getElementById("checkUpdatesBtn").addEventListener("click", () => {
@@ -844,6 +962,31 @@
       document.getElementById("applyUpdateBtn").addEventListener("click", () => {
         send({ type: "settings_apply_update" });
       });
+
+      document.getElementById("copyMcpCmdBtn").addEventListener("click", () => {
+        send({ type: "settings_copy_mcp_command" });
+        setStatus("agentCopyStatus", "Copied command to clipboard.");
+      });
+
+      document.getElementById("saveAgentBtn").addEventListener("click", () => {
+        send({
+          type: "settings_save_agent_config",
+          agentEnabled: document.getElementById("agentEnabled").checked,
+          agentReadOnly: document.getElementById("agentMode").value === "read_only",
+          agentAllowEval: document.getElementById("agentAllowEval").checked,
+          agentAllowFileUrls: document.getElementById("agentAllowFileUrls").checked,
+        });
+      });
+
+      document.getElementById("revokeAllAgentBtn").addEventListener("click", () => {
+        send({ type: "settings_revoke_all_agent_tabs" });
+      });
+
+      if (location.hash === "#agents") {
+        document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.sec === "agents"));
+        document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "sec-agents"));
+        positionNavIndicator(true);
+      }
 
       window.chrome?.webview?.addEventListener("message", (event) => {
         try {

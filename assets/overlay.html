@@ -285,6 +285,49 @@
       user-select: text;
     }
     .prompt-input:focus { border-color: #cbd5e1; }
+    .color-swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      flex-shrink: 0;
+      margin-right: 8px;
+    }
+    .qr-card {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 16px;
+      height: 100%;
+    }
+    .panel.qrcode .qr-card { display: flex; }
+    .panel.qrcode .list,
+    .panel.qrcode .palette-head,
+    .panel.qrcode .palette-foot,
+    .panel.qrcode .save-card,
+    .panel.qrcode .find-bar,
+    .panel.qrcode .prompt-card { display: none; }
+    .qr-box {
+      width: 212px;
+      height: 212px;
+      padding: 6px;
+      border-radius: 8px;
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-box svg { width: 100%; height: 100%; display: block; }
+    .qr-url {
+      max-width: 100%;
+      font-size: 11px;
+      color: #9aa3b2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .find-input {
       flex: 1;
       min-width: 0;
@@ -336,7 +379,7 @@
     <div class="save-card">
       <div>
         <div class="save-title" id="saveTitle">Save login?</div>
-        <div class="save-sub" id="saveSub">Encrypted locally with AES-256-GCM + DPAPI.</div>
+        <div class="save-sub" id="saveSub">Save to your password vault.</div>
       </div>
       <div class="save-btns">
         <button class="save-btn ghost" id="saveCancelBtn" type="button">Not now</button>
@@ -359,6 +402,15 @@
         <button class="save-btn primary" id="promptConfirmBtn" type="button">Save</button>
       </div>
     </div>
+
+    <div class="qr-card">
+      <div class="prompt-title" id="qrTitle">Scan QR Code</div>
+      <div class="qr-box" id="qrBox"></div>
+      <div class="qr-url" id="qrUrl"></div>
+      <div class="save-btns">
+        <button class="save-btn ghost" id="qrCloseBtn" type="button">Close (Esc)</button>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -369,6 +421,7 @@
       let mode = "omnibox";
       let items = [];
       let selected = 0;
+      let firstSwatch = "";
       const selPill = document.createElement("div");
       selPill.className = "sel-pill";
 
@@ -437,6 +490,12 @@
           kind.textContent = item.kind || "";
 
           btn.appendChild(main);
+          if (idx === 0 && firstSwatch) {
+            const sw = document.createElement("span");
+            sw.className = "color-swatch";
+            sw.style.background = firstSwatch;
+            btn.appendChild(sw);
+          }
           if (item.kind) {
             btn.appendChild(kind);
           }
@@ -502,7 +561,16 @@
         }
       });
 
+      document.getElementById("qrCloseBtn").addEventListener("click", () => {
+        send({ type: "hide_overlay" });
+      });
+
       document.addEventListener("keydown", (e) => {
+        if (mode === "qrcode" && e.key === "Escape") {
+          e.preventDefault();
+          send({ type: "hide_overlay" });
+          return;
+        }
         if (mode !== "menu") return;
         if (e.key === "Escape") {
           e.preventDefault();
@@ -590,19 +658,27 @@
             mode = msg.mode || "omnibox";
             items = Array.isArray(msg.items) ? msg.items : [];
             selected = typeof msg.selected === "number" ? msg.selected : 0;
+            firstSwatch = msg.firstSwatch || "";
             panel.classList.toggle("palette", mode === "palette");
             panel.classList.toggle("save_login", mode === "save_login");
             panel.classList.toggle("find", mode === "find");
             panel.classList.toggle("menu", mode === "menu");
             panel.classList.toggle("prompt", mode === "prompt");
+            panel.classList.toggle("qrcode", mode === "qrcode");
             if (msg.animateOpen) {
               panel.classList.remove("panel-enter");
               void panel.offsetWidth;
               panel.classList.add("panel-enter");
             }
+            if (mode === "qrcode") {
+              document.getElementById("qrTitle").textContent = msg.title || "Scan QR Code";
+              document.getElementById("qrBox").innerHTML = msg.sub || "";
+              document.getElementById("qrUrl").textContent = msg.query || "";
+              return;
+            }
             if (mode === "save_login") {
               document.getElementById("saveTitle").textContent = msg.title || "Save login?";
-              document.getElementById("saveSub").textContent = msg.sub || "Encrypted locally with AES-256-GCM + DPAPI.";
+              document.getElementById("saveSub").textContent = msg.sub || "Save to your password vault.";
               return;
             }
             if (mode === "prompt") {

@@ -13,20 +13,23 @@ use crate::omnibox::{
 use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
 use crate::storage::{
     derive_badge, BookmarkEntry, HistoryEntry, NoteEntry, SearchKeyword, SitePref, SpeedDialTile,
-    Storage, WindowPlacement, WorkspaceEntry,
+    Storage, TabGroup, WindowPlacement, WorkspaceEntry,
 };
 use crate::vault::{
     generate_password, normalize_origin, origins_match_site, request_windows_hello_async,
     VaultService,
 };
 use crate::webview::{
-    capture_screenshot, clear_origin_site_data, clip_active_selection, create_chrome_webview,
-    create_overlay_webview, create_sidebar_webview, create_tab_webview, create_webview_environment,
-    encode_base64, execute_autofill, execute_find_in_page, inject_user_css, post_json_to_webview,
-    resume_tab_webview, set_controller_bounds, set_controller_muted, set_controller_visible,
-    set_controller_zoom, show_https_interstitial, start_element_zapper, suspend_tab_webview,
-    toggle_reader_mode, webview_go_back, webview_go_forward, webview_reload, webview_stop,
+    cancel_download_op, capture_screenshot, clear_origin_site_data, clip_active_selection,
+    create_chrome_webview, create_overlay_webview, create_sidebar_webview, create_tab_webview,
+    create_webview_environment, encode_base64, execute_autofill, execute_find_in_page,
+    inject_auto_dark, inject_user_css, pause_download_op, post_json_to_webview,
+    resume_download_op, resume_tab_webview, set_controller_bounds, set_controller_muted,
+    set_controller_visible, set_controller_zoom, set_mobile_user_agent, set_script_enabled,
+    show_https_interstitial, start_element_zapper, suspend_tab_webview, toggle_reader_mode,
+    webview_go_back, webview_go_forward, webview_reload, webview_stop,
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -110,6 +113,7 @@ pub enum OverlayMode {
     Autofill,
     Menu,
     Prompt,
+    QrCode,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +139,21 @@ pub struct DownloadItem {
     pub filename: String,
     pub path: String,
     pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
     pub status: String,
+    pub is_torrent: bool,
+    pub torrent_id: Option<usize>,
+    pub peers: usize,
+    pub can_pause: bool,
+    pub can_resume: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveDownloadHud {
+    label: String,
+    percent: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -191,6 +209,29 @@ pub enum OverlayAction {
     CheckForUpdates,
     ApplyUpdateAndRestart,
     OpenScratchpad,
+    // #5 Tab Groups
+    PromptNewTabGroup(u64),
+    PromptRenameTabGroup(i64),
+    CycleTabGroupColor(i64),
+    ToggleTabGroupCollapse(i64),
+    SetTabGroup(u64, i64),
+    CloseTabGroup(i64),
+    // #6 Auto-Dark & #11 Power-User Site Toggles
+    ToggleSiteAutoDark,
+    ToggleSiteDisableJs,
+    ToggleMobileUa,
+    PromptAutoRefresh,
+    StopAutoRefresh,
+    ShowQrCode,
+    // #13 Downloads & Torrents
+    PromptAddTorrent,
+    OpenDownloadsPanel,
+    RegisterDefaultBrowser,
+    // AI Agents
+    ToggleShareTabWithAgent(u64),
+    ToggleAgentPaused,
+    RevokeAllAgentTabs,
+    OpenAgentSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -326,11 +367,66 @@ pub enum AppEvent {
     DownloadStarted {
         id: u64,
         path: String,
+        total_bytes: u64,
+        mime: String,
+        op: ICoreWebView2DownloadOperation,
     },
     DownloadUpdated {
         id: u64,
         received_bytes: u64,
+        total_bytes: u64,
         status: String,
+    },
+    DownloadPause(u64),
+    DownloadResume(u64),
+    DownloadCancel(u64),
+    DownloadOpenFile(String),
+    AddTorrentSource(String),
+    TorrentPause(usize),
+    TorrentResume(usize),
+    TorrentRemove {
+        id: usize,
+        delete_files: bool,
+    },
+    TorrentsSnapshot(Vec<crate::torrent::TorrentSnapshot>),
+    // #5 Tab Groups & Drag-Out
+    CreateTabGroup {
+        tab_id: u64,
+        name: String,
+    },
+    RenameTabGroup {
+        id: i64,
+        name: String,
+    },
+    CycleTabGroupColor(i64),
+    ToggleTabGroupCollapse(i64),
+    SetTabGroup {
+        tab_id: u64,
+        group_id: i64,
+    },
+    CloseTabGroup(i64),
+    OpenGroupMenu {
+        group_id: i64,
+        x: f32,
+        y: f32,
+    },
+    TearOffTab {
+        tab_id: u64,
+        x: i32,
+        y: i32,
+    },
+    // #6 Auto-Dark & #9 FX & #11 Power-User Site Toggles
+    ToggleSiteAutoDark,
+    ToggleSiteDisableJs,
+    SettingsToggleSiteAutoDark(String),
+    SettingsToggleSiteDisableJs(String),
+    ToggleMobileUa,
+    SetAutoRefresh(Option<u64>),
+    AutoRefreshTick,
+    ShowQrCode,
+    FxRatesUpdated {
+        rates_json: String,
+        fetched_at: i64,
     },
     // HTTPS-Only
     HttpsUpgrade {
@@ -516,11 +612,39 @@ pub enum AppEvent {
         host: String,
         data_uri: String,
     },
+    // AI Agents
+    AgentConnectionChanged(i32),
+    AgentRpc(crate::agent::AgentRpcRequest),
+    AgentCdpEvent {
+        tab_id: u64,
+        event: &'static str,
+        payload: serde_json::Value,
+    },
+    AgentPillMenu {
+        x: f32,
+        y: f32,
+    },
+    ToggleShareTabWithAgent(u64),
+    ToggleAgentPaused,
+    RevokeAgentTab(u64),
+    RevokeAllAgentTabs,
+    SettingsSaveAgentConfig {
+        enabled: bool,
+        read_only: bool,
+        allow_eval: bool,
+        allow_file_urls: bool,
+    },
+    TabFullscreenChanged {
+        tab_id: u64,
+        is_fullscreen: bool,
+    },
+    ToggleBrowserFullscreen,
 }
 
 pub struct Tab {
     pub id: u64,
     pub workspace_id: i64,
+    pub group_id: i64,
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
     pub is_creating: bool,
@@ -539,6 +663,17 @@ pub struct Tab {
     pub sleep_state: TabSleepState,
     pub last_active_at: Instant,
     pub upgraded_from_http: Option<String>,
+    pub mobile_ua: bool,
+    pub auto_refresh_secs: Option<u64>,
+    pub last_auto_refresh: Instant,
+    pub agent_accessible: bool,
+    pub agent_owned: bool,
+    pub agent_viewport: (i32, i32),
+    pub agent_cdp_attached: bool,
+    pub agent_console_logs: VecDeque<crate::agent::AgentConsoleEntry>,
+    pub agent_network_requests: VecDeque<crate::agent::AgentNetworkEntry>,
+    pub agent_inflight_requests: usize,
+    pub agent_last_network_activity: Instant,
 }
 
 #[derive(Serialize)]
@@ -549,6 +684,9 @@ struct TabSnapshot {
     url: String,
     favicon_uri: String,
     pinned: bool,
+    group_id: i64,
+    mobile_ua: bool,
+    auto_refresh_secs: Option<u64>,
     is_loading: bool,
     can_go_back: bool,
     can_go_forward: bool,
@@ -557,6 +695,7 @@ struct TabSnapshot {
     blocked_count: u32,
     shield_enabled: bool,
     sleep_state: &'static str,
+    agent_accessible: bool,
 }
 
 #[derive(Serialize)]
@@ -573,6 +712,8 @@ struct ChromeStateSnapshot {
     #[serde(rename = "type")]
     msg_type: &'static str,
     tabs: Vec<TabSnapshot>,
+    tab_groups: Vec<TabGroup>,
+    active_download: Option<ActiveDownloadHud>,
     active_tab_id: u64,
     workspaces: Vec<WorkspaceSnapshot>,
     active_workspace_id: i64,
@@ -581,6 +722,10 @@ struct ChromeStateSnapshot {
     is_private: bool,
     motion_mode: &'static str,
     update_version_ready: String,
+    agent_connected: usize,
+    agent_paused: bool,
+    agent_status: String,
+    agent_tab_count: usize,
 }
 
 #[derive(Serialize)]
@@ -609,6 +754,16 @@ struct SidebarStateSnapshot {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct AgentTabDto {
+    id: u64,
+    title: String,
+    url: String,
+    workspace_name: String,
+    owned: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SettingsStateSnapshot {
     #[serde(rename = "type")]
     msg_type: &'static str,
@@ -621,8 +776,13 @@ struct SettingsStateSnapshot {
     site_prefs: Vec<SitePref>,
     adblock_from_cache: bool,
     detected_browsers: Vec<DetectedBrowser>,
+    is_default_browser: bool,
     update_status: crate::updater::UpdateStatus,
     repo_url: &'static str,
+    agent_connected_count: usize,
+    agent_paused: bool,
+    agent_mcp_command: String,
+    agent_tabs: Vec<AgentTabDto>,
 }
 
 #[derive(Serialize)]
@@ -654,6 +814,7 @@ struct OverlayStateSnapshot {
     sub: String,
     animate_open: bool,
     motion_mode: &'static str,
+    first_swatch: String,
 }
 
 #[derive(Serialize)]
@@ -707,6 +868,12 @@ struct RawChromeMessage {
     delta: Option<isize>,
     x: Option<f32>,
     y: Option<f32>,
+    #[serde(rename = "groupId")]
+    group_id: Option<i64>,
+    #[serde(rename = "screenX")]
+    screen_x: Option<i32>,
+    #[serde(rename = "screenY")]
+    screen_y: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -724,6 +891,12 @@ struct RawSidebarMessage {
     body: Option<String>,
     passphrase: Option<bool>,
     id: Option<i64>,
+    #[serde(rename = "dlId")]
+    dl_id: Option<u64>,
+    #[serde(rename = "torrentId")]
+    torrent_id: Option<usize>,
+    #[serde(rename = "deleteFiles")]
+    delete_files: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -802,6 +975,16 @@ struct RawContentMessage {
     to_id: Option<i64>,
     #[serde(rename = "stripTrackingParams")]
     strip_tracking_params: Option<bool>,
+    #[serde(rename = "agentEnabled")]
+    agent_enabled: Option<bool>,
+    #[serde(rename = "agentReadOnly")]
+    agent_read_only: Option<bool>,
+    #[serde(rename = "agentAllowEval")]
+    agent_allow_eval: Option<bool>,
+    #[serde(rename = "agentAllowFileUrls")]
+    agent_allow_file_urls: Option<bool>,
+    #[serde(rename = "tabId")]
+    tab_id: Option<u64>,
 }
 
 pub struct AppState {
@@ -838,9 +1021,14 @@ pub struct AppState {
     pub next_tab_id: u64,
     pub workspaces: Vec<WorkspaceEntry>,
     pub active_workspace_id: i64,
+    pub tab_groups: Vec<TabGroup>,
+    pub fx_rates: std::collections::HashMap<String, f64>,
     pub downloads: Vec<DownloadItem>,
+    pub download_ops: std::collections::HashMap<u64, ICoreWebView2DownloadOperation>,
+    pub torrents: Vec<crate::torrent::TorrentSnapshot>,
     pub next_download_id: u64,
     pub initial_url: String,
+    pub open_initial_url_after_restore: bool,
     pub save_session_enabled: bool,
     pub filters_dir: PathBuf,
     pub config: Config,
@@ -852,6 +1040,15 @@ pub struct AppState {
     pub gestures: GestureConfig,
     pub adblock: Arc<AdblockService>,
     pub pending_events: VecDeque<AppEvent>,
+    pub agent_connected_count: usize,
+    pub agent_paused: bool,
+    pub agent_status_text: String,
+    pub agent_status_until: Option<Instant>,
+    pub pending_agent_tab_waits: Vec<PendingAgentTabWait>,
+    pub pending_agent_nav_waits: Vec<PendingAgentNavWait>,
+    pub html_fullscreen_tab_id: Option<u64>,
+    pub browser_fullscreen: bool,
+    pub pre_fullscreen_state: Option<crate::window::SavedFullscreenState>,
 }
 
 pub enum BgEvent {
@@ -871,6 +1068,13 @@ pub enum BgEvent {
         status: crate::updater::UpdateStatus,
         manual: bool,
     },
+    FxRatesUpdated {
+        rates_json: String,
+        fetched_at: i64,
+    },
+    TorrentsSnapshot(Vec<crate::torrent::TorrentSnapshot>),
+    AgentConnectionChanged(i32),
+    AgentRpc(crate::agent::AgentRpcRequest),
 }
 
 static BG_EVENTS: Mutex<VecDeque<BgEvent>> = Mutex::new(VecDeque::new());
@@ -949,6 +1153,21 @@ pub fn check_https_upgrade(uri: &str) -> Option<String> {
     .flatten()
 }
 
+pub fn check_site_disable_js(uri: &str) -> bool {
+    let host = extract_host(uri);
+    if host.is_empty() {
+        return false;
+    }
+    with_app_state(|state_rc| {
+        state_rc
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.storage.get_site_prefs(&host).map(|p| p.disable_js))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
 pub fn check_strip_tracking(uri: &str) -> Option<String> {
     with_app_state(|state_rc| {
         state_rc.try_borrow().ok().and_then(|st| {
@@ -1002,6 +1221,16 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                 BgEvent::UpdateStatusChanged { status, manual } => {
                     AppEvent::UpdateStatusChanged { status, manual }
                 }
+                BgEvent::FxRatesUpdated {
+                    rates_json,
+                    fetched_at,
+                } => AppEvent::FxRatesUpdated {
+                    rates_json,
+                    fetched_at,
+                },
+                BgEvent::TorrentsSnapshot(list) => AppEvent::TorrentsSnapshot(list),
+                BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
+                BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
             };
             handle_event(state_rc, ev);
             continue;
@@ -1031,7 +1260,9 @@ pub fn focus_active_webview(state_rc: &Rc<RefCell<AppState>>) {
 
 fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
     let (prev_mode, main_hwnd, ov_hwnd, ov_ctrl) = {
-        let mut st = state_rc.borrow_mut();
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
         let prev = st.overlay_mode;
         if prev == OverlayMode::Hidden {
             (prev, st.hwnd, HWND(std::ptr::null_mut()), None)
@@ -1047,7 +1278,11 @@ fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
         if restore_focus
             && matches!(
                 prev_mode,
-                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+                OverlayMode::Palette
+                    | OverlayMode::Find
+                    | OverlayMode::Menu
+                    | OverlayMode::Prompt
+                    | OverlayMode::QrCode
             )
         {
             unsafe {
@@ -1067,7 +1302,9 @@ pub fn hide_overlay_without_focus(state_rc: &Rc<RefCell<AppState>>) {
 }
 
 pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
-    let st = state_rc.borrow();
+    let Ok(st) = state_rc.try_borrow() else {
+        return;
+    };
     let mut rc = RECT::default();
     unsafe {
         if GetClientRect(st.hwnd, &mut rc).is_err() {
@@ -1077,30 +1314,35 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
     let width = (rc.right - rc.left).max(1);
     let height = (rc.bottom - rc.top).max(1);
     let scale = (st.dpi.max(96) as f32) / 96.0;
+    let is_fs = st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id);
     let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
-    let chrome_h = chrome_px.min(height);
+    let chrome_h = if is_fs { 0 } else { chrome_px.min(height) };
 
     if let Some(ref chrome) = st.chrome_controller {
-        set_controller_bounds(
-            chrome,
-            RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: chrome_h,
-            },
-        );
-        set_controller_visible(chrome, st.chrome_ui_loaded);
+        if is_fs {
+            set_controller_visible(chrome, false);
+        } else {
+            set_controller_bounds(
+                chrome,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: chrome_h,
+                },
+            );
+            set_controller_visible(chrome, st.chrome_ui_loaded);
+        }
     }
 
-    let sidebar_w = if st.sidebar_open {
+    let sidebar_w = if !is_fs && st.sidebar_open {
         ((SIDEBAR_WIDTH_DIP * scale).round() as i32).min(width / 2)
     } else {
         0
     };
 
     if let Some(ref sb) = st.sidebar_controller {
-        if st.sidebar_open {
+        if !is_fs && st.sidebar_open {
             set_controller_bounds(
                 sb,
                 RECT {
@@ -1128,6 +1370,18 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
             if tab.id == st.active_tab_id {
                 set_controller_bounds(ctrl, content_rect);
                 set_controller_visible(ctrl, !tab.awaiting_first_load);
+            } else if tab.agent_accessible {
+                let (vw, vh) = tab.agent_viewport;
+                set_controller_bounds(
+                    ctrl,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: vw.max(320),
+                        bottom: vh.max(240),
+                    },
+                );
+                set_controller_visible(ctrl, false);
             } else {
                 set_controller_visible(ctrl, false);
             }
@@ -1137,7 +1391,9 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
 
 pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
     let (chrome_wv, payload) = {
-        let st = state_rc.borrow();
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
         if !st.chrome_ui_loaded {
             return;
         }
@@ -1157,6 +1413,9 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                     url: t.url.clone(),
                     favicon_uri: t.favicon_uri.clone(),
                     pinned: t.pinned,
+                    group_id: t.group_id,
+                    mobile_ua: t.mobile_ua,
+                    auto_refresh_secs: t.auto_refresh_secs,
                     is_loading: t.is_loading,
                     can_go_back: t.can_go_back,
                     can_go_forward: t.can_go_forward,
@@ -1165,6 +1424,7 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                     blocked_count: t.blocked_count,
                     shield_enabled: st.adblock.is_host_enabled(&host),
                     sleep_state: t.sleep_state.as_str(),
+                    agent_accessible: t.agent_accessible,
                 }
             })
             .collect();
@@ -1184,9 +1444,44 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
             _ => String::new(),
         };
 
+        let active_download = st
+            .downloads
+            .iter()
+            .find(|d| d.status == "Downloading")
+            .map(|d| {
+                let pct = if d.total_bytes > 0 {
+                    ((d.received_bytes as f64 / d.total_bytes as f64) * 100.0).round() as i32
+                } else {
+                    -1
+                };
+                ActiveDownloadHud {
+                    label: d.filename.clone(),
+                    percent: pct.clamp(-1, 100),
+                }
+            })
+            .or_else(|| {
+                st.torrents
+                    .iter()
+                    .find(|t| t.status == "Downloading" || t.status == "Initializing")
+                    .map(|t| {
+                        let pct = if t.total_bytes > 0 {
+                            ((t.received_bytes as f64 / t.total_bytes as f64) * 100.0).round()
+                                as i32
+                        } else {
+                            -1
+                        };
+                        ActiveDownloadHud {
+                            label: t.name.clone(),
+                            percent: pct.clamp(-1, 100),
+                        }
+                    })
+            });
+
         let snap = ChromeStateSnapshot {
             msg_type: "state",
             tabs,
+            tab_groups: st.tab_groups.clone(),
+            active_download,
             active_tab_id: st.active_tab_id,
             workspaces,
             active_workspace_id: st.active_workspace_id,
@@ -1195,6 +1490,10 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
             is_private: st.is_private,
             motion_mode: st.config.motion_mode.as_str(),
             update_version_ready,
+            agent_connected: st.agent_connected_count,
+            agent_paused: st.agent_paused,
+            agent_status: st.agent_status_text.clone(),
+            agent_tab_count: st.tabs.iter().filter(|t| t.agent_accessible).count(),
         };
         let json = serde_json::to_string(&snap).unwrap_or_default();
         (chrome_wv.clone(), json)
@@ -1234,13 +1533,31 @@ fn push_sidebar_state(state_rc: &Rc<RefCell<AppState>>) {
             .and_then(|t| normalize_origin(&t.url))
             .unwrap_or_default();
 
+        let mut merged_downloads = st.downloads.clone();
+        for t in &st.torrents {
+            merged_downloads.push(DownloadItem {
+                id: 1_000_000_000 + t.torrent_id as u64,
+                filename: t.name.clone(),
+                path: t.output_dir.clone(),
+                received_bytes: t.received_bytes,
+                total_bytes: t.total_bytes,
+                speed_bps: t.speed_bps,
+                status: t.status.clone(),
+                is_torrent: true,
+                torrent_id: Some(t.torrent_id),
+                peers: t.peers,
+                can_pause: t.can_pause,
+                can_resume: t.can_resume,
+            });
+        }
+
         let snap = SidebarStateSnapshot {
             msg_type: "sidebar_state",
             panel: st.sidebar_panel.as_str(),
             query: st.sidebar_query.clone(),
             bookmarks,
             history,
-            downloads: st.downloads.clone(),
+            downloads: merged_downloads,
             vault_unlocked,
             vault_entries,
             notes,
@@ -1263,6 +1580,26 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             .filter(|t| t.url == SETTINGS_URL)
             .filter_map(|t| t.webview.clone())
             .collect();
+        let agent_tabs: Vec<AgentTabDto> = st
+            .tabs
+            .iter()
+            .filter(|t| t.agent_accessible)
+            .map(|t| {
+                let ws_name = st
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == t.workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| "Main".to_string());
+                AgentTabDto {
+                    id: t.id,
+                    title: t.title.clone(),
+                    url: t.url.clone(),
+                    workspace_name: ws_name,
+                    owned: t.agent_owned,
+                }
+            })
+            .collect();
         let snap = SettingsStateSnapshot {
             msg_type: "settings_state",
             config: st.config.clone(),
@@ -1274,8 +1611,13 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             site_prefs: st.storage.list_site_prefs(),
             adblock_from_cache: st.adblock.loaded_from_cache(),
             detected_browsers: detect_browsers(),
+            is_default_browser: crate::default_browser::is_default_browser(),
             update_status: st.update_status.clone(),
             repo_url: crate::updater::REPO_URL,
+            agent_connected_count: st.agent_connected_count,
+            agent_paused: st.agent_paused,
+            agent_mcp_command: crate::agent::claude_code_mcp_command(),
+            agent_tabs,
         };
         (targets, serde_json::to_string(&snap).unwrap_or_default())
     };
@@ -1330,7 +1672,7 @@ pub fn save_session_now(state_rc: &Rc<RefCell<AppState>>) {
             height: 820,
             maximized: false,
         });
-    let items: Vec<(String, String, bool, bool, i64)> = st
+    let items: Vec<(String, String, bool, bool, i64, i64)> = st
         .tabs
         .iter()
         .map(|t| {
@@ -1340,6 +1682,7 @@ pub fn save_session_now(state_rc: &Rc<RefCell<AppState>>) {
                 t.id == st.active_tab_id,
                 t.pinned,
                 t.workspace_id,
+                t.group_id,
             )
         })
         .collect();
@@ -1540,6 +1883,10 @@ pub fn parse_chrome_message(raw: &str) {
         "toggle_shield" => AppEvent::ToggleShield,
         "start_element_zapper" => AppEvent::StartElementZapper,
         "apply_update_restart" => AppEvent::ApplyUpdateAndRestart,
+        "agent_pill_menu" => AppEvent::AgentPillMenu {
+            x: msg.x.unwrap_or(800.0),
+            y: msg.y.unwrap_or(32.0),
+        },
         "open_tab_menu" => {
             let Some(tab_id) = msg.tab_id else { return };
             AppEvent::OpenTabMenu {
@@ -1552,6 +1899,31 @@ pub fn parse_chrome_message(raw: &str) {
             x: msg.x.unwrap_or(40.0),
             y: msg.y.unwrap_or(36.0),
         },
+        "toggle_tab_group" => {
+            let Some(gid) = msg.group_id else { return };
+            AppEvent::ToggleTabGroupCollapse(gid)
+        }
+        "open_group_menu" => {
+            let Some(gid) = msg.group_id else { return };
+            AppEvent::OpenGroupMenu {
+                group_id: gid,
+                x: msg.x.unwrap_or(100.0),
+                y: msg.y.unwrap_or(36.0),
+            }
+        }
+        "tear_off_tab" => {
+            let Some(tid) = msg.tab_id else { return };
+            AppEvent::TearOffTab {
+                tab_id: tid,
+                x: msg.screen_x.unwrap_or(120),
+                y: msg.screen_y.unwrap_or(100),
+            }
+        }
+        "open_downloads" => {
+            enqueue_event(AppEvent::SidebarSelectPanel(SidebarPanel::Downloads));
+            enqueue_event(AppEvent::ToggleSidebar);
+            return;
+        }
         "window_drag" => AppEvent::WindowDrag,
         "window_minimize" => AppEvent::WindowMinimize,
         "window_toggle_maximize" => AppEvent::WindowToggleMaximize,
@@ -1586,6 +1958,41 @@ pub fn parse_sidebar_message(raw: &str) {
         "sidebar_reveal_download" => {
             let Some(path) = msg.path else { return };
             AppEvent::SidebarRevealDownload(path)
+        }
+        "dl_pause" => {
+            let Some(id) = msg.dl_id else { return };
+            AppEvent::DownloadPause(id)
+        }
+        "dl_resume" => {
+            let Some(id) = msg.dl_id else { return };
+            AppEvent::DownloadResume(id)
+        }
+        "dl_cancel" => {
+            let Some(id) = msg.dl_id else { return };
+            AppEvent::DownloadCancel(id)
+        }
+        "dl_open_file" => {
+            let Some(path) = msg.path else { return };
+            AppEvent::DownloadOpenFile(path)
+        }
+        "torrent_add" => {
+            let Some(url) = msg.url else { return };
+            AppEvent::AddTorrentSource(url)
+        }
+        "torrent_pause" => {
+            let Some(id) = msg.torrent_id else { return };
+            AppEvent::TorrentPause(id)
+        }
+        "torrent_resume" => {
+            let Some(id) = msg.torrent_id else { return };
+            AppEvent::TorrentResume(id)
+        }
+        "torrent_remove" => {
+            let Some(id) = msg.torrent_id else { return };
+            AppEvent::TorrentRemove {
+                id,
+                delete_files: msg.delete_files.unwrap_or(false),
+            }
         }
         "vault_unlock" => AppEvent::VaultUnlockRequest(PendingVaultAction::JustUnlock),
         "vault_lock" => AppEvent::VaultLock,
@@ -1846,9 +2253,34 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 enqueue_event(AppEvent::SettingsResetSitePref(host));
             }
         }
+        "settings_toggle_site_auto_dark" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsToggleSiteAutoDark(host));
+            }
+        }
+        "settings_toggle_site_disable_js" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsToggleSiteDisableJs(host));
+            }
+        }
         "register_default_browser" => enqueue_event(AppEvent::RegisterDefaultBrowser),
         "settings_check_updates" => enqueue_event(AppEvent::CheckForUpdates { manual: true }),
         "settings_apply_update" => enqueue_event(AppEvent::ApplyUpdateAndRestart),
+        "settings_save_agent_config" => enqueue_event(AppEvent::SettingsSaveAgentConfig {
+            enabled: msg.agent_enabled.unwrap_or(true),
+            read_only: msg.agent_read_only.unwrap_or(false),
+            allow_eval: msg.agent_allow_eval.unwrap_or(true),
+            allow_file_urls: msg.agent_allow_file_urls.unwrap_or(false),
+        }),
+        "settings_revoke_agent_tab" => {
+            if let Some(tid) = msg.tab_id {
+                enqueue_event(AppEvent::RevokeAgentTab(tid));
+            }
+        }
+        "settings_revoke_all_agent_tabs" => enqueue_event(AppEvent::RevokeAllAgentTabs),
+        "settings_copy_mcp_command" => {
+            enqueue_event(AppEvent::CopyText(crate::agent::claude_code_mcp_command()));
+        }
         _ => {}
     }
 }
@@ -1887,6 +2319,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ChromeReady(controller, webview) => {
+            let mut pending_magnet: Option<String> = None;
             let active_to_load = {
                 let mut st = state_rc.borrow_mut();
                 st.chrome_controller = Some(controller);
@@ -1920,7 +2353,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         } else {
                             st.active_workspace_id
                         };
-                        st.tabs.push(make_tab(id, ws_id, saved.url, title, saved.is_pinned));
+                        let mut t = make_tab(id, ws_id, saved.url, title, saved.is_pinned);
+                        if st.tab_groups.iter().any(|g| g.id == saved.group_id) {
+                            t.group_id = saved.group_id;
+                        }
+                        st.tabs.push(t);
                     }
                     sort_pinned_tabs(&mut st.tabs);
                     if chosen_active == 0 {
@@ -1933,6 +2370,19 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     if let Some(ws_id) = st.tabs.iter().find(|t| t.id == chosen_active).map(|t| t.workspace_id) {
                         st.active_workspace_id = ws_id;
+                    }
+                    if st.open_initial_url_after_restore {
+                        if crate::torrent::is_magnet_url(&st.initial_url) {
+                            pending_magnet = Some(st.initial_url.clone());
+                        } else {
+                            let id = st.next_tab_id;
+                            st.next_tab_id += 1;
+                            let url = st.initial_url.clone();
+                            let title = default_title_for_url(&url);
+                            let ws_id = st.active_workspace_id;
+                            st.tabs.push(make_tab(id, ws_id, url, title, false));
+                            chosen_active = id;
+                        }
                     }
                     st.active_tab_id = chosen_active;
                     record_tab_active(&mut st.tab_mru, chosen_active);
@@ -1952,13 +2402,24 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
             layout_webviews(state_rc);
             ensure_tab_loaded(state_rc, active_to_load);
+            if let Some(magnet) = pending_magnet {
+                handle_event(state_rc, AppEvent::AddTorrentSource(magnet));
+            }
             save_session_now(state_rc);
             let should_check = {
                 let st = state_rc.borrow();
                 !st.is_private && crate::window::count_other_normal_edgey_windows(st.hwnd) == 0
             };
             if should_check {
+                crate::agent::start_agent_pipe_server();
                 crate::updater::check_for_updates_async(false, 4);
+                let last_fx = state_rc
+                    .borrow()
+                    .storage
+                    .load_fx_rates()
+                    .map(|(_, ts)| ts)
+                    .unwrap_or(0);
+                crate::converter::refresh_fx_rates_async(last_fx);
             }
         }
 
@@ -1975,23 +2436,32 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             initial_url,
         } => {
             let wv_for_nav = webview.clone();
-            let (activate, awaiting_first_load) = {
+            let (activate, awaiting_first_load, attach_agent) = {
                 let mut st = state_rc.borrow_mut();
                 let awaiting = initial_url == NEWTAB_URL || initial_url == SETTINGS_URL;
-                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let attach = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
                     tab.is_creating = false;
                     tab.awaiting_first_load = awaiting;
                     tab.sleep_state = TabSleepState::Active;
+                    let should_attach = tab.agent_accessible && !tab.agent_cdp_attached;
+                    if should_attach {
+                        tab.agent_cdp_attached = true;
+                    }
+                    should_attach
                 } else {
                     unsafe {
                         let _ = controller.Close();
                     }
                     return;
-                }
-                (st.active_tab_id == tab_id, awaiting)
+                };
+                (st.active_tab_id == tab_id, awaiting, attach)
             };
+            if attach_agent {
+                crate::webview::attach_agent_cdp(&wv_for_nav, tab_id);
+            }
+            resolve_pending_agent_tab_waits(state_rc, tab_id, false);
             crate::webview::navigate_tab(&wv_for_nav, &initial_url);
             layout_webviews(state_rc);
             if activate && !awaiting_first_load {
@@ -2014,6 +2484,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::NewTab { url, activate } => {
             hide_overlay_if_open(state_rc);
+            if crate::torrent::is_magnet_url(&url) {
+                handle_event(state_rc, AppEvent::AddTorrentSource(url));
+                return;
+            }
             let tab_id = {
                 let mut st = state_rc.borrow_mut();
                 let resolved = resolve_input_with_keywords(&url, &st.search_keywords);
@@ -2088,6 +2562,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if st.tabs[idx].url == NEWTAB_URL {
                         return;
                     }
+                    if st.html_fullscreen_tab_id == Some(target_id) {
+                        st.html_fullscreen_tab_id = None;
+                    }
                     let removed = st.tabs.remove(idx);
                     st.tab_mru.retain(|&id| id != target_id);
                     let removed_ws = removed.workspace_id;
@@ -2112,6 +2589,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     record_tab_active(&mut st.tab_mru, id);
                     Some(id)
                 } else {
+                    if st.html_fullscreen_tab_id == Some(target_id) {
+                        st.html_fullscreen_tab_id = None;
+                    }
                     let removed = st.tabs.remove(idx);
                     st.tab_mru.retain(|&id| id != target_id);
                     let removed_ws = removed.workspace_id;
@@ -2169,7 +2649,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some(id) = need_switch_load {
                 ensure_tab_loaded(state_rc, id);
             }
-            layout_webviews(state_rc);
+            sync_fullscreen_state(state_rc);
             if need_switch_load.is_some() {
                 focus_active_webview(state_rc);
             }
@@ -2229,7 +2709,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     resume_tab_webview(&wv);
                 }
                 ensure_tab_loaded(state_rc, tab_id);
-                layout_webviews(state_rc);
+                sync_fullscreen_state(state_rc);
                 focus_active_webview(state_rc);
                 push_chrome_state(state_rc);
                 push_sidebar_state(state_rc);
@@ -2312,6 +2792,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::NavigateInput(raw) => {
             hide_overlay_if_open(state_rc);
+            if crate::torrent::is_magnet_url(&raw) {
+                handle_event(state_rc, AppEvent::AddTorrentSource(raw));
+                return;
+            }
             let (wv_opt, target, active_id) = {
                 let mut st = state_rc.borrow_mut();
                 let target = resolve_input_with_keywords(&raw, &st.search_keywords);
@@ -2747,7 +3231,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             broadcast_settings_status(
                 state_rc,
                 "importPwStatus",
-                &format!("Imported {imported} login(s) into local DPAPI vault."),
+                &format!("Imported {imported} login(s)."),
             );
         }
 
@@ -3033,23 +3517,42 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
-        // --- Downloads ---
-        AppEvent::DownloadStarted { id, path } => {
+        // --- Downloads & Torrents ---
+        AppEvent::DownloadStarted {
+            id,
+            path,
+            total_bytes,
+            mime,
+            op,
+        } => {
             let filename = std::path::Path::new(&path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Download")
                 .to_string();
-            state_rc.borrow_mut().downloads.insert(
-                0,
-                DownloadItem {
-                    id,
-                    filename,
-                    path,
-                    received_bytes: 0,
-                    status: "Downloading".to_string(),
-                },
-            );
+            let _ = mime;
+            {
+                let mut st = state_rc.borrow_mut();
+                st.download_ops.insert(id, op);
+                st.downloads.insert(
+                    0,
+                    DownloadItem {
+                        id,
+                        filename,
+                        path,
+                        received_bytes: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                        status: "Downloading".to_string(),
+                        is_torrent: false,
+                        torrent_id: None,
+                        peers: 0,
+                        can_pause: true,
+                        can_resume: false,
+                    },
+                );
+            }
+            push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
             push_toast(state_rc, "Download started");
         }
@@ -3057,16 +3560,432 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::DownloadUpdated {
             id,
             received_bytes,
+            total_bytes,
             status,
         } => {
             {
                 let mut st = state_rc.borrow_mut();
                 if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == id) {
                     dl.received_bytes = received_bytes;
-                    dl.status = status;
+                    if total_bytes > 0 {
+                        dl.total_bytes = total_bytes;
+                    }
+                    dl.can_pause = status == "Downloading";
+                    dl.can_resume = status == "Paused";
+                    dl.status = status.clone();
+                }
+                if status == "Complete" || status == "Interrupted" {
+                    st.download_ops.remove(&id);
                 }
             }
+            push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
+        }
+
+        AppEvent::DownloadPause(id) => {
+            let op = state_rc.borrow().download_ops.get(&id).cloned();
+            if let Some(op) = op {
+                pause_download_op(&op);
+            }
+        }
+
+        AppEvent::DownloadResume(id) => {
+            let op = state_rc.borrow().download_ops.get(&id).cloned();
+            if let Some(op) = op {
+                resume_download_op(&op);
+            }
+        }
+
+        AppEvent::DownloadCancel(id) => {
+            let op = state_rc.borrow_mut().download_ops.remove(&id);
+            if let Some(op) = op {
+                cancel_download_op(&op);
+            }
+            state_rc.borrow_mut().downloads.retain(|d| d.id != id);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::DownloadOpenFile(path) => {
+            if !path.is_empty() {
+                let _ = Command::new("cmd.exe")
+                    .args(["/C", "start", "", &path])
+                    .spawn();
+            }
+        }
+
+        AppEvent::AddTorrentSource(raw) => {
+            let src = raw.trim().to_string();
+            if src.is_empty() {
+                return;
+            }
+            let p = std::path::Path::new(&src);
+            if p.exists() && src.to_ascii_lowercase().ends_with(".torrent") {
+                crate::torrent::add_torrent_file(p.to_path_buf());
+            } else {
+                crate::torrent::add_magnet_or_url(src);
+            }
+            {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_open = true;
+                st.sidebar_panel = SidebarPanel::Downloads;
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "Torrent added to Downloads");
+        }
+
+        AppEvent::TorrentPause(id) => crate::torrent::pause_torrent(id),
+        AppEvent::TorrentResume(id) => crate::torrent::resume_torrent(id),
+        AppEvent::TorrentRemove { id, delete_files } => {
+            crate::torrent::remove_torrent(id, delete_files);
+        }
+
+        AppEvent::TorrentsSnapshot(list) => {
+            state_rc.borrow_mut().torrents = list;
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+        }
+
+        // --- #5 Tab Groups & Drag-Out ---
+        AppEvent::CreateTabGroup { tab_id, name } => {
+            const COLORS: [&str; 6] = ["ice", "sage", "amber", "rose", "violet", "slate"];
+            {
+                let mut st = state_rc.borrow_mut();
+                let color = COLORS[st.tab_groups.len() % COLORS.len()];
+                let g = st.storage.create_tab_group(&name, color);
+                let gid = g.id;
+                st.tab_groups.push(g);
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.group_id = gid;
+                }
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::RenameTabGroup { id, name } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage.rename_tab_group(id, &name);
+                if let Some(g) = st.tab_groups.iter_mut().find(|g| g.id == id) {
+                    let clean = name.trim();
+                    if !clean.is_empty() {
+                        g.name = clean.to_string();
+                    }
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::CycleTabGroupColor(id) => {
+            const COLORS: [&str; 6] = ["slate", "ice", "sage", "amber", "rose", "violet"];
+            {
+                let mut st = state_rc.borrow_mut();
+                let next_color = st
+                    .tab_groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .map(|g| {
+                        let idx = COLORS.iter().position(|c| *c == g.color).unwrap_or(0);
+                        COLORS[(idx + 1) % COLORS.len()]
+                    })
+                    .unwrap_or("ice");
+                st.storage.set_tab_group_color(id, next_color);
+                if let Some(g) = st.tab_groups.iter_mut().find(|g| g.id == id) {
+                    g.color = next_color.to_string();
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::ToggleTabGroupCollapse(id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(g) = st.tab_groups.iter_mut().find(|g| g.id == id) {
+                    g.collapsed = !g.collapsed;
+                    let c = g.collapsed;
+                    st.storage.set_tab_group_collapsed(id, c);
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::SetTabGroup { tab_id, group_id } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.group_id = group_id;
+                }
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::CloseTabGroup(gid) => {
+            let to_close: Vec<u64> = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .filter(|t| t.group_id == gid)
+                .map(|t| t.id)
+                .collect();
+            for tid in to_close {
+                handle_event(state_rc, AppEvent::CloseTab(Some(tid)));
+            }
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage.delete_tab_group(gid);
+                st.tab_groups.retain(|g| g.id != gid);
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::OpenGroupMenu { group_id, x, y } => {
+            show_group_menu(state_rc, group_id, x, y);
+        }
+
+        AppEvent::TearOffTab { tab_id, x, y } => {
+            let url = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.clone())
+            };
+            if let Some(url) = url {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("--new-window")
+                        .arg("--pos")
+                        .arg(format!("{x},{y}"));
+                    if url != NEWTAB_URL {
+                        cmd.arg(&url);
+                    }
+                    let _ = cmd.spawn();
+                }
+                handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
+            }
+        }
+
+        // --- #6 Auto-Dark, #9 FX Rates & #11 Power-User Site Toggles ---
+        AppEvent::ToggleSiteAutoDark => {
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .map(|t| {
+                        let host = extract_host(&t.url);
+                        let cur = st
+                            .storage
+                            .get_site_prefs(&host)
+                            .map(|p| p.auto_dark)
+                            .unwrap_or(false);
+                        let next = !cur;
+                        st.storage.set_site_auto_dark(&host, next);
+                        let matching: Vec<ICoreWebView2> = st
+                            .tabs
+                            .iter()
+                            .filter(|x| extract_host(&x.url).eq_ignore_ascii_case(&host))
+                            .filter_map(|x| x.webview.clone())
+                            .collect();
+                        (host, next, matching)
+                    })
+            };
+            if let Some((host, next, wvs)) = target {
+                for wv in wvs {
+                    inject_auto_dark(&wv, next);
+                }
+                broadcast_settings_state(state_rc);
+                push_toast(
+                    state_rc,
+                    &format!(
+                        "Auto-Dark {} for {host}",
+                        if next { "enabled" } else { "disabled" }
+                    ),
+                );
+            } else {
+                push_toast(state_rc, "Open a website first to toggle Auto-Dark");
+            }
+        }
+
+        AppEvent::ToggleSiteDisableJs => {
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .map(|t| {
+                        let host = extract_host(&t.url);
+                        let cur = st
+                            .storage
+                            .get_site_prefs(&host)
+                            .map(|p| p.disable_js)
+                            .unwrap_or(false);
+                        let next = !cur;
+                        st.storage.set_site_disable_js(&host, next);
+                        (host, next, t.webview.clone())
+                    })
+            };
+            if let Some((host, next, wv_opt)) = target {
+                if let Some(wv) = wv_opt {
+                    set_script_enabled(&wv, !next);
+                    webview_reload(&wv);
+                }
+                broadcast_settings_state(state_rc);
+                push_toast(
+                    state_rc,
+                    &format!(
+                        "JavaScript {} for {host}",
+                        if next { "disabled" } else { "enabled" }
+                    ),
+                );
+            } else {
+                push_toast(state_rc, "Open a website first to toggle JavaScript");
+            }
+        }
+
+        AppEvent::SettingsToggleSiteAutoDark(host) => {
+            let clean = host.trim().to_ascii_lowercase();
+            let (next, wvs) = {
+                let st = state_rc.borrow();
+                let cur = st
+                    .storage
+                    .get_site_prefs(&clean)
+                    .map(|p| p.auto_dark)
+                    .unwrap_or(false);
+                let next = !cur;
+                st.storage.set_site_auto_dark(&clean, next);
+                let wvs: Vec<ICoreWebView2> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| extract_host(&t.url).eq_ignore_ascii_case(&clean))
+                    .filter_map(|t| t.webview.clone())
+                    .collect();
+                (next, wvs)
+            };
+            for wv in wvs {
+                inject_auto_dark(&wv, next);
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsToggleSiteDisableJs(host) => {
+            let clean = host.trim().to_ascii_lowercase();
+            let (next, wvs) = {
+                let st = state_rc.borrow();
+                let cur = st
+                    .storage
+                    .get_site_prefs(&clean)
+                    .map(|p| p.disable_js)
+                    .unwrap_or(false);
+                let next = !cur;
+                st.storage.set_site_disable_js(&clean, next);
+                let wvs: Vec<ICoreWebView2> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| extract_host(&t.url).eq_ignore_ascii_case(&clean))
+                    .filter_map(|t| t.webview.clone())
+                    .collect();
+                (next, wvs)
+            };
+            for wv in wvs {
+                set_script_enabled(&wv, !next);
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::ToggleMobileUa => {
+            let target = {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == active_id).map(|t| {
+                    t.mobile_ua = !t.mobile_ua;
+                    (t.mobile_ua, t.webview.clone())
+                })
+            };
+            if let Some((mobile, Some(wv))) = target {
+                set_mobile_user_agent(&wv, mobile);
+                webview_reload(&wv);
+                push_chrome_state(state_rc);
+                push_toast(
+                    state_rc,
+                    if mobile {
+                        "Mobile view enabled"
+                    } else {
+                        "Desktop view restored"
+                    },
+                );
+            }
+        }
+
+        AppEvent::SetAutoRefresh(secs) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == active_id) {
+                    t.auto_refresh_secs = secs.filter(|&n| n >= 5);
+                    t.last_auto_refresh = Instant::now();
+                }
+            }
+            push_chrome_state(state_rc);
+            match secs.filter(|&n| n >= 5) {
+                Some(n) => push_toast(state_rc, &format!("Auto-refresh every {n}s")),
+                None => push_toast(state_rc, "Auto-refresh stopped"),
+            }
+        }
+
+        AppEvent::AutoRefreshTick => {
+            let (due, cleared_status) = {
+                let mut st = state_rc.borrow_mut();
+                let mut out = Vec::new();
+                for t in &mut st.tabs {
+                    if let Some(interval) = t.auto_refresh_secs {
+                        if t.last_auto_refresh.elapsed().as_secs() >= interval {
+                            t.last_auto_refresh = Instant::now();
+                            if let Some(ref wv) = t.webview {
+                                out.push(wv.clone());
+                            }
+                        }
+                    }
+                }
+                let mut cleared = false;
+                if let Some(until) = st.agent_status_until {
+                    if Instant::now() >= until {
+                        st.agent_status_until = None;
+                        st.agent_status_text.clear();
+                        cleared = true;
+                    }
+                }
+                (out, cleared)
+            };
+            expire_agent_waits(state_rc);
+            if cleared_status {
+                push_chrome_state(state_rc);
+            }
+            for wv in due {
+                webview_reload(&wv);
+            }
+        }
+
+        AppEvent::ShowQrCode => {
+            show_qr_overlay(state_rc);
+        }
+
+        AppEvent::FxRatesUpdated {
+            rates_json,
+            fetched_at,
+        } => {
+            let mut st = state_rc.borrow_mut();
+            st.storage.save_fx_rates(&rates_json, fetched_at);
+            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, f64>>(&rates_json) {
+                st.fx_rates = map;
+            }
         }
 
         // --- HTTPS-Only ---
@@ -3313,7 +4232,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             if matches!(
                 mode,
-                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+                OverlayMode::Palette
+                    | OverlayMode::Find
+                    | OverlayMode::Menu
+                    | OverlayMode::Prompt
+                    | OverlayMode::QrCode
             ) && opened_at.elapsed() >= std::time::Duration::from_millis(200)
             {
                 hide_overlay_without_focus(state_rc);
@@ -3327,7 +4250,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             let in_grace = matches!(
                 mode,
-                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+                OverlayMode::Palette
+                    | OverlayMode::Find
+                    | OverlayMode::Menu
+                    | OverlayMode::Prompt
+                    | OverlayMode::QrCode
             ) && opened_at.elapsed() < std::time::Duration::from_millis(200);
             if !in_grace
                 && matches!(
@@ -3336,6 +4263,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         | OverlayMode::Palette
                         | OverlayMode::Menu
                         | OverlayMode::Prompt
+                        | OverlayMode::QrCode
                 )
             {
                 hide_overlay_without_focus(state_rc);
@@ -3577,13 +4505,31 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::OverlayPromptSubmit { action, value } => {
             hide_overlay_if_open(state_rc);
-            match action.as_str() {
-                "new_workspace" => handle_event(state_rc, AppEvent::CreateWorkspace(value)),
-                "rename_workspace" => {
-                    let id = state_rc.borrow().active_workspace_id;
-                    handle_event(state_rc, AppEvent::RenameWorkspace { id, name: value });
+            if let Some(tid_str) = action.strip_prefix("new_tab_group:") {
+                if let Ok(tid) = tid_str.parse::<u64>() {
+                    handle_event(state_rc, AppEvent::CreateTabGroup { tab_id: tid, name: value });
                 }
-                _ => {}
+            } else if let Some(gid_str) = action.strip_prefix("rename_tab_group:") {
+                if let Ok(gid) = gid_str.parse::<i64>() {
+                    handle_event(state_rc, AppEvent::RenameTabGroup { id: gid, name: value });
+                }
+            } else {
+                match action.as_str() {
+                    "new_workspace" => handle_event(state_rc, AppEvent::CreateWorkspace(value)),
+                    "rename_workspace" => {
+                        let id = state_rc.borrow().active_workspace_id;
+                        handle_event(state_rc, AppEvent::RenameWorkspace { id, name: value });
+                    }
+                    "auto_refresh_secs" => {
+                        if let Ok(n) = value.trim().parse::<u64>() {
+                            handle_event(state_rc, AppEvent::SetAutoRefresh(Some(n.max(5))));
+                        }
+                    }
+                    "add_torrent" => {
+                        handle_event(state_rc, AppEvent::AddTorrentSource(value));
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -3740,7 +4686,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let site_apply = if let Some(pref) = site_pref_lookup {
                         let zoom = pref.zoom_factor.clamp(0.5, 3.0);
                         tab.zoom_factor = zoom;
-                        Some((tab.controller.clone(), tab.webview.clone(), zoom, pref.custom_css))
+                        Some((
+                            tab.controller.clone(),
+                            tab.webview.clone(),
+                            zoom,
+                            pref.custom_css,
+                            pref.auto_dark,
+                            pref.disable_js,
+                        ))
                     } else {
                         None
                     };
@@ -3790,7 +4743,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some((wv, css)) = inject {
                 crate::webview::inject_cosmetic_css(&wv, &css);
             }
-            if let Some((ctrl_opt, wv_opt, zoom, user_css)) = site_apply {
+            if let Some((ctrl_opt, wv_opt, zoom, user_css, auto_dark, disable_js)) = site_apply {
                 if let Some(ctrl) = ctrl_opt {
                     set_controller_zoom(&ctrl, zoom);
                 }
@@ -3798,8 +4751,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if !user_css.trim().is_empty() {
                         inject_user_css(&wv, &user_css);
                     }
+                    inject_auto_dark(&wv, auto_dark);
+                    set_script_enabled(&wv, !disable_js);
                 }
             }
+            resolve_pending_agent_tab_waits(state_rc, tab_id, true);
+            resolve_pending_agent_nav_waits(state_rc, tab_id);
             push_chrome_state(state_rc);
             push_sidebar_state(state_rc);
             save_session_now(state_rc);
@@ -4246,10 +5203,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::RegisterDefaultBrowser => match crate::default_browser::register_default_browser_hkcu() {
             Ok(()) => {
+                broadcast_settings_state(state_rc);
                 broadcast_settings_status(
                     state_rc,
                     "defaultBrowserStatus",
-                    "Registered in HKCU. Choose Edgey in Windows Default Apps.",
+                    "Choose Edgey in Windows Default Apps.",
                 );
                 push_toast(state_rc, "Opening Windows Default Apps…");
             }
@@ -4307,6 +5265,183 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             state_rc.borrow().storage.upsert_host_favicon(&host, &data_uri);
             broadcast_speed_dial(state_rc);
         }
+
+        AppEvent::AgentConnectionChanged(delta) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if delta >= 0 {
+                    st.agent_connected_count = st.agent_connected_count.saturating_add(delta as usize);
+                } else {
+                    st.agent_connected_count = st.agent_connected_count.saturating_sub((-delta) as usize);
+                }
+                if st.agent_connected_count == 0 {
+                    st.agent_status_text.clear();
+                    st.agent_status_until = None;
+                }
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::AgentRpc(rpc) => {
+            handle_agent_rpc(state_rc, rpc);
+        }
+
+        AppEvent::AgentCdpEvent {
+            tab_id,
+            event,
+            payload,
+        } => {
+            handle_agent_cdp_event(state_rc, tab_id, event, payload);
+        }
+
+        AppEvent::AgentPillMenu { x, y } => {
+            show_agent_pill_menu(state_rc, x, y);
+        }
+
+        AppEvent::ToggleShareTabWithAgent(tab_id) => {
+            let (shared, attach_wv, blocked) = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                if !tab.agent_accessible && tab.url.starts_with("edgey://") {
+                    (false, None, true)
+                } else {
+                    tab.agent_accessible = !tab.agent_accessible;
+                    let wv = if tab.agent_accessible && !tab.agent_cdp_attached {
+                        tab.agent_cdp_attached = true;
+                        tab.webview.clone()
+                    } else {
+                        None
+                    };
+                    (tab.agent_accessible, wv, false)
+                }
+            };
+            if blocked {
+                push_toast(state_rc, "Internal edgey:// pages cannot be shared with agents");
+                return;
+            }
+            if let Some(wv) = attach_wv {
+                crate::webview::attach_agent_cdp(&wv, tab_id);
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            push_toast(
+                state_rc,
+                if shared {
+                    "Tab shared with AI Agent"
+                } else {
+                    "AI Agent access revoked"
+                },
+            );
+        }
+
+        AppEvent::ToggleAgentPaused => {
+            let paused = {
+                let mut st = state_rc.borrow_mut();
+                st.agent_paused = !st.agent_paused;
+                st.agent_paused
+            };
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            push_toast(
+                state_rc,
+                if paused {
+                    "AI Agent paused"
+                } else {
+                    "AI Agent resumed"
+                },
+            );
+        }
+
+        AppEvent::RevokeAgentTab(tab_id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.agent_accessible = false;
+                }
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::RevokeAllAgentTabs => {
+            {
+                let mut st = state_rc.borrow_mut();
+                for tab in &mut st.tabs {
+                    tab.agent_accessible = false;
+                }
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, "Revoked AI Agent access from all tabs");
+        }
+
+        AppEvent::SettingsSaveAgentConfig {
+            enabled,
+            read_only,
+            allow_eval,
+            allow_file_urls,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.agent_enabled = enabled;
+                st.config.agent_read_only = read_only;
+                st.config.agent_allow_eval = allow_eval;
+                st.config.agent_allow_file_urls = allow_file_urls;
+                st.config.save(&st.config_path);
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            broadcast_settings_status(state_rc, "agentStatus", "AI Agent settings saved.");
+        }
+
+        AppEvent::TabFullscreenChanged {
+            tab_id,
+            is_fullscreen,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if is_fullscreen {
+                    st.html_fullscreen_tab_id = Some(tab_id);
+                } else if st.html_fullscreen_tab_id == Some(tab_id) {
+                    st.html_fullscreen_tab_id = None;
+                }
+            }
+            sync_fullscreen_state(state_rc);
+        }
+
+        AppEvent::ToggleBrowserFullscreen => {
+            let exit_html_wv = {
+                let mut st = state_rc.borrow_mut();
+                if let Some(fs_tid) = st.html_fullscreen_tab_id {
+                    if !st.browser_fullscreen {
+                        st.html_fullscreen_tab_id = None;
+                        st.tabs
+                            .iter()
+                            .find(|t| t.id == fs_tid)
+                            .and_then(|t| t.webview.clone())
+                    } else {
+                        st.browser_fullscreen = false;
+                        None
+                    }
+                } else {
+                    st.browser_fullscreen = !st.browser_fullscreen;
+                    None
+                }
+            };
+            if let Some(wv) = exit_html_wv {
+                unsafe {
+                    let s = windows_core::HSTRING::from("document.exitFullscreen?.().catch(()=>{});");
+                    let _ = wv.ExecuteScript(&s, None);
+                }
+            }
+            sync_fullscreen_state(state_rc);
+        }
     }
 }
 
@@ -4314,6 +5449,7 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
     Tab {
         id,
         workspace_id,
+        group_id: 0,
         controller: None,
         webview: None,
         is_creating: false,
@@ -4332,6 +5468,17 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         sleep_state: TabSleepState::Active,
         last_active_at: Instant::now(),
         upgraded_from_http: None,
+        mobile_ua: false,
+        auto_refresh_secs: None,
+        last_auto_refresh: Instant::now(),
+        agent_accessible: false,
+        agent_owned: false,
+        agent_viewport: crate::agent::DEFAULT_AGENT_VIEWPORT,
+        agent_cdp_attached: false,
+        agent_console_logs: VecDeque::new(),
+        agent_network_requests: VecDeque::new(),
+        agent_inflight_requests: 0,
+        agent_last_network_activity: Instant::now(),
     }
 }
 
@@ -4515,12 +5662,21 @@ fn build_omnibox_entries(
 }
 
 fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Vec<OverlayAction>) {
+    let (dtos, actions, _) = build_palette_entries_ex(st, query);
+    (dtos, actions)
+}
+
+fn build_palette_entries_ex(
+    st: &AppState,
+    query: &str,
+) -> (Vec<OverlayItemDto>, Vec<OverlayAction>, String) {
     let mut dtos = Vec::new();
     let mut actions = Vec::new();
+    let mut first_swatch = String::new();
     let trimmed = query.trim();
     let lq = trimmed.to_ascii_lowercase();
 
-    // Inline calculator row at index 0
+    // Inline calculator / unit / timezone / color / currency converter row at index 0
     if let Some((calc_display, calc_copy)) = eval_calculator(trimmed) {
         dtos.push(OverlayItemDto {
             kind: "Calc",
@@ -4528,6 +5684,16 @@ fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Ve
             sub: format!("{trimmed} · Enter to copy result"),
         });
         actions.push(OverlayAction::CopyText(calc_copy));
+    } else if let Some(conv) =
+        crate::converter::evaluate_conversion(trimmed, Some(&st.fx_rates))
+    {
+        first_swatch = conv.swatch;
+        dtos.push(OverlayItemDto {
+            kind: conv.kind,
+            title: conv.title,
+            sub: conv.sub,
+        });
+        actions.push(OverlayAction::CopyText(conv.copy_value));
     }
 
     // Collect scored entries when searching (audio, open tabs, commands)
@@ -4676,7 +5842,7 @@ fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Ve
         ("Toggle Sidebar".to_string(), "Bookmarks, History, Downloads, Vault & Notes (Ctrl+B)".to_string(), OverlayAction::ToggleSidebar),
         ("Open Scratchpad Notes".to_string(), "Open sidebar Scratchpad panel".to_string(), OverlayAction::OpenScratchpad),
         ("Clip Selection to Scratchpad".to_string(), "Save highlighted page text tagged with URL".to_string(), OverlayAction::ClipSelectionToScratchpad),
-        ("Toggle Reader Mode".to_string(), "Clean Carbon Matte reading overlay (Ctrl+Alt+R)".to_string(), OverlayAction::ToggleReaderMode),
+        ("Toggle Reader Mode".to_string(), "Distraction-free reading view (Ctrl+Alt+R)".to_string(), OverlayAction::ToggleReaderMode),
         ("Element Zapper".to_string(), "Pick & permanently hide any page element (right-click Shield)".to_string(), OverlayAction::StartElementZapper),
         ("Per-Site Custom CSS".to_string(), "Edit user CSS stylesheet for current host".to_string(), OverlayAction::OpenSiteCssForCurrentHost),
         ("Clear Site Data for This Domain".to_string(), "Clear cookies, storage & cache for current origin".to_string(), OverlayAction::ClearSiteDataActive),
@@ -4688,16 +5854,32 @@ fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Ve
         ("New Workspace…".to_string(), "Create an isolated tab workspace".to_string(), OverlayAction::PromptNewWorkspace),
         ("Rename Active Workspace…".to_string(), "Rename current workspace".to_string(), OverlayAction::PromptRenameWorkspace),
         ("Hibernate Idle Tabs".to_string(), "Soft-sleep inactive background tabs to free RAM".to_string(), OverlayAction::HibernateIdleTabs),
-        (bookmark_label.to_string(), "Toggle bookmark in local SQLite DB".to_string(), OverlayAction::ToggleBookmark),
-        ("Toggle Adblock for This Site".to_string(), "Pause/resume adblock-rust on current host".to_string(), OverlayAction::ToggleShield),
+        (bookmark_label.to_string(), "Add or remove bookmark for this page".to_string(), OverlayAction::ToggleBookmark),
+        ("Toggle Adblock for This Site".to_string(), "Pause or resume ad blocking on this site".to_string(), OverlayAction::ToggleShield),
         ("Lock Password Vault".to_string(), "Wipe unlocked master key from memory".to_string(), OverlayAction::LockVault),
         (https_label.to_string(), "Auto-upgrade HTTP navigations to HTTPS".to_string(), OverlayAction::ToggleHttpsOnly),
         ("Cycle DNS-over-HTTPS Provider".to_string(), doh_sub, OverlayAction::CycleDohPreset),
         ("Reload Page".to_string(), "Refresh active tab (Ctrl+R / Gesture: UD)".to_string(), OverlayAction::Reload),
         ("Open config.toml".to_string(), "Edit settings file directly".to_string(), OverlayAction::OpenConfigToml),
         ("Open gestures.toml".to_string(), "Edit gesture bindings file directly".to_string(), OverlayAction::OpenGesturesConfig),
+        ("Toggle Auto-Dark Mode for This Site".to_string(), "Smart dark filter for light websites".to_string(), OverlayAction::ToggleSiteAutoDark),
+        ("Toggle JavaScript for This Site".to_string(), "Disable or re-enable scripts on current host".to_string(), OverlayAction::ToggleSiteDisableJs),
+        ("Toggle Mobile / Desktop View".to_string(), "Switch User-Agent for current tab".to_string(), OverlayAction::ToggleMobileUa),
+        ("Auto-Refresh Tab…".to_string(), "Reload current tab every N seconds".to_string(), OverlayAction::PromptAutoRefresh),
+        ("Stop Auto-Refresh".to_string(), "Disable auto-refresh on current tab".to_string(), OverlayAction::StopAutoRefresh),
+        ("QR Code for Current Tab".to_string(), "Show scannable QR code to open on phone".to_string(), OverlayAction::ShowQrCode),
+        ("Add Magnet / Torrent Link…".to_string(), "Download via built-in BitTorrent client".to_string(), OverlayAction::PromptAddTorrent),
+        ("Open Downloads".to_string(), "Downloads & BitTorrent manager in sidebar".to_string(), OverlayAction::OpenDownloadsPanel),
         ("Check for Updates".to_string(), "Check GitHub Releases (robbss/edgey-browser) for updates".to_string(), OverlayAction::CheckForUpdates),
-        ("Clear Browsing History".to_string(), "Delete all local history entries from SQLite".to_string(), OverlayAction::ClearHistory),
+        ("Set Edgey as Default Browser".to_string(), "Register Edgey and open Windows Default Apps".to_string(), OverlayAction::RegisterDefaultBrowser),
+        ("Share Current Tab with AI Agent".to_string(), "Toggle AI Agent access for the active tab".to_string(), OverlayAction::ToggleShareTabWithAgent(st.active_tab_id)),
+        (
+            if st.agent_paused { "Resume AI Agent".to_string() } else { "Pause AI Agent".to_string() },
+            "Pause or resume incoming MCP tool calls".to_string(),
+            OverlayAction::ToggleAgentPaused,
+        ),
+        ("Revoke All AI Agent Tabs".to_string(), "Remove AI Agent access from every tab".to_string(), OverlayAction::RevokeAllAgentTabs),
+        ("Clear Browsing History".to_string(), "Delete all browsing history".to_string(), OverlayAction::ClearHistory),
     ];
 
     if let crate::updater::UpdateStatus::ReadyToRestart { version, .. } = &st.update_status {
@@ -4705,7 +5887,7 @@ fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Ve
             0,
             (
                 format!("Update & Restart to Edgey v{version}"),
-                "Apply downloaded Velopack update & reopen all windows".to_string(),
+                "Install downloaded update and reopen all windows".to_string(),
                 OverlayAction::ApplyUpdateAndRestart,
             ),
         );
@@ -4801,7 +5983,7 @@ fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Ve
         actions.push(OverlayAction::Navigate(url));
     }
 
-    (dtos, actions)
+    (dtos, actions, first_swatch)
 }
 
 fn build_current_dtos(st: &AppState) -> Vec<OverlayItemDto> {
@@ -4824,6 +6006,34 @@ fn send_overlay_state(
     animate_open: bool,
     motion_mode: &'static str,
 ) {
+    send_overlay_state_ex(
+        wv,
+        mode,
+        items,
+        selected,
+        focus_input,
+        query,
+        title,
+        sub,
+        animate_open,
+        motion_mode,
+        "",
+    );
+}
+
+fn send_overlay_state_ex(
+    wv: &ICoreWebView2,
+    mode: &'static str,
+    items: Vec<OverlayItemDto>,
+    selected: usize,
+    focus_input: bool,
+    query: &str,
+    title: &str,
+    sub: &str,
+    animate_open: bool,
+    motion_mode: &'static str,
+    first_swatch: &str,
+) {
     let payload = OverlayStateSnapshot {
         msg_type: "overlay_state",
         mode,
@@ -4835,6 +6045,7 @@ fn send_overlay_state(
         sub: sub.to_string(),
         animate_open,
         motion_mode,
+        first_swatch: first_swatch.to_string(),
     };
     if let Ok(json) = serde_json::to_string(&payload) {
         post_json_to_webview(wv, &json);
@@ -4926,9 +6137,9 @@ fn show_save_login_overlay(state_rc: &Rc<RefCell<AppState>>, origin: &str, usern
             .trim_start_matches("http://");
         let title = format!("Save login for {host}?");
         let sub = if username.is_empty() {
-            "Encrypted locally with AES-256-GCM + DPAPI.".to_string()
+            "Save to your password vault.".to_string()
         } else {
-            format!("Username: {username} · Encrypted locally (DPAPI)")
+            format!("Username: {username}")
         };
         (
             st.overlay_hwnd,
@@ -5054,7 +6265,7 @@ fn show_or_update_omnibox_overlay(
 fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus_input: bool) {
     let prep = {
         let mut st = state_rc.borrow_mut();
-        let (dtos, actions) = build_palette_entries(&st, &query);
+        let (dtos, actions, first_swatch) = build_palette_entries_ex(&st, &query);
         let animate_open = st.overlay_mode != OverlayMode::Palette;
         st.overlay_mode = OverlayMode::Palette;
         if animate_open {
@@ -5095,11 +6306,12 @@ fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus
             dtos,
             animate_open,
             st.config.motion_mode.as_str(),
+            first_swatch,
         )
     };
 
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode) = prep {
-        send_overlay_state(
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode, first_swatch) = prep {
+        send_overlay_state_ex(
             &wv,
             "palette",
             dtos,
@@ -5110,6 +6322,7 @@ fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus
             "",
             animate_open,
             motion_mode,
+            &first_swatch,
         );
         show_command_palette(ov_hwnd, &ctrl, rect);
     }
@@ -5292,6 +6505,27 @@ fn execute_overlay_action(
         OverlayAction::CheckForUpdates => {
             handle_event(state_rc, AppEvent::CheckForUpdates { manual: true });
         }
+        OverlayAction::RegisterDefaultBrowser => {
+            handle_event(state_rc, AppEvent::RegisterDefaultBrowser);
+        }
+        OverlayAction::ToggleShareTabWithAgent(tid) => {
+            handle_event(state_rc, AppEvent::ToggleShareTabWithAgent(tid));
+        }
+        OverlayAction::ToggleAgentPaused => {
+            handle_event(state_rc, AppEvent::ToggleAgentPaused);
+        }
+        OverlayAction::RevokeAllAgentTabs => {
+            handle_event(state_rc, AppEvent::RevokeAllAgentTabs);
+        }
+        OverlayAction::OpenAgentSettings => {
+            handle_event(
+                state_rc,
+                AppEvent::NewTab {
+                    url: format!("{SETTINGS_URL}#agents"),
+                    activate: true,
+                },
+            );
+        }
         OverlayAction::ApplyUpdateAndRestart => {
             handle_event(state_rc, AppEvent::ApplyUpdateAndRestart);
         }
@@ -5301,6 +6535,62 @@ fn execute_overlay_action(
                 st.sidebar_open = true;
                 st.sidebar_panel = SidebarPanel::Notes;
                 st.sidebar_query.clear();
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+        }
+        OverlayAction::PromptNewTabGroup(tab_id) => {
+            show_prompt_overlay(state_rc, "New Tab Group", &format!("new_tab_group:{tab_id}"), "");
+        }
+        OverlayAction::PromptRenameTabGroup(gid) => {
+            let cur = state_rc
+                .borrow()
+                .tab_groups
+                .iter()
+                .find(|g| g.id == gid)
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            show_prompt_overlay(state_rc, "Rename Tab Group", &format!("rename_tab_group:{gid}"), &cur);
+        }
+        OverlayAction::CycleTabGroupColor(gid) => {
+            handle_event(state_rc, AppEvent::CycleTabGroupColor(gid));
+        }
+        OverlayAction::ToggleTabGroupCollapse(gid) => {
+            handle_event(state_rc, AppEvent::ToggleTabGroupCollapse(gid));
+        }
+        OverlayAction::SetTabGroup(tid, gid) => {
+            handle_event(state_rc, AppEvent::SetTabGroup { tab_id: tid, group_id: gid });
+        }
+        OverlayAction::CloseTabGroup(gid) => {
+            handle_event(state_rc, AppEvent::CloseTabGroup(gid));
+        }
+        OverlayAction::ToggleSiteAutoDark => {
+            handle_event(state_rc, AppEvent::ToggleSiteAutoDark);
+        }
+        OverlayAction::ToggleSiteDisableJs => {
+            handle_event(state_rc, AppEvent::ToggleSiteDisableJs);
+        }
+        OverlayAction::ToggleMobileUa => {
+            handle_event(state_rc, AppEvent::ToggleMobileUa);
+        }
+        OverlayAction::PromptAutoRefresh => {
+            show_prompt_overlay(state_rc, "Auto-Refresh Interval (seconds, min 5)", "auto_refresh_secs", "30");
+        }
+        OverlayAction::StopAutoRefresh => {
+            handle_event(state_rc, AppEvent::SetAutoRefresh(None));
+        }
+        OverlayAction::ShowQrCode => {
+            handle_event(state_rc, AppEvent::ShowQrCode);
+        }
+        OverlayAction::PromptAddTorrent => {
+            show_prompt_overlay(state_rc, "Add Magnet or .torrent Path/URL", "add_torrent", "");
+        }
+        OverlayAction::OpenDownloadsPanel => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_open = true;
+                st.sidebar_panel = SidebarPanel::Downloads;
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -5344,7 +6634,7 @@ fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
         chosen
     };
     ensure_tab_loaded(state_rc, next_tab_id);
-    layout_webviews(state_rc);
+    sync_fullscreen_state(state_rc);
     focus_active_webview(state_rc);
     push_chrome_state(state_rc);
     push_sidebar_state(state_rc);
@@ -5526,6 +6816,32 @@ fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, x_dip: f
         });
         actions.push(OverlayAction::MoveTabToNewWindow(tab_id));
 
+        dtos.push(OverlayItemDto {
+            kind: "Group",
+            title: "Add to New Group…".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::PromptNewTabGroup(tab_id));
+
+        for g in &st.tab_groups {
+            if g.id != tab.group_id {
+                dtos.push(OverlayItemDto {
+                    kind: "Group",
+                    title: format!("Add to Group: {}", g.name),
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::SetTabGroup(tab_id, g.id));
+            }
+        }
+        if tab.group_id != 0 {
+            dtos.push(OverlayItemDto {
+                kind: "",
+                title: "Remove from Group".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SetTabGroup(tab_id, 0));
+        }
+
         if tab.id != st.active_tab_id {
             dtos.push(OverlayItemDto {
                 kind: "",
@@ -5533,6 +6849,19 @@ fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, x_dip: f
                 sub: String::new(),
             });
             actions.push(OverlayAction::HibernateTab(tab_id));
+        }
+
+        if !tab.url.starts_with("edgey://") {
+            dtos.push(OverlayItemDto {
+                kind: "AI",
+                title: if tab.agent_accessible {
+                    "Revoke AI Agent Access".to_string()
+                } else {
+                    "Share Tab with AI Agent".to_string()
+                },
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ToggleShareTabWithAgent(tab_id));
         }
 
         let copy_url = if st.config.strip_tracking_params {
@@ -6094,11 +7423,1406 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+fn show_qr_overlay(state_rc: &Rc<RefCell<AppState>>) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        let url = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        if url.is_empty() || url.starts_with("edgey://") {
+            push_toast(state_rc, "Open a website first to generate a QR code");
+            return;
+        }
+        let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+            return;
+        };
+        let svg = code
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .dark_color(qrcode::render::svg::Color("#0c0e13"))
+            .light_color(qrcode::render::svg::Color("#f8fafc"))
+            .build();
+        st.overlay_mode = OverlayMode::QrCode;
+        st.overlay_opened_at = Instant::now();
+        st.overlay_items.clear();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (280.0 * scale).round() as i32;
+        let h_px = (330.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: (client_w - w_px) / 2,
+            y: (96.0 * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            url,
+            svg,
+            st.config.motion_mode.as_str(),
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, url, svg, motion_mode) = prep {
+        send_overlay_state(&wv, "qrcode", Vec::new(), 0, false, &url, "Scan QR Code", &svg, true, motion_mode);
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_group_menu(state_rc: &Rc<RefCell<AppState>>, gid: i64, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let st = state_rc.borrow();
+        let Some(g) = st.tab_groups.iter().find(|g| g.id == gid) else {
+            return;
+        };
+        let dtos = vec![
+            OverlayItemDto {
+                kind: "",
+                title: if g.collapsed { "Expand Group".into() } else { "Collapse Group".into() },
+                sub: String::new(),
+            },
+            OverlayItemDto {
+                kind: "",
+                title: "Rename Group…".into(),
+                sub: String::new(),
+            },
+            OverlayItemDto {
+                kind: "",
+                title: format!("Cycle Color ({})", g.color),
+                sub: String::new(),
+            },
+            OverlayItemDto {
+                kind: "",
+                title: "Close Group Tabs".into(),
+                sub: String::new(),
+            },
+        ];
+        let actions = vec![
+            OverlayAction::ToggleTabGroupCollapse(gid),
+            OverlayAction::PromptRenameTabGroup(gid),
+            OverlayAction::CycleTabGroupColor(gid),
+            OverlayAction::CloseTabGroup(gid),
+        ];
+        (dtos, actions)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+pub struct PendingAgentTabWait {
+    tab_id: u64,
+    rpc: std::sync::Arc<crate::agent::AgentRpcRequest>,
+    wait_for_load: bool,
+    deadline: Instant,
+}
+
+pub struct PendingAgentNavWait {
+    tab_id: u64,
+    rpc: std::sync::Arc<crate::agent::AgentRpcRequest>,
+    deadline: Instant,
+}
+
+fn set_agent_status(state_rc: &Rc<RefCell<AppState>>, text: impl Into<String>) {
+    {
+        let mut st = state_rc.borrow_mut();
+        st.agent_status_text = text.into();
+        st.agent_status_until = Some(Instant::now() + std::time::Duration::from_secs(4));
+    }
+    push_chrome_state(state_rc);
+}
+
+fn resolve_agent_workspace(
+    st: &mut AppState,
+    ws_spec: Option<&str>,
+    create_if_missing: bool,
+) -> Result<(i64, String), String> {
+    let Some(raw) = ws_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        let name = st
+            .workspaces
+            .iter()
+            .find(|w| w.id == st.active_workspace_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Main".to_string());
+        return Ok((st.active_workspace_id, name));
+    };
+
+    if let Ok(id) = raw.parse::<i64>() {
+        if let Some(ws) = st.workspaces.iter().find(|w| w.id == id) {
+            return Ok((ws.id, ws.name.clone()));
+        }
+    }
+    if let Some(ws) = st
+        .workspaces
+        .iter()
+        .find(|w| w.name.eq_ignore_ascii_case(raw))
+    {
+        return Ok((ws.id, ws.name.clone()));
+    }
+    if create_if_missing {
+        let ws = st.storage.create_workspace(raw);
+        if ws.id > 0 {
+            st.workspaces = st.storage.list_workspaces();
+            return Ok((ws.id, ws.name));
+        }
+        return Err(format!("Failed to create workspace '{raw}'."));
+    }
+    Err(format!(
+        "Workspace '{raw}' not found. Pass create_workspace: true to create it."
+    ))
+}
+
+fn get_agent_tab_webview(
+    state_rc: &Rc<RefCell<AppState>>,
+    tab_id: u64,
+) -> Result<(ICoreWebView2, String, String), String> {
+    let st = state_rc.borrow();
+    let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+        return Err(format!("Tab {tab_id} not found."));
+    };
+    if !tab.agent_accessible {
+        return Err(format!(
+            "Tab {tab_id} is not shared with AI agents. Only agent-opened or explicitly shared tabs can be accessed."
+        ));
+    }
+    if tab.url.starts_with("edgey://") {
+        return Err("Internal edgey:// pages are blocked from AI agent access.".to_string());
+    }
+    let Some(ref wv) = tab.webview else {
+        return Err(format!("Tab {tab_id} webview is still initializing."));
+    };
+    Ok((wv.clone(), tab.url.clone(), tab.title.clone()))
+}
+
+fn resolve_pending_agent_tab_waits(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, is_load: bool) {
+    let resolved: Vec<(PendingAgentTabWait, serde_json::Value)> = {
+        let mut st = state_rc.borrow_mut();
+        let info = st.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            let ws_name = st
+                .workspaces
+                .iter()
+                .find(|w| w.id == t.workspace_id)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| "Main".to_string());
+            serde_json::json!({
+                "tab_id": t.id,
+                "workspace_id": t.workspace_id,
+                "workspace_name": ws_name,
+                "url": t.url,
+                "title": t.title,
+                "viewport": { "width": t.agent_viewport.0, "height": t.agent_viewport.1 },
+            })
+        });
+        let Some(info) = info else { return };
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for w in st.pending_agent_tab_waits.drain(..) {
+            if w.tab_id == tab_id && (is_load || !w.wait_for_load) {
+                ready.push((w, info.clone()));
+            } else {
+                keep.push(w);
+            }
+        }
+        st.pending_agent_tab_waits = keep;
+        ready
+    };
+    for (w, info) in resolved {
+        w.rpc.reply_ok(info);
+    }
+}
+
+fn resolve_pending_agent_nav_waits(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let resolved: Vec<(PendingAgentNavWait, serde_json::Value)> = {
+        let mut st = state_rc.borrow_mut();
+        let info = st.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            serde_json::json!({
+                "tab_id": t.id,
+                "url": t.url,
+                "title": t.title,
+            })
+        });
+        let Some(info) = info else { return };
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for w in st.pending_agent_nav_waits.drain(..) {
+            if w.tab_id == tab_id {
+                ready.push((w, info.clone()));
+            } else {
+                keep.push(w);
+            }
+        }
+        st.pending_agent_nav_waits = keep;
+        ready
+    };
+    for (w, info) in resolved {
+        w.rpc.reply_ok(info);
+    }
+}
+
+fn expire_agent_waits(state_rc: &Rc<RefCell<AppState>>) {
+    let now = Instant::now();
+    let (expired_tabs, expired_navs) = {
+        let mut st = state_rc.borrow_mut();
+        let mut et = Vec::new();
+        let mut kt = Vec::new();
+        for w in st.pending_agent_tab_waits.drain(..) {
+            if now >= w.deadline {
+                et.push(w);
+            } else {
+                kt.push(w);
+            }
+        }
+        st.pending_agent_tab_waits = kt;
+
+        let mut en = Vec::new();
+        let mut kn = Vec::new();
+        for w in st.pending_agent_nav_waits.drain(..) {
+            if now >= w.deadline {
+                en.push(w);
+            } else {
+                kn.push(w);
+            }
+        }
+        st.pending_agent_nav_waits = kn;
+        (et, en)
+    };
+    for w in expired_tabs {
+        w.rpc.reply_err(format!("Timed out waiting for tab {} to load.", w.tab_id));
+    }
+    for w in expired_navs {
+        w.rpc.reply_err(format!("Timed out waiting for navigation on tab {}.", w.tab_id));
+    }
+}
+
+fn handle_agent_cdp_event(
+    state_rc: &Rc<RefCell<AppState>>,
+    tab_id: u64,
+    event: &'static str,
+    payload: serde_json::Value,
+) {
+    let mut st = state_rc.borrow_mut();
+    let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+        return;
+    };
+    let ts = crate::agent::now_epoch_ms();
+    match event {
+        "Runtime.consoleAPICalled" => {
+            let level = payload
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("log")
+                .to_string();
+            let text = payload
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|args| {
+                    args.iter()
+                        .map(|a| {
+                            if let Some(s) = a.get("value").and_then(|v| v.as_str()) {
+                                s.to_string()
+                            } else if let Some(v) = a.get("value") {
+                                v.to_string()
+                            } else if let Some(d) = a.get("description").and_then(|v| v.as_str()) {
+                                d.to_string()
+                            } else {
+                                a.get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("undefined")
+                                    .to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            if tab.agent_console_logs.len() >= crate::agent::AGENT_LOG_CAP {
+                tab.agent_console_logs.pop_front();
+            }
+            tab.agent_console_logs.push_back(crate::agent::AgentConsoleEntry {
+                level,
+                text,
+                timestamp_ms: ts,
+            });
+        }
+        "Runtime.exceptionThrown" => {
+            let desc = payload
+                .pointer("/exceptionDetails/exception/description")
+                .or_else(|| payload.pointer("/exceptionDetails/text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Uncaught exception")
+                .to_string();
+            if tab.agent_console_logs.len() >= crate::agent::AGENT_LOG_CAP {
+                tab.agent_console_logs.pop_front();
+            }
+            tab.agent_console_logs.push_back(crate::agent::AgentConsoleEntry {
+                level: "error".to_string(),
+                text: desc,
+                timestamp_ms: ts,
+            });
+        }
+        "Network.requestWillBeSent" => {
+            tab.agent_inflight_requests = tab.agent_inflight_requests.saturating_add(1);
+            tab.agent_last_network_activity = Instant::now();
+            let req_id = payload
+                .get("requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = payload
+                .pointer("/request/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let method = payload
+                .pointer("/request/method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .to_string();
+            let resource_type = payload
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Other")
+                .to_string();
+            if tab.agent_network_requests.len() >= crate::agent::AGENT_LOG_CAP {
+                tab.agent_network_requests.pop_front();
+            }
+            tab.agent_network_requests.push_back(crate::agent::AgentNetworkEntry {
+                request_id: req_id,
+                url,
+                method,
+                resource_type,
+                status: None,
+                status_text: String::new(),
+                mime_type: String::new(),
+                failed: false,
+                error_text: String::new(),
+                started_ms: ts,
+                duration_ms: None,
+            });
+        }
+        "Network.responseReceived" => {
+            tab.agent_inflight_requests = tab.agent_inflight_requests.saturating_sub(1);
+            tab.agent_last_network_activity = Instant::now();
+            let req_id = payload.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(entry) = tab
+                .agent_network_requests
+                .iter_mut()
+                .rev()
+                .find(|e| e.request_id == req_id)
+            {
+                entry.status = payload
+                    .pointer("/response/status")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u16);
+                entry.status_text = payload
+                    .pointer("/response/statusText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                entry.mime_type = payload
+                    .pointer("/response/mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                entry.duration_ms = Some(ts.saturating_sub(entry.started_ms));
+            }
+        }
+        "Network.loadingFailed" => {
+            tab.agent_inflight_requests = tab.agent_inflight_requests.saturating_sub(1);
+            tab.agent_last_network_activity = Instant::now();
+            let req_id = payload.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(entry) = tab
+                .agent_network_requests
+                .iter_mut()
+                .rev()
+                .find(|e| e.request_id == req_id)
+            {
+                entry.failed = true;
+                entry.error_text = payload
+                    .get("errorText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Failed")
+                    .to_string();
+                entry.duration_ms = Some(ts.saturating_sub(entry.started_ms));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cdp_eval_json<F>(wv: &ICoreWebView2, expr: &str, await_promise: bool, on_done: F)
+where
+    F: FnOnce(Result<serde_json::Value, String>) + 'static,
+{
+    let params = serde_json::json!({
+        "expression": expr,
+        "returnByValue": true,
+        "awaitPromise": await_promise,
+        "userGesture": true,
+    })
+    .to_string();
+    crate::webview::call_cdp_method(wv, "Runtime.evaluate", &params, move |res| match res {
+        Ok(val) => {
+            if let Some(ex) = val.get("exceptionDetails") {
+                let msg = ex
+                    .pointer("/exception/description")
+                    .or_else(|| ex.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("JavaScript exception");
+                on_done(Err(msg.to_string()));
+                return;
+            }
+            let out = val
+                .pointer("/result/value")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            on_done(Ok(out));
+        }
+        Err(e) => on_done(Err(e)),
+    });
+}
+
+fn dispatch_cdp_click(wv: &ICoreWebView2, x: f64, y: f64, clicks: i32, on_done: Box<dyn FnOnce(Result<(), String>) + 'static>) {
+    let wv2 = wv.clone();
+    let wv3 = wv.clone();
+    let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
+    crate::webview::call_cdp_method(wv, "Input.dispatchMouseEvent", &mv, move |_| {
+        let down = serde_json::json!({
+            "type": "mousePressed",
+            "x": x, "y": y,
+            "button": "left",
+            "clickCount": clicks
+        })
+        .to_string();
+        crate::webview::call_cdp_method(&wv2, "Input.dispatchMouseEvent", &down, move |_| {
+            let up = serde_json::json!({
+                "type": "mouseReleased",
+                "x": x, "y": y,
+                "button": "left",
+                "clickCount": clicks
+            })
+            .to_string();
+            crate::webview::call_cdp_method(&wv3, "Input.dispatchMouseEvent", &up, move |r| {
+                on_done(r.map(|_| ()));
+            });
+        });
+    });
+}
+
+fn dispatch_cdp_key(wv: &ICoreWebView2, spec: &str, on_done: Box<dyn FnOnce(Result<(), String>) + 'static>) {
+    let ks = crate::agent::parse_key_spec(spec);
+    let mut down = serde_json::json!({
+        "type": if ks.text.is_some() { "keyDown" } else { "rawKeyDown" },
+        "modifiers": ks.modifiers,
+        "key": ks.key,
+        "code": ks.code,
+        "windowsVirtualKeyCode": ks.vk,
+        "nativeVirtualKeyCode": ks.vk,
+    });
+    if let Some(ref txt) = ks.text {
+        down["text"] = serde_json::Value::String(txt.clone());
+    }
+    let up = serde_json::json!({
+        "type": "keyUp",
+        "modifiers": ks.modifiers,
+        "key": ks.key,
+        "code": ks.code,
+        "windowsVirtualKeyCode": ks.vk,
+        "nativeVirtualKeyCode": ks.vk,
+    })
+    .to_string();
+    let wv2 = wv.clone();
+    crate::webview::call_cdp_method(wv, "Input.dispatchKeyEvent", &down.to_string(), move |_| {
+        crate::webview::call_cdp_method(&wv2, "Input.dispatchKeyEvent", &up, move |r| {
+            on_done(r.map(|_| ()));
+        });
+    });
+}
+
+fn run_agent_act(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: ICoreWebView2,
+    tab_id: u64,
+    params: serde_json::Value,
+    on_done: Box<dyn FnOnce(Result<serde_json::Value, String>) + 'static>,
+) {
+    let action = params
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ref_id = params.get("ref").and_then(|v| v.as_str()).map(str::to_string);
+    let selector = params
+        .get("selector")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    match action.as_str() {
+        "click" | "dblclick" | "hover" => {
+            let clicks = if action == "dblclick" { 2 } else { 1 };
+            let is_hover = action == "hover";
+            if let (Some(x), Some(y)) = (
+                params.get("x").and_then(|v| v.as_f64()),
+                params.get("y").and_then(|v| v.as_f64()),
+            ) {
+                if is_hover {
+                    let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
+                    crate::webview::call_cdp_method(&wv, "Input.dispatchMouseEvent", &mv, move |r| {
+                        on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "hover", "x": x, "y": y })));
+                    });
+                } else {
+                    let act_lbl = action.clone();
+                    dispatch_cdp_click(&wv, x, y, clicks, Box::new(move |r| {
+                        on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
+                    }));
+                }
+                return;
+            }
+            let js = crate::agent::build_resolve_target_js(ref_id.as_deref(), selector.as_deref());
+            let wv_c = wv.clone();
+            let act_lbl = action.clone();
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                    let x = v.get("x").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                    let y = v.get("y").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                    if is_hover {
+                        let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
+                        crate::webview::call_cdp_method(&wv_c, "Input.dispatchMouseEvent", &mv, move |r| {
+                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
+                        });
+                    } else {
+                        dispatch_cdp_click(&wv_c, x, y, clicks, Box::new(move |r| {
+                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
+                        }));
+                    }
+                }
+                Ok(v) => on_done(Err(
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Target not found.")
+                        .to_string(),
+                )),
+                Err(e) => on_done(Err(e)),
+            });
+        }
+        "fill" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let js = crate::agent::build_fill_js(ref_id.as_deref(), selector.as_deref(), &text);
+            let wv_c = wv.clone();
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                    if submit {
+                        dispatch_cdp_key(&wv_c, "Enter", Box::new(move |r| {
+                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "fill", "submitted": true })));
+                        }));
+                    } else {
+                        on_done(Ok(serde_json::json!({ "ok": true, "action": "fill" })));
+                    }
+                }
+                Ok(v) => on_done(Err(
+                    v.get("error").and_then(|e| e.as_str()).unwrap_or("Fill failed.").to_string()
+                )),
+                Err(e) => on_done(Err(e)),
+            });
+        }
+        "type" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ins = serde_json::json!({ "text": text }).to_string();
+            let wv_c = wv.clone();
+            crate::webview::call_cdp_method(&wv, "Input.insertText", &ins, move |r| {
+                if let Err(e) = r {
+                    on_done(Err(e));
+                    return;
+                }
+                if submit {
+                    dispatch_cdp_key(&wv_c, "Enter", Box::new(move |kr| {
+                        on_done(kr.map(|_| serde_json::json!({ "ok": true, "action": "type", "submitted": true })));
+                    }));
+                } else {
+                    on_done(Ok(serde_json::json!({ "ok": true, "action": "type" })));
+                }
+            });
+        }
+        "press_key" => {
+            let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
+            let key_lbl = key.to_string();
+            dispatch_cdp_key(&wv, key, Box::new(move |r| {
+                on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "press_key", "key": key_lbl })));
+            }));
+        }
+        "scroll" => {
+            let dx = params.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let dy = params.get("dy").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let js = format!("(() => {{ window.scrollBy({dx}, {dy}); return {{ ok: true, x: Math.round(window.scrollX), y: Math.round(window.scrollY) }}; }})()");
+            cdp_eval_json(&wv, &js, false, on_done);
+        }
+        "select" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let js = crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), text);
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => on_done(Ok(v)),
+                Ok(v) => on_done(Err(
+                    v.get("error").and_then(|e| e.as_str()).unwrap_or("Select failed.").to_string()
+                )),
+                Err(e) => on_done(Err(e)),
+            });
+        }
+        "set_viewport" => {
+            let w = params.get("width").and_then(|v| v.as_i64()).unwrap_or(1280).clamp(320, 3840) as i32;
+            let h = params.get("height").and_then(|v| v.as_i64()).unwrap_or(800).clamp(240, 2160) as i32;
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.agent_viewport = (w, h);
+                }
+            }
+            layout_webviews(state_rc);
+            on_done(Ok(serde_json::json!({ "ok": true, "width": w, "height": h })));
+        }
+        other => on_done(Err(format!("Unknown action '{other}'."))),
+    }
+}
+
+fn run_agent_batch_step(
+    state_rc: Rc<RefCell<AppState>>,
+    wv: ICoreWebView2,
+    tab_id: u64,
+    steps: Vec<serde_json::Value>,
+    idx: usize,
+    mut results: Vec<serde_json::Value>,
+    return_snapshot: bool,
+    rpc: std::sync::Arc<crate::agent::AgentRpcRequest>,
+) {
+    if idx >= steps.len() {
+        if return_snapshot {
+            let js = crate::agent::build_snapshot_js(true);
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(val) => {
+                    let snap = crate::agent::format_snapshot_text(&val, 16_000);
+                    rpc.reply_ok(serde_json::json!({ "results": results, "snapshot": snap }));
+                }
+                Err(e) => rpc.reply_ok(serde_json::json!({ "results": results, "snapshot_error": e })),
+            });
+        } else {
+            rpc.reply_ok(serde_json::json!({ "results": results }));
+        }
+        return;
+    }
+
+    let step = steps[idx].clone();
+    let is_wait = step.get("wait_for").is_some()
+        || step.get("action").and_then(|v| v.as_str()) == Some("wait_for");
+    let state_next = state_rc.clone();
+    let wv_next = wv.clone();
+    let rpc_next = rpc.clone();
+
+    let cb: Box<dyn FnOnce(Result<serde_json::Value, String>) + 'static> = Box::new(move |res| match res {
+        Ok(val) => {
+            results.push(val);
+            run_agent_batch_step(
+                state_next,
+                wv_next,
+                tab_id,
+                steps,
+                idx + 1,
+                results,
+                return_snapshot,
+                rpc_next,
+            );
+        }
+        Err(err) => {
+            rpc_next.reply_err(format!("Batch step {idx} failed: {err}"));
+        }
+    });
+
+    if is_wait {
+        let sel = step.get("selector").and_then(|v| v.as_str());
+        let txt = step.get("text").and_then(|v| v.as_str());
+        let timeout_ms = step.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000).clamp(200, 45_000);
+        let js = crate::agent::build_wait_for_js(sel, txt, timeout_ms);
+        cdp_eval_json(&wv, &js, true, move |res| match res {
+            Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => cb(Ok(v)),
+            Ok(v) => cb(Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("Wait failed").to_string())),
+            Err(e) => cb(Err(e)),
+        });
+    } else {
+        run_agent_act(&state_rc, wv, tab_id, step, cb);
+    }
+}
+
+fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRpcRequest) {
+    let rpc = std::sync::Arc::new(rpc);
+    let method = rpc.req.method.clone();
+    let params = rpc.req.params.clone();
+
+    let (enabled, read_only, allow_eval, allow_file_urls, paused) = {
+        let st = state_rc.borrow();
+        (
+            st.config.agent_enabled,
+            st.config.agent_read_only,
+            st.config.agent_allow_eval,
+            st.config.agent_allow_file_urls,
+            st.agent_paused,
+        )
+    };
+
+    if !enabled {
+        rpc.reply_err("AI Agent MCP server is disabled in Edgey Settings.");
+        return;
+    }
+    if paused {
+        rpc.reply_err("AI Agent is currently paused by the user.");
+        return;
+    }
+
+    let is_mutating = matches!(
+        method.as_str(),
+        "create_workspace" | "open_tab" | "close_tab" | "move_tab" | "navigate" | "act" | "batch" | "eval_js"
+    );
+    if read_only && is_mutating {
+        rpc.reply_err(format!("Tool '{method}' is blocked because AI Agent mode is set to Read-Only."));
+        return;
+    }
+
+    match method.as_str() {
+        "list_workspaces" => {
+            let ws_list: Vec<serde_json::Value> = {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+                st.workspaces
+                    .iter()
+                    .map(|w| {
+                        let total = st.tabs.iter().filter(|t| t.workspace_id == w.id).count();
+                        let agent = st
+                            .tabs
+                            .iter()
+                            .filter(|t| t.workspace_id == w.id && t.agent_accessible)
+                            .count();
+                        serde_json::json!({
+                            "id": w.id,
+                            "name": w.name,
+                            "active": w.id == st.active_workspace_id,
+                            "tab_count": total,
+                            "agent_tab_count": agent,
+                        })
+                    })
+                    .collect()
+            };
+            rpc.reply_ok(serde_json::json!({ "workspaces": ws_list }));
+        }
+        "create_workspace" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                rpc.reply_err("Workspace name must not be empty.");
+                return;
+            }
+            let (id, created) = {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+                if let Some(existing) = st
+                    .workspaces
+                    .iter()
+                    .find(|w| w.name.eq_ignore_ascii_case(&name))
+                {
+                    (existing.id, false)
+                } else {
+                    let ws = st.storage.create_workspace(&name);
+                    st.workspaces = st.storage.list_workspaces();
+                    (ws.id, true)
+                }
+            };
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            rpc.reply_ok(serde_json::json!({ "id": id, "name": name, "created": created }));
+        }
+        "list_tabs" => {
+            let filter_ws = params.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let tabs_json: Vec<serde_json::Value> = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .filter(|t| t.agent_accessible)
+                    .filter(|t| {
+                        let Some(f) = filter_ws else { return true };
+                        if let Ok(fid) = f.parse::<i64>() {
+                            if t.workspace_id == fid {
+                                return true;
+                            }
+                        }
+                        st.workspaces
+                            .iter()
+                            .find(|w| w.id == t.workspace_id)
+                            .is_some_and(|w| w.name.eq_ignore_ascii_case(f))
+                    })
+                    .map(|t| {
+                        let ws_name = st
+                            .workspaces
+                            .iter()
+                            .find(|w| w.id == t.workspace_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| "Main".to_string());
+                        serde_json::json!({
+                            "tab_id": t.id,
+                            "workspace_id": t.workspace_id,
+                            "workspace_name": ws_name,
+                            "title": t.title,
+                            "url": t.url,
+                            "loading": t.is_loading,
+                            "owned": t.agent_owned,
+                            "viewport": { "width": t.agent_viewport.0, "height": t.agent_viewport.1 },
+                        })
+                    })
+                    .collect()
+            };
+            rpc.reply_ok(serde_json::json!({ "tabs": tabs_json }));
+        }
+        "open_tab" => {
+            let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = match crate::agent::validate_agent_url(raw_url, allow_file_urls) {
+                Ok(u) => u,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let ws_spec = params.get("workspace").and_then(|v| v.as_str());
+            let create_ws = params.get("create_workspace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let activate = params.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
+            let vp_w = params
+                .pointer("/viewport/width")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(crate::agent::DEFAULT_AGENT_VIEWPORT.0 as i64)
+                .clamp(320, 3840) as i32;
+            let vp_h = params
+                .pointer("/viewport/height")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(crate::agent::DEFAULT_AGENT_VIEWPORT.1 as i64)
+                .clamp(240, 2160) as i32;
+
+            let created = {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+                let (ws_id, ws_name) = match resolve_agent_workspace(&mut st, ws_spec, create_ws) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        drop(st);
+                        rpc.reply_err(e);
+                        return;
+                    }
+                };
+                let id = st.next_tab_id;
+                st.next_tab_id += 1;
+                let title = default_title_for_url(&url);
+                let mut tab = make_tab(id, ws_id, url.clone(), title, false);
+                tab.agent_accessible = true;
+                tab.agent_owned = true;
+                tab.agent_viewport = (vp_w, vp_h);
+                st.tabs.push(tab);
+                if activate {
+                    st.active_workspace_id = ws_id;
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                }
+                st.pending_agent_tab_waits.push(PendingAgentTabWait {
+                    tab_id: id,
+                    rpc: rpc.clone(),
+                    wait_for_load: true,
+                    deadline: Instant::now() + std::time::Duration::from_secs(20),
+                });
+                (id, ws_name)
+            };
+            set_agent_status(state_rc, format!("Opening {}", extract_host(&url)));
+            ensure_tab_loaded(state_rc, created.0);
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            save_session_now(state_rc);
+        }
+        "close_tab" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let allowed = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.agent_accessible);
+            match allowed {
+                Some(true) => {
+                    handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
+                    rpc.reply_ok(serde_json::json!({ "ok": true, "closed_tab_id": tab_id }));
+                }
+                Some(false) => rpc.reply_err(format!("Tab {tab_id} is not accessible to AI agents.")),
+                None => rpc.reply_err(format!("Tab {tab_id} not found.")),
+            }
+        }
+        "move_tab" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let ws_spec = params.get("workspace").and_then(|v| v.as_str());
+            let res = {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+                let target_ws = match resolve_agent_workspace(&mut st, ws_spec, false) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        drop(st);
+                        rpc.reply_err(e);
+                        return;
+                    }
+                };
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if !tab.agent_accessible {
+                        Err(format!("Tab {tab_id} is not accessible to AI agents."))
+                    } else {
+                        tab.workspace_id = target_ws.0;
+                        Ok(target_ws)
+                    }
+                } else {
+                    Err(format!("Tab {tab_id} not found."))
+                }
+            };
+            match res {
+                Ok((ws_id, ws_name)) => {
+                    push_chrome_state(state_rc);
+                    broadcast_settings_state(state_rc);
+                    save_session_now(state_rc);
+                    rpc.reply_ok(serde_json::json!({ "ok": true, "tab_id": tab_id, "workspace_id": ws_id, "workspace_name": ws_name }));
+                }
+                Err(e) => rpc.reply_err(e),
+            }
+        }
+        "navigate" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = match crate::agent::validate_agent_url(raw_url, allow_file_urls) {
+                Ok(u) => u,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let wait_until = params.get("wait_until").and_then(|v| v.as_str()).unwrap_or("load");
+            let timeout_ms = params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(20_000).clamp(500, 45_000);
+            let (wv, _, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            set_agent_status(state_rc, format!("Navigating {}", extract_host(&url)));
+            if wait_until == "load" {
+                state_rc.borrow_mut().pending_agent_nav_waits.push(PendingAgentNavWait {
+                    tab_id,
+                    rpc: rpc.clone(),
+                    deadline: Instant::now() + std::time::Duration::from_millis(timeout_ms),
+                });
+            }
+            crate::webview::navigate_tab(&wv, &url);
+            if wait_until != "load" {
+                rpc.reply_ok(serde_json::json!({ "ok": true, "tab_id": tab_id, "url": url }));
+            }
+        }
+        "wait_for" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, _, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let sel = params.get("selector").and_then(|v| v.as_str());
+            let txt = params.get("text").and_then(|v| v.as_str());
+            let timeout_ms = params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000).clamp(200, 45_000);
+            if sel.is_none() && txt.is_none() {
+                let idle_ms = params.get("network_idle_ms").and_then(|v| v.as_u64()).unwrap_or(500).clamp(100, 10_000);
+                let idle_now = state_rc
+                    .borrow()
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.agent_inflight_requests == 0 && t.agent_last_network_activity.elapsed().as_millis() as u64 >= idle_ms)
+                    .unwrap_or(true);
+                if idle_now {
+                    rpc.reply_ok(serde_json::json!({ "ok": true, "network_idle": true }));
+                } else {
+                    let wait_js = format!("new Promise(r => setTimeout(() => r({{ ok: true, network_idle: true }}), {idle_ms}))");
+                    cdp_eval_json(&wv, &wait_js, true, move |res| match res {
+                        Ok(v) => rpc.reply_ok(v),
+                        Err(e) => rpc.reply_err(e),
+                    });
+                }
+                return;
+            }
+            let js = crate::agent::build_wait_for_js(sel, txt, timeout_ms);
+            cdp_eval_json(&wv, &js, true, move |res| match res {
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => rpc.reply_ok(v),
+                Ok(v) => rpc.reply_err(v.get("error").and_then(|e| e.as_str()).unwrap_or("Timed out.")),
+                Err(e) => rpc.reply_err(e),
+            });
+        }
+        "snapshot" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, url, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let interactive_only = params.get("interactive_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(16_000).clamp(500, 60_000) as usize;
+            set_agent_status(state_rc, format!("Reading {}", extract_host(&url)));
+            let js = crate::agent::build_snapshot_js(interactive_only);
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(val) => rpc.reply_ok(serde_json::Value::String(crate::agent::format_snapshot_text(&val, max_chars))),
+                Err(e) => rpc.reply_err(e),
+            });
+        }
+        "extract_markdown" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, url, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(24_000).clamp(500, 100_000) as usize;
+            set_agent_status(state_rc, format!("Extracting {}", extract_host(&url)));
+            let js = crate::agent::build_extract_markdown_js(max_chars);
+            cdp_eval_json(&wv, &js, false, move |res| match res {
+                Ok(val) => rpc.reply_ok(val),
+                Err(e) => rpc.reply_err(e),
+            });
+        }
+        "screenshot" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, url, title) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let full_page = params.get("full_page").and_then(|v| v.as_bool()).unwrap_or(false);
+            let quality = params.get("quality").and_then(|v| v.as_u64()).unwrap_or(75).clamp(20, 100);
+            let annotate = params.get("annotate_refs").and_then(|v| v.as_bool()).unwrap_or(false);
+            set_agent_status(state_rc, format!("Capturing {}", extract_host(&url)));
+
+            let cdp_params = serde_json::json!({
+                "format": "jpeg",
+                "quality": quality,
+                "captureBeyondViewport": full_page,
+            })
+            .to_string();
+
+            if annotate {
+                let wv_cap = wv.clone();
+                let show_js = crate::agent::build_annotate_refs_js(true);
+                cdp_eval_json(&wv, &show_js, false, move |_| {
+                    let wv_rm = wv_cap.clone();
+                    crate::webview::call_cdp_method(&wv_cap, "Page.captureScreenshot", &cdp_params, move |res| {
+                        let hide_js = crate::agent::build_annotate_refs_js(false);
+                        cdp_eval_json(&wv_rm, &hide_js, false, |_| {});
+                        match res {
+                            Ok(val) => {
+                                let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                                rpc.reply_ok(serde_json::json!({
+                                    "__image_base64": b64,
+                                    "url": url,
+                                    "title": title,
+                                    "annotated": true
+                                }));
+                            }
+                            Err(e) => rpc.reply_err(e),
+                        }
+                    });
+                });
+            } else {
+                crate::webview::call_cdp_method(&wv, "Page.captureScreenshot", &cdp_params, move |res| match res {
+                    Ok(val) => {
+                        let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        rpc.reply_ok(serde_json::json!({
+                            "__image_base64": b64,
+                            "url": url,
+                            "title": title,
+                        }));
+                    }
+                    Err(e) => rpc.reply_err(e),
+                });
+            }
+        }
+        "act" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, _, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let act_lbl = params.get("action").and_then(|v| v.as_str()).unwrap_or("act");
+            set_agent_status(state_rc, format!("Action: {act_lbl}"));
+            run_agent_act(
+                state_rc,
+                wv,
+                tab_id,
+                params,
+                Box::new(move |res| match res {
+                    Ok(v) => rpc.reply_ok(v),
+                    Err(e) => rpc.reply_err(e),
+                }),
+            );
+        }
+        "batch" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, _, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let steps = params
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if steps.is_empty() {
+                rpc.reply_err("Batch steps must not be empty.");
+                return;
+            }
+            let return_snapshot = params.get("return_snapshot").and_then(|v| v.as_bool()).unwrap_or(false);
+            set_agent_status(state_rc, format!("Batch ({} steps)", steps.len()));
+            run_agent_batch_step(state_rc.clone(), wv, tab_id, steps, 0, Vec::new(), return_snapshot, rpc);
+        }
+        "eval_js" => {
+            if !allow_eval {
+                rpc.reply_err("eval_js is disabled in Edgey AI Agent settings.");
+                return;
+            }
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let (wv, _, _) = match get_agent_tab_webview(state_rc, tab_id) {
+                Ok(t) => t,
+                Err(e) => {
+                    rpc.reply_err(e);
+                    return;
+                }
+            };
+            let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+            if expr.trim().is_empty() {
+                rpc.reply_err("Expression must not be empty.");
+                return;
+            }
+            cdp_eval_json(&wv, expr, true, move |res| match res {
+                Ok(v) => rpc.reply_ok(serde_json::json!({ "result": v })),
+                Err(e) => rpc.reply_err(e),
+            });
+        }
+        "get_console_logs" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let level = params.get("level").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+            let clear = params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let logs = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    rpc.reply_err(format!("Tab {tab_id} not found."));
+                    return;
+                };
+                if !tab.agent_accessible {
+                    rpc.reply_err(format!("Tab {tab_id} is not accessible to AI agents."));
+                    return;
+                }
+                let out: Vec<_> = tab
+                    .agent_console_logs
+                    .iter()
+                    .filter(|l| level.as_deref().is_none_or(|f| l.level.eq_ignore_ascii_case(f)))
+                    .cloned()
+                    .collect();
+                if clear {
+                    tab.agent_console_logs.clear();
+                }
+                out
+            };
+            rpc.reply_ok(serde_json::json!({ "logs": logs }));
+        }
+        "get_network_requests" => {
+            let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
+                rpc.reply_err("Missing tab_id.");
+                return;
+            };
+            let filter = params.get("filter").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+            let failed_only = params.get("failed_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let clear = params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reqs = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    rpc.reply_err(format!("Tab {tab_id} not found."));
+                    return;
+                };
+                if !tab.agent_accessible {
+                    rpc.reply_err(format!("Tab {tab_id} is not accessible to AI agents."));
+                    return;
+                }
+                let out: Vec<_> = tab
+                    .agent_network_requests
+                    .iter()
+                    .filter(|r| !failed_only || r.failed || r.status.is_some_and(|s| s >= 400))
+                    .filter(|r| filter.as_deref().is_none_or(|f| r.url.to_ascii_lowercase().contains(f)))
+                    .cloned()
+                    .collect();
+                if clear {
+                    tab.agent_network_requests.clear();
+                }
+                out
+            };
+            rpc.reply_ok(serde_json::json!({ "requests": reqs }));
+        }
+        other => {
+            rpc.reply_err(format!("Unknown MCP tool '{other}'."));
+        }
+    }
+}
+
+fn show_agent_pill_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let st = state_rc.borrow();
+        let mut dtos = Vec::new();
+        let mut actions = Vec::new();
+
+        dtos.push(OverlayItemDto {
+            kind: if st.agent_paused { "Resume" } else { "Pause" },
+            title: if st.agent_paused {
+                "Resume AI Agent".to_string()
+            } else {
+                "Pause AI Agent".to_string()
+            },
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::ToggleAgentPaused);
+
+        if let Some(active) = st.tabs.iter().find(|t| t.id == st.active_tab_id) {
+            if !active.url.starts_with("edgey://") {
+                dtos.push(OverlayItemDto {
+                    kind: "Tab",
+                    title: if active.agent_accessible {
+                        "Revoke Active Tab Access".to_string()
+                    } else {
+                        "Share Active Tab with AI Agent".to_string()
+                    },
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::ToggleShareTabWithAgent(active.id));
+            }
+        }
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "Revoke All AI Agent Tabs".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::RevokeAllAgentTabs);
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "AI Agent Settings".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::OpenAgentSettings);
+
+        (dtos, actions)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn sync_fullscreen_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (hwnd, want_fs, prev_saved) = {
+        let mut st = state_rc.borrow_mut();
+        let want = st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id);
+        let prev = if !want {
+            st.pre_fullscreen_state.take()
+        } else {
+            None
+        };
+        (st.hwnd, want, prev)
+    };
+
+    if want_fs {
+        hide_overlay_if_open(state_rc);
+        if let Some(saved) = crate::window::enter_window_fullscreen(hwnd) {
+            state_rc.borrow_mut().pre_fullscreen_state = Some(saved);
+        }
+    } else if let Some(prev) = prev_saved {
+        crate::window::exit_window_fullscreen(hwnd, prev);
+    }
+    layout_webviews(state_rc);
+}
+
 fn action_transitions_overlay(act: &OverlayAction) -> bool {
     matches!(
         act,
         OverlayAction::PromptNewWorkspace
             | OverlayAction::PromptRenameWorkspace
+            | OverlayAction::PromptNewTabGroup(_)
+            | OverlayAction::PromptRenameTabGroup(_)
+            | OverlayAction::PromptAutoRefresh
+            | OverlayAction::PromptAddTorrent
+            | OverlayAction::ShowQrCode
             | OverlayAction::OpenFind
     )
 }

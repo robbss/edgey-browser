@@ -535,6 +535,120 @@
       border-color: rgba(248, 250, 252, 0.55);
     }
     .update-pill:active { transform: scale(0.95); }
+
+    /* Compact Tab Group Pills (subtle muted accents) */
+    .tab-group-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      padding: 0 8px;
+      margin: 0 2px 0 4px;
+      border-radius: 999px;
+      border: 1px solid var(--grp-border, rgba(148, 163, 184, 0.35));
+      background: var(--grp-bg, rgba(148, 163, 184, 0.14));
+      color: var(--grp-fg, #e2e8f0);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+      align-self: center;
+      white-space: nowrap;
+      transition: opacity var(--dur-fast) ease, background-color var(--dur-fast) ease;
+    }
+    .tab-group-pill:hover { opacity: 0.88; }
+    .tab-group-pill.collapsed { opacity: 0.72; }
+    .tab-group-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--grp-dot, #94a3b8); }
+    .grp-slate { --grp-dot: #94a3b8; --grp-fg: #cbd5e1; --grp-bg: rgba(148,163,184,0.14); --grp-border: rgba(148,163,184,0.34); }
+    .grp-ice   { --grp-dot: #7dd3fc; --grp-fg: #e0f2fe; --grp-bg: rgba(125,211,252,0.14); --grp-border: rgba(125,211,252,0.34); }
+    .grp-sage  { --grp-dot: #86efac; --grp-fg: #dcfce7; --grp-bg: rgba(134,239,172,0.13); --grp-border: rgba(134,239,172,0.32); }
+    .grp-amber { --grp-dot: #fcd34d; --grp-fg: #fef3c7; --grp-bg: rgba(252,211,77,0.13);  --grp-border: rgba(252,211,77,0.32); }
+    .grp-rose  { --grp-dot: #fda4af; --grp-fg: #ffe4e6; --grp-bg: rgba(253,164,175,0.13); --grp-border: rgba(253,164,175,0.32); }
+    .grp-violet{ --grp-dot: #c4b5fd; --grp-fg: #ede9fe; --grp-bg: rgba(196,181,253,0.14); --grp-border: rgba(196,181,253,0.34); }
+    .tab.grouped { border-top: 1.5px solid var(--grp-dot, #94a3b8); }
+    .tab.group-hidden { display: none !important; }
+
+    /* Active download / torrent pill (only visible while downloading) */
+    .dl-pill {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      max-width: 150px;
+      padding: 0 9px;
+      margin-right: 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #1a1f29;
+      color: #cbd5e1;
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dl-pill.show { display: inline-flex; }
+    .dl-pill:hover { background: #232a38; color: #f8fafc; }
+
+    /* AI Agent pill (only visible while an agent is connected or tabs are shared) */
+    .agent-pill {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 22px;
+      max-width: 190px;
+      padding: 0 9px;
+      margin-right: 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(125, 211, 252, 0.32);
+      background: rgba(125, 211, 252, 0.11);
+      color: #e0f2fe;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+    }
+    .agent-pill.show { display: inline-flex; }
+    .agent-pill.paused {
+      border-color: rgba(252, 211, 77, 0.35);
+      background: rgba(252, 211, 77, 0.11);
+      color: #fef3c7;
+    }
+    .agent-pill:hover { background: rgba(125, 211, 252, 0.18); }
+    .agent-pill.paused:hover { background: rgba(252, 211, 77, 0.18); }
+    .agent-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #7dd3fc;
+      flex-shrink: 0;
+      animation: agentPulse 1.8s ease-in-out infinite;
+    }
+    .agent-pill.paused .agent-dot {
+      background: #fcd34d;
+      animation: none;
+    }
+    .tab-agent-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #7dd3fc;
+      flex-shrink: 0;
+      margin-left: 2px;
+      animation: agentPulse 1.8s ease-in-out infinite;
+    }
+    @keyframes agentPulse {
+      0%, 100% { opacity: 0.45; transform: scale(0.92); }
+      50% { opacity: 1; transform: scale(1.1); }
+    }
     .shield-tick {
       display: inline-block;
       animation: shieldTick 180ms var(--ease-out);
@@ -596,6 +710,15 @@
       <div class="drag-spacer" id="dragSpacer"></div>
     </div>
 
+    <button class="agent-pill" id="agentPillBtn" title="AI Agent controls">
+      <span class="agent-dot"></span>
+      <span id="agentPillText">Agent</span>
+    </button>
+
+    <button class="dl-pill" id="dlPillBtn" title="Open Downloads &amp; Torrents">
+      <span id="dlPillText">Downloading…</span>
+    </button>
+
     <button class="update-pill" id="updatePillBtn" title="Update &amp; Restart Edgey (saves all windows &amp; tabs)">
       <span id="updatePillText">Update</span>
     </button>
@@ -649,11 +772,11 @@
       </span>
       <div class="omni-display" id="omniDisplay"></div>
       <input class="omni-input" id="omniInput" type="text" spellcheck="false" autocomplete="off"
-             placeholder="Search Google or enter address (g, yt, w, gh)..." />
+             placeholder="Search or enter address…" />
       <span class="omni-toast" id="omniToast"></span>
     </div>
 
-    <button class="shield-btn" id="shieldBtn" title="adblock-rust Shield">
+    <button class="shield-btn" id="shieldBtn" title="Ad Blocker">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
       </svg>
@@ -792,9 +915,13 @@
           }
           draggingTabId = null;
         });
-        el.addEventListener("dragend", () => {
+        el.addEventListener("dragend", (e) => {
+          const tid = draggingTabId;
           draggingTabId = null;
           document.querySelectorAll(".tab.drag-over").forEach((n) => n.classList.remove("drag-over"));
+          if (tid && e.dataTransfer && e.dataTransfer.dropEffect === "none" && e.clientY > 42 && currentState.tabs.length > 1) {
+            send({ type: "tear_off_tab", tabId: tid, screenX: Math.round(e.screenX - 100), screenY: Math.round(e.screenY - 24) });
+          }
         });
         return el;
       }
@@ -816,6 +943,20 @@
           if (oldFav) oldFav.replaceWith(newFav);
           else el.insertBefore(newFav, el.firstChild);
           el.dataset.favKey = favKey;
+        }
+
+        let agentDot = el.querySelector(".tab-agent-dot");
+        if (tab.agentAccessible) {
+          if (!agentDot) {
+            agentDot = document.createElement("span");
+            agentDot.className = "tab-agent-dot";
+            agentDot.title = "Shared with AI Agent";
+            const favNode = el.querySelector(".tab-fav, .tab-fav-img");
+            if (favNode && favNode.nextSibling) el.insertBefore(agentDot, favNode.nextSibling);
+            else el.insertBefore(agentDot, el.firstChild);
+          }
+        } else if (agentDot) {
+          agentDot.remove();
         }
 
         let titleEl = el.querySelector(".tab-title");
@@ -917,8 +1058,33 @@
         }
 
         const enteringNodes = [];
+        scroll.querySelectorAll(".tab-group-pill").forEach((p) => p.remove());
+        const groupMap = new Map();
+        (state.tabGroups || []).forEach((g) => groupMap.set(g.id, g));
+        const seenGroups = new Set();
         let cursor = scroll.firstChild;
         state.tabs.forEach((tab) => {
+          const grp = tab.groupId ? groupMap.get(tab.groupId) : null;
+          if (grp && !seenGroups.has(grp.id)) {
+            seenGroups.add(grp.id);
+            const pill = document.createElement("button");
+            const colorCls = `grp-${grp.color || "ice"}`;
+            pill.className = `tab-group-pill ${colorCls}` + (grp.collapsed ? " collapsed" : "");
+            pill.title = grp.collapsed ? `Expand group "${grp.name}"` : `Collapse group "${grp.name}" (right-click for options)`;
+            const dot = document.createElement("span");
+            dot.className = "tab-group-dot";
+            const lbl = document.createElement("span");
+            lbl.textContent = grp.name;
+            pill.appendChild(dot);
+            pill.appendChild(lbl);
+            pill.addEventListener("click", () => send({ type: "toggle_tab_group", groupId: grp.id }));
+            pill.addEventListener("contextmenu", (e) => {
+              e.preventDefault();
+              send({ type: "open_group_menu", groupId: grp.id, x: e.clientX, y: e.clientY });
+            });
+            scroll.insertBefore(pill, cursor);
+          }
+
           const isActive = !!(active && tab.id === active.id);
           let el = tabNodes.get(tab.id);
           if (!el) {
@@ -930,6 +1096,13 @@
             tabNodes.set(tab.id, el);
           }
           updateTabElement(el, tab, isActive);
+          ["grp-slate","grp-ice","grp-sage","grp-amber","grp-rose","grp-violet","grouped","group-hidden"].forEach((c) => el.classList.remove(c));
+          if (grp) {
+            el.classList.add("grouped", `grp-${grp.color || "ice"}`);
+            if (grp.collapsed && !isActive) {
+              el.classList.add("group-hidden");
+            }
+          }
           while (cursor && cursor.classList && cursor.classList.contains("tab-closing")) {
             cursor = cursor.nextSibling;
           }
@@ -1002,8 +1175,8 @@
           lastBlockedTabId = active.id;
           lastBlockedCount = blocked;
           shieldBtn.title = enabled
-            ? `adblock-rust Shield: Active (${blocked} blocked) — click to pause for this site`
-            : `adblock-rust Shield: Paused for this site — click to enable`;
+            ? `Ad Blocker: Active (${blocked} blocked) — click to pause for this site`
+            : `Ad Blocker: Paused for this site — click to enable`;
 
           // Progress hairline
           const pb = $("progressBar");
@@ -1020,6 +1193,31 @@
             }, 140);
             lastLoading = false;
           }
+        }
+
+        // AI Agent pill (hidden when idle and no tabs are shared)
+        const agBtn = $("agentPillBtn");
+        const agConnected = state.agentConnected || 0;
+        const agTabs = state.agentTabCount || 0;
+        if (agConnected > 0 || agTabs > 0 || state.agentPaused) {
+          let label = state.agentPaused
+            ? "Agent Paused"
+            : (state.agentStatus ? state.agentStatus : `Agent · ${agTabs} tab${agTabs === 1 ? "" : "s"}`);
+          $("agentPillText").textContent = label;
+          agBtn.classList.toggle("paused", !!state.agentPaused);
+          agBtn.classList.add("show");
+        } else {
+          agBtn.classList.remove("show");
+        }
+
+        // Active download / torrent pill
+        const dlBtn = $("dlPillBtn");
+        if (state.activeDownload && state.activeDownload.label) {
+          const pct = state.activeDownload.percent >= 0 ? ` ${state.activeDownload.percent}%` : "";
+          $("dlPillText").textContent = `↓ ${state.activeDownload.label}${pct}`;
+          dlBtn.classList.add("show");
+        } else {
+          dlBtn.classList.remove("show");
         }
 
         // Update pill (hidden unless a downloaded Velopack update is ready)
@@ -1119,6 +1317,11 @@
         send({ type: "open_workspace_menu", x: r.left, y: r.bottom + 3 });
       });
       $("updatePillBtn").addEventListener("click", () => send({ type: "apply_update_restart" }));
+      $("dlPillBtn").addEventListener("click", () => send({ type: "open_downloads" }));
+      $("agentPillBtn").addEventListener("click", () => {
+        const r = $("agentPillBtn").getBoundingClientRect();
+        send({ type: "agent_pill_menu", x: r.left, y: r.bottom + 3 });
+      });
 
       $("winMin").addEventListener("click", () => send({ type: "window_minimize" }));
       $("winMax").addEventListener("click", () => send({ type: "window_toggle_maximize" }));

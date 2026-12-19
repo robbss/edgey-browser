@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15,
-    ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
-    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    ICoreWebView2Controller2, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2Settings2, ICoreWebView2Settings3,
+    ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3,
+    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
@@ -24,9 +24,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
+    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, FaviconChangedEventHandler,
     FocusChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
@@ -34,7 +36,8 @@ use webview2_com::{
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_B, VK_CONTROL, VK_D, VK_F, VK_F5, VK_K, VK_L, VK_LEFT, VK_MENU,
+    GetKeyState, VK_0, VK_ADD, VK_B, VK_CONTROL, VK_D, VK_F, VK_F11, VK_F5, VK_K, VK_L, VK_LEFT,
+    VK_MENU,
     VK_N, VK_NUMPAD0, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_RIGHT, VK_S,
     VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
 };
@@ -306,11 +309,18 @@ pub fn create_tab_webview(
                 Ok(())
             }));
 
-            let nav_start = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let nav_start = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args {
                     let mut pw = windows_core::PWSTR::null();
                     if unsafe { args.Uri(&mut pw) }.is_ok() {
                         let uri = take_pwstr(pw);
+                        if crate::torrent::is_magnet_url(&uri) {
+                            unsafe {
+                                let _ = args.SetCancel(true);
+                            }
+                            enqueue_event(AppEvent::AddTorrentSource(uri));
+                            return Ok(());
+                        }
                         if let Some(cleaned) = crate::app::check_strip_tracking(&uri) {
                             unsafe {
                                 let _ = args.SetCancel(true);
@@ -331,6 +341,10 @@ pub fn create_tab_webview(
                                 https_url,
                             });
                             return Ok(());
+                        }
+                        if let Some(wv) = sender {
+                            let disable_js = crate::app::check_site_disable_js(&uri);
+                            set_script_enabled(&wv, !disable_js);
                         }
                     }
                 }
@@ -455,6 +469,21 @@ pub fn create_tab_webview(
                 },
             ));
 
+            let fs_handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                move |sender, _| {
+                    if let Some(wv) = sender {
+                        let mut is_fs = windows_core::BOOL(0);
+                        if unsafe { wv.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                            enqueue_event(AppEvent::TabFullscreenChanged {
+                                tab_id,
+                                is_fullscreen: is_fs.as_bool(),
+                            });
+                        }
+                    }
+                    Ok(())
+                },
+            ));
+
             unsafe {
                 let mut token = 0i64;
                 let _ = webview.add_WebMessageReceived(&msg_handler, &mut token);
@@ -463,6 +492,7 @@ pub fn create_tab_webview(
                 let _ = webview.add_SourceChanged(&src_changed, &mut token);
                 let _ = webview.add_DocumentTitleChanged(&title_changed, &mut token);
                 let _ = webview.add_NewWindowRequested(&new_win, &mut token);
+                let _ = webview.add_ContainsFullScreenElementChanged(&fs_handler, &mut token);
 
                 let filter = HSTRING::from("*");
                 let _ = webview.AddWebResourceRequestedFilter(
@@ -520,9 +550,18 @@ pub fn create_tab_webview(
                         let Ok(op) = args.DownloadOperation() else {
                             return Ok(());
                         };
+                        let _ = args.SetHandled(true);
                         let mut path_pw = windows_core::PWSTR::null();
                         let path = if op.ResultFilePath(&mut path_pw).is_ok() {
                             take_pwstr(path_pw)
+                        } else {
+                            String::new()
+                        };
+                        let mut total_bytes = 0i64;
+                        let _ = op.TotalBytesToReceive(&mut total_bytes);
+                        let mut mime_pw = windows_core::PWSTR::null();
+                        let mime = if op.MimeType(&mut mime_pw).is_ok() {
+                            take_pwstr(mime_pw)
                         } else {
                             String::new()
                         };
@@ -530,16 +569,22 @@ pub fn create_tab_webview(
                         enqueue_event(AppEvent::DownloadStarted {
                             id: dl_id,
                             path: path.clone(),
+                            total_bytes: total_bytes.max(0) as u64,
+                            mime: mime.clone(),
+                            op: op.clone(),
                         });
 
                         let bytes_handler =
                             BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
                                 if let Some(sender) = sender {
                                     let mut bytes = 0i64;
+                                    let mut tot = 0i64;
+                                    let _ = sender.TotalBytesToReceive(&mut tot);
                                     if sender.BytesReceived(&mut bytes).is_ok() {
                                         enqueue_event(AppEvent::DownloadUpdated {
                                             id: dl_id,
                                             received_bytes: bytes.max(0) as u64,
+                                            total_bytes: tot.max(0) as u64,
                                             status: "Downloading".to_string(),
                                         });
                                     }
@@ -547,23 +592,46 @@ pub fn create_tab_webview(
                                 Ok(())
                             }));
 
+                        let path_for_state = path.clone();
+                        let mime_for_state = mime.clone();
                         let state_handler =
                             StateChangedEventHandler::create(Box::new(move |sender, _| {
                                 if let Some(sender) = sender {
                                     let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
                                     let mut bytes = 0i64;
+                                    let mut tot = 0i64;
                                     let _ = sender.BytesReceived(&mut bytes);
+                                    let _ = sender.TotalBytesToReceive(&mut tot);
                                     if sender.State(&mut st).is_ok() {
                                         let label = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                            let lower_p = path_for_state.to_ascii_lowercase();
+                                            if lower_p.ends_with(".torrent")
+                                                || mime_for_state
+                                                    .eq_ignore_ascii_case("application/x-bittorrent")
+                                            {
+                                                crate::torrent::add_torrent_file(
+                                                    std::path::PathBuf::from(&path_for_state),
+                                                );
+                                            }
                                             "Complete"
                                         } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                            "Interrupted"
+                                            let mut reason = 0i32;
+                                            let _ = sender.InterruptReason(
+                                                std::mem::transmute(&mut reason),
+                                            );
+                                            // USER_PAUSED is 16 in WebView2
+                                            if reason == 16 {
+                                                "Paused"
+                                            } else {
+                                                "Interrupted"
+                                            }
                                         } else {
                                             "Downloading"
                                         };
                                         enqueue_event(AppEvent::DownloadUpdated {
                                             id: dl_id,
                                             received_bytes: bytes.max(0) as u64,
+                                            total_bytes: tot.max(0) as u64,
                                             status: label.to_string(),
                                         });
                                     }
@@ -619,6 +687,81 @@ fn configure_chrome_settings(webview: &ICoreWebView2) {
                 let _ = s4.SetIsPasswordAutosaveEnabled(false);
             }
         }
+    }
+}
+
+pub fn inject_auto_dark(webview: &ICoreWebView2, enabled: bool) {
+    let script = if enabled {
+        r#"(() => {
+  let el = document.getElementById('__edgey_auto_dark__');
+  if (!el) {
+    el = document.createElement('style');
+    el.id = '__edgey_auto_dark__';
+    el.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #0f1218 !important; } img, video, picture, canvas, svg, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) !important; }';
+    (document.head || document.documentElement).appendChild(el);
+  }
+})();"#
+    } else {
+        r#"(() => { document.getElementById('__edgey_auto_dark__')?.remove(); })();"#
+    };
+    let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn set_script_enabled(webview: &ICoreWebView2, enabled: bool) {
+    unsafe {
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetIsScriptEnabled(enabled);
+        }
+    }
+}
+
+static DEFAULT_UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+const MOBILE_IPHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+
+pub fn set_mobile_user_agent(webview: &ICoreWebView2, mobile: bool) {
+    unsafe {
+        let Ok(settings) = webview.Settings() else {
+            return;
+        };
+        let Ok(s2) = settings.cast::<ICoreWebView2Settings2>() else {
+            return;
+        };
+        if DEFAULT_UA.get().is_none() {
+            let mut pw = windows_core::PWSTR::null();
+            if s2.UserAgent(&mut pw).is_ok() {
+                let _ = DEFAULT_UA.set(take_pwstr(pw));
+            }
+        }
+        let target = if mobile {
+            MOBILE_IPHONE_UA
+        } else {
+            DEFAULT_UA.get().map(|s| s.as_str()).unwrap_or("")
+        };
+        if !target.is_empty() {
+            let h = HSTRING::from(target);
+            let _ = s2.SetUserAgent(&h);
+        }
+    }
+}
+
+pub fn pause_download_op(op: &ICoreWebView2DownloadOperation) {
+    unsafe {
+        let _ = op.Pause();
+    }
+}
+
+pub fn resume_download_op(op: &ICoreWebView2DownloadOperation) {
+    unsafe {
+        let _ = op.Resume();
+    }
+}
+
+pub fn cancel_download_op(op: &ICoreWebView2DownloadOperation) {
+    unsafe {
+        let _ = op.Cancel();
     }
 }
 
@@ -741,6 +884,10 @@ fn register_accelerators(controller: &ICoreWebView2Controller) {
             }
             (false, false, false, v) if v == VK_F5.0 => {
                 enqueue_event(AppEvent::Reload);
+                true
+            }
+            (false, false, false, v) if v == VK_F11.0 => {
+                enqueue_event(AppEvent::ToggleBrowserFullscreen);
                 true
             }
             (false, false, true, v) if v == VK_LEFT.0 => {
@@ -1019,6 +1166,91 @@ pub fn capture_screenshot(webview: &ICoreWebView2, full_page: bool, save_to_file
         let method = HSTRING::from("Page.captureScreenshot");
         let p = HSTRING::from(params);
         let _ = webview.CallDevToolsProtocolMethod(&method, &p, &handler);
+    }
+}
+
+pub fn call_cdp_method<F>(webview: &ICoreWebView2, method: &str, params_json: &str, on_done: F)
+where
+    F: FnOnce(Result<serde_json::Value, String>) + 'static,
+{
+    let method_name = method.to_string();
+    let cb = std::sync::Arc::new(std::sync::Mutex::new(Some(on_done)));
+    let cb_handler = cb.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |res, result_json| {
+            let outcome = match res {
+                Ok(()) => {
+                    let s = result_json.to_string();
+                    if s.trim().is_empty() {
+                        Ok(serde_json::Value::Null)
+                    } else {
+                        serde_json::from_str::<serde_json::Value>(&s)
+                            .map_err(|e| format!("Invalid CDP JSON for {method_name}: {e}"))
+                    }
+                }
+                Err(e) => Err(format!("CDP {method_name} failed: {e}")),
+            };
+            if let Ok(mut guard) = cb_handler.lock() {
+                if let Some(f) = guard.take() {
+                    f(outcome);
+                }
+            }
+            Ok(())
+        },
+    ));
+    unsafe {
+        let m = HSTRING::from(method);
+        let p = HSTRING::from(params_json);
+        if let Err(e) = webview.CallDevToolsProtocolMethod(&m, &p, &handler) {
+            if let Ok(mut guard) = cb.lock() {
+                if let Some(f) = guard.take() {
+                    f(Err(format!("CallDevToolsProtocolMethod({method}) error: {e}")));
+                }
+            }
+        }
+    }
+}
+
+pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
+    unsafe {
+        let m_rt = HSTRING::from("Runtime.enable");
+        let m_net = HSTRING::from("Network.enable");
+        let empty = HSTRING::from("{}");
+        let _ = webview.CallDevToolsProtocolMethod(&m_rt, &empty, None);
+        let _ = webview.CallDevToolsProtocolMethod(&m_net, &empty, None);
+
+        for ev in [
+            "Runtime.consoleAPICalled",
+            "Runtime.exceptionThrown",
+            "Network.requestWillBeSent",
+            "Network.responseReceived",
+            "Network.loadingFailed",
+        ] {
+            let ev_name = ev;
+            let ev_h = HSTRING::from(ev);
+            if let Ok(receiver) = webview.GetDevToolsProtocolEventReceiver(&ev_h) {
+                let mut token = 0i64;
+                let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+                    move |_wv, args| {
+                        if let Some(args) = args {
+                            let mut pw = windows_core::PWSTR::null();
+                            if args.ParameterObjectAsJson(&mut pw).is_ok() {
+                                let json_str = take_pwstr(pw);
+                                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                                    enqueue_event(AppEvent::AgentCdpEvent {
+                                        tab_id,
+                                        event: ev_name,
+                                        payload,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
+            }
+        }
     }
 }
 

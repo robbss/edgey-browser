@@ -340,7 +340,7 @@
           <line x1="12" y1="15" x2="12" y2="3"></line>
         </svg>
       </button>
-      <button class="rail-btn" data-panel="vault" title="Local Password Vault">
+      <button class="rail-btn" data-panel="vault" title="Passwords">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <rect x="3" y="11" width="18" height="11" rx="2"></rect>
           <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
@@ -512,7 +512,7 @@
             send({ type: "sidebar_clear_history" });
           })
         );
-        panelEl.appendChild(makeSearch("Search history (FTS5)…"));
+        panelEl.appendChild(makeSearch("Search history…"));
         const list = document.createElement("div");
         list.className = "list";
         if (!state.history.length) {
@@ -531,29 +531,109 @@
         panelEl.appendChild(list);
       }
 
+      function formatSpeed(bps) {
+        if (!bps || bps <= 0) return "";
+        if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+        return `${Math.round(bps / 1024)} KB/s`;
+      }
+
       function renderDownloads() {
         panelEl.appendChild(makeHeader("Downloads", String(state.downloads.length)));
+        const addBar = document.createElement("div");
+        addBar.style.cssText = "display:flex;gap:6px;padding:8px 10px 4px;";
+        const magInp = document.createElement("input");
+        magInp.className = "search-input";
+        magInp.style.flex = "1";
+        magInp.placeholder = "Paste magnet: or .torrent path…";
+        const addBtn = document.createElement("button");
+        addBtn.className = "btn btn-primary";
+        addBtn.style.cssText = "height:28px;padding:0 10px;font-size:11.5px;flex-shrink:0;";
+        addBtn.textContent = "Add";
+        const submitTorrent = () => {
+          const v = magInp.value.trim();
+          if (!v) return;
+          send({ type: "torrent_add", url: v });
+          magInp.value = "";
+        };
+        addBtn.addEventListener("click", submitTorrent);
+        magInp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") submitTorrent();
+        });
+        addBar.appendChild(magInp);
+        addBar.appendChild(addBtn);
+        panelEl.appendChild(addBar);
+
         const list = document.createElement("div");
         list.className = "list";
         if (!state.downloads.length) {
-          list.innerHTML = `<div class="empty">No downloads in this session.</div>`;
+          list.innerHTML = `<div class="empty">No downloads or torrents yet.</div>`;
         } else {
           state.downloads.forEach((d) => {
             const card = document.createElement("div");
             card.className = "card";
-            card.style.cursor = "pointer";
+            card.style.cssText = "display:flex;flex-direction:column;gap:5px;";
+
             const t = document.createElement("div");
             t.className = "item-title";
             t.style.paddingRight = "0";
-            t.textContent = d.filename;
+            t.textContent = (d.isTorrent ? "🧲 " : "") + d.filename;
+
+            const pct = d.totalBytes > 0 ? Math.min(100, Math.round((d.receivedBytes / d.totalBytes) * 100)) : 0;
+            if (d.totalBytes > 0 && d.status !== "Complete") {
+              const bar = document.createElement("div");
+              bar.style.cssText = "height:3px;width:100%;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden;";
+              const fill = document.createElement("div");
+              fill.style.cssText = `height:100%;width:${pct}%;background:#cbd5e1;transition:width 180ms ease;`;
+              bar.appendChild(fill);
+              card.appendChild(t);
+              card.appendChild(bar);
+            } else {
+              card.appendChild(t);
+            }
+
+            const parts = [formatBytes(d.receivedBytes) + (d.totalBytes > 0 ? ` / ${formatBytes(d.totalBytes)}` : "")];
+            const spd = formatSpeed(d.speedBps);
+            if (spd) parts.push(spd);
+            if (d.isTorrent && d.peers > 0) parts.push(`${d.peers} peers`);
+            parts.push(d.status);
             const sub = document.createElement("div");
             sub.className = "item-sub";
-            sub.textContent = `${formatBytes(d.receivedBytes)} · ${d.status}`;
-            card.appendChild(t);
+            sub.textContent = parts.join(" · ");
             card.appendChild(sub);
-            card.addEventListener("click", () => {
-              if (d.path) send({ type: "sidebar_reveal_download", path: d.path });
-            });
+
+            const btns = document.createElement("div");
+            btns.style.cssText = "display:flex;gap:5px;flex-wrap:wrap;margin-top:2px;";
+            const mkBtn = (label, fn) => {
+              const b = document.createElement("button");
+              b.className = "btn btn-ghost";
+              b.style.cssText = "height:22px;padding:0 7px;font-size:11px;";
+              b.textContent = label;
+              b.addEventListener("click", (e) => { e.stopPropagation(); fn(); });
+              return b;
+            };
+            if (d.canPause) {
+              btns.appendChild(mkBtn("Pause", () => {
+                if (d.isTorrent) send({ type: "torrent_pause", torrentId: d.torrentId });
+                else send({ type: "dl_pause", dlId: d.id });
+              }));
+            }
+            if (d.canResume) {
+              btns.appendChild(mkBtn(d.status === "Complete" && d.isTorrent ? "Seed" : "Resume", () => {
+                if (d.isTorrent) send({ type: "torrent_resume", torrentId: d.torrentId });
+                else send({ type: "dl_resume", dlId: d.id });
+              }));
+            }
+            if (!d.isTorrent && d.status === "Complete" && d.path) {
+              btns.appendChild(mkBtn("Open", () => send({ type: "dl_open_file", path: d.path })));
+            }
+            if (d.path) {
+              btns.appendChild(mkBtn("Folder", () => send({ type: "sidebar_reveal_download", path: d.path })));
+            }
+            btns.appendChild(mkBtn(d.isTorrent ? "Remove" : "Cancel", () => {
+              if (d.isTorrent) send({ type: "torrent_remove", torrentId: d.torrentId, deleteFiles: false });
+              else send({ type: "dl_cancel", dlId: d.id });
+            }));
+            card.appendChild(btns);
             list.appendChild(card);
           });
         }
@@ -566,7 +646,7 @@
 
       function renderVault() {
         if (!state.vaultUnlocked) {
-          panelEl.appendChild(makeHeader("Local Vault", "Locked"));
+          panelEl.appendChild(makeHeader("Passwords", "Locked"));
           const body = document.createElement("div");
           body.className = "vault-locked";
           body.innerHTML = `
@@ -576,8 +656,8 @@
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
               </svg>
             </div>
-            <div style="font-size:12.5px;font-weight:600;color:#f8fafc;">AES-256-GCM · DPAPI</div>
-            <div style="font-size:11.5px;color:#8f98a8;line-height:1.45;">Zero cloud sync. Verify with Windows Hello to unlock local logins.</div>
+            <div style="font-size:12.5px;font-weight:600;color:#f8fafc;">Vault Locked</div>
+            <div style="font-size:11.5px;color:#8f98a8;line-height:1.45;">Verify with Windows Hello to view saved logins.</div>
           `;
           const unlockBtn = document.createElement("button");
           unlockBtn.className = "mini-btn primary";
@@ -590,7 +670,7 @@
           return;
         }
 
-        const head = makeHeader("Local Vault", "Lock", () => {
+        const head = makeHeader("Passwords", "Lock", () => {
           addVaultOpen = false;
           send({ type: "vault_lock" });
         });
@@ -740,7 +820,7 @@
           const bodyInp = document.createElement("textarea");
           bodyInp.style.cssText = "flex:1;min-height:120px;resize:none;padding:8px 9px;border-radius:4px;border:1px solid rgba(255,255,255,0.09);background:#101217;color:#f1f5f9;font-family:inherit;font-size:12px;line-height:1.5;outline:none;user-select:text;";
           bodyInp.value = note.body || "";
-          bodyInp.placeholder = "Type notes here… (auto-saved locally)";
+          bodyInp.placeholder = "Write a note…";
 
           const scheduleSave = () => {
             if (noteSaveTimer) clearTimeout(noteSaveTimer);
