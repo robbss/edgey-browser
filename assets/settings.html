@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Edgey Settings</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 100ms;
+      --dur-med: 145ms;
+    }
+    html.motion-reduced {
+      --dur-fast: 60ms;
+      --dur-med: 85ms;
+    }
+    html.motion-off *,
+    html.motion-off *::before,
+    html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0ms !important;
+        animation-duration: 0ms !important;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      color-scheme: dark;
+      background: #0c0e13;
+      color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .layout {
+      display: flex;
+      min-height: 100%;
+    }
+    nav {
+      position: relative;
+      width: 220px;
+      flex-shrink: 0;
+      padding: 24px 12px;
+      background: #101217;
+      border-right: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav-indicator {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      top: 0;
+      height: 34px;
+      border-radius: 5px;
+      background: #161922;
+      pointer-events: none;
+      z-index: 0;
+      transition: transform var(--dur-med) var(--ease-out);
+    }
+    .brand {
+      position: relative;
+      z-index: 1;
+      font-size: 15px;
+      font-weight: 600;
+      color: #f8fafc;
+      padding: 0 10px 14px;
+      margin-bottom: 6px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-item {
+      position: relative;
+      z-index: 1;
+      height: 34px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: #8f98a8;
+      font-family: inherit;
+      font-size: 13px;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    }
+    .nav-item:hover { background: rgba(255, 255, 255, 0.05); color: #e2e8f0; }
+    .nav-item.active { background: transparent; color: #f8fafc; font-weight: 500; }
+
+    main {
+      flex: 1;
+      padding: 32px 40px;
+      max-width: 820px;
+    }
+    .section { display: none; flex-direction: column; gap: 18px; }
+    .section.active { display: flex; animation: sectionIn var(--dur-med) var(--ease-out); }
+    @keyframes sectionIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: none; }
+    }
+    h2 { font-size: 18px; font-weight: 600; color: #f8fafc; }
+    .sub { font-size: 12.5px; color: #8f98a8; margin-top: -12px; }
+
+    .card {
+      padding: 16px 18px;
+      border-radius: 6px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .label { font-size: 13px; font-weight: 500; color: #f1f5f9; }
+    .hint { font-size: 12px; color: #8f98a8; }
+
+    input[type="text"], input[type="number"], select, textarea {
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: #101217;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    textarea {
+      height: 84px;
+      padding: 8px 10px;
+      resize: vertical;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 12px;
+    }
+    input:focus, select:focus, textarea:focus { border-color: #cbd5e1; }
+    input[type="checkbox"] { width: 16px; height: 16px; accent-color: #cbd5e1; cursor: pointer; }
+
+    .btn {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 4px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .btn:active { transform: scale(0.96); }
+    .btn-primary { border: 0; background: #e2e8f0; color: #090a0d; }
+    .btn-primary:hover { background: #f8fafc; }
+    .btn-ghost { border: 1px solid rgba(255, 255, 255, 0.14); background: transparent; color: #cbd5e1; }
+    .btn-ghost:hover { background: rgba(255, 255, 255, 0.06); color: #f8fafc; }
+    .btn-sm { height: 26px; padding: 0 9px; font-size: 12px; }
+
+    .pill-list { display: flex; flex-direction: column; gap: 6px; }
+    .pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 4px;
+      background: #101217;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      font-size: 12.5px;
+    }
+    .mono { font-family: "Cascadia Mono", Consolas, monospace; }
+    .inline-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .status-msg { font-size: 12px; color: #cbd5e1; min-height: 16px; }
+    .status-msg.status-flash { animation: statusIn var(--dur-med) var(--ease-out); }
+    @keyframes statusIn {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: none; }
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; color: #8f98a8; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+    td { padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+    .ctx-tabs { display: flex; gap: 6px; }
+    .ctx-tab { height: 28px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 4px; background: transparent; color: #8f98a8; cursor: pointer; font-size: 12px; }
+    .ctx-tab.active { background: #e2e8f0; color: #090a0d; border-color: #e2e8f0; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <nav id="settingsNav">
+      <div class="nav-indicator" id="navIndicator"></div>
+      <div class="brand">Edgey Settings</div>
+      <button class="nav-item active" data-sec="privacy">Privacy &amp; Network</button>
+      <button class="nav-item" data-sec="gestures">Opera Gestures</button>
+      <button class="nav-item" data-sec="keywords">Search Keywords</button>
+      <button class="nav-item" data-sec="hibernation">Hibernation &amp; Vault</button>
+      <button class="nav-item" data-sec="adblock">Adblock &amp; Filters</button>
+      <button class="nav-item" data-sec="sites">Sites &amp; CSS</button>
+      <button class="nav-item" data-sec="import">Import Data</button>
+      <button class="nav-item" data-sec="updates">Updates</button>
+    </nav>
+
+    <main>
+      <!-- Privacy & Network -->
+      <section class="section active" id="sec-privacy">
+        <h2>Privacy &amp; Network</h2>
+        <p class="sub">Local-first defaults. Zero telemetry.</p>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">HTTPS-Only Mode</div>
+              <div class="hint">Automatically upgrade public HTTP sites to HTTPS (skips localhost &amp; LAN).</div>
+            </div>
+            <input type="checkbox" id="httpsOnly" />
+          </div>
+          <div class="row">
+            <div>
+              <div class="label">Strip Tracking Parameters</div>
+              <div class="hint">Remove utm_*, fbclid, gclid, si, and similar tracking tags on navigation and copied URLs.</div>
+            </div>
+            <input type="checkbox" id="stripTracking" />
+          </div>
+          <div class="row">
+            <div>
+              <div class="label">DNS-over-HTTPS (DoH)</div>
+              <div class="hint">Restart Edgey after changing the DoH provider.</div>
+            </div>
+            <select id="dohPreset">
+              <option value="system">System Default</option>
+              <option value="cloudflare">Cloudflare</option>
+              <option value="quad9">Quad9</option>
+              <option value="mullvad">Mullvad</option>
+              <option value="custom">Custom URL</option>
+            </select>
+          </div>
+          <div class="inline-form" id="customDohWrap" style="display:none;">
+            <input type="text" id="dohCustomUrl" style="flex:1;" placeholder="https://dns.example/dns-query" />
+          </div>
+          <div class="row">
+            <span class="status-msg" id="privacyStatus"></span>
+            <button class="btn btn-primary" id="savePrivacyBtn">Save Privacy Settings</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="label">HTTPS-Only Exceptions</div>
+          <div class="pill-list" id="httpsExceptionsList"></div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">UI &amp; Motion</div>
+              <div class="hint">Snappy machined transitions across tabs, overlays, sidebar, and Speed Dial.</div>
+            </div>
+            <select id="motionMode">
+              <option value="full">Full (Snappy)</option>
+              <option value="reduced">Reduced</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <!-- Opera Mouse Gestures -->
+      <section class="section" id="sec-gestures">
+        <h2>Opera Mouse Gestures</h2>
+        <p class="sub">Invisible muscle-memory right-drag gestures. Changes apply immediately.</p>
+        <div class="card">
+          <div class="row">
+            <div class="ctx-tabs" id="ctxTabs">
+              <button class="ctx-tab active" data-ctx="page">Page</button>
+              <button class="ctx-tab" data-ctx="link">Link</button>
+              <button class="ctx-tab" data-ctx="text">Selected Text</button>
+              <button class="ctx-tab" data-ctx="image">Image</button>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="resetGesturesBtn">Reset to Opera Defaults</button>
+          </div>
+
+          <table>
+            <thead><tr><th>Stroke</th><th>Action</th><th style="width:70px;"></th></tr></thead>
+            <tbody id="gesturesBody"></tbody>
+          </table>
+
+          <div class="inline-form">
+            <input type="text" id="newStroke" placeholder="Stroke (e.g. UD or Shift+D)" style="width:170px;" />
+            <select id="newAction" style="flex:1;"></select>
+            <button class="btn btn-primary btn-sm" id="addGestureBtn">Add / Update</button>
+          </div>
+          <div class="status-msg" id="gesturesStatus"></div>
+        </div>
+      </section>
+
+      <!-- Search Keywords -->
+      <section class="section" id="sec-keywords">
+        <h2>Search Keywords</h2>
+        <p class="sub">Default search engine is Google. Type a keyword + space in the omnibox.</p>
+        <div class="card">
+          <table>
+            <thead><tr><th>Keyword</th><th>Name</th><th>URL Template</th><th style="width:70px;"></th></tr></thead>
+            <tbody id="keywordsBody"></tbody>
+          </table>
+          <div class="inline-form">
+            <input type="text" id="kwKey" placeholder="Key (e.g. cr)" style="width:90px;" />
+            <input type="text" id="kwName" placeholder="Name (e.g. crates.io)" style="width:140px;" />
+            <input type="text" id="kwTpl" placeholder="https://crates.io/search?q={query}" style="flex:1;" />
+            <button class="btn btn-primary btn-sm" id="addKwBtn">Save</button>
+          </div>
+          <div class="status-msg" id="kwStatus"></div>
+        </div>
+      </section>
+
+      <!-- Hibernation & Vault -->
+      <section class="section" id="sec-hibernation">
+        <h2>Hibernation &amp; Vault</h2>
+        <p class="sub">Control RAM savings and local DPAPI + Windows Hello vault locking.</p>
+        <div class="card">
+          <div class="row">
+            <div><div class="label">Stage 1 Soft Sleep (minutes)</div><div class="hint">TrySuspend inactive tabs (0 disables).</div></div>
+            <input type="number" id="softMin" min="0" max="1440" style="width:90px;" />
+          </div>
+          <div class="row">
+            <div><div class="label">Stage 2 Deep Discard (minutes)</div><div class="hint">Release 100% of renderer RAM (0 disables).</div></div>
+            <input type="number" id="deepMin" min="0" max="1440" style="width:90px;" />
+          </div>
+          <div class="row">
+            <div><div class="label">Require Windows Hello to unlock Vault</div><div class="hint">Falls back to OS-bound DPAPI if unavailable.</div></div>
+            <input type="checkbox" id="requireHello" />
+          </div>
+          <div class="row">
+            <div><div class="label">Vault Auto-Lock (minutes)</div><div class="hint">Clear unlocked key from memory when idle (0 disables).</div></div>
+            <input type="number" id="autoLockMin" min="0" max="1440" style="width:90px;" />
+          </div>
+          <div class="row">
+            <span class="status-msg" id="hibStatus"></span>
+            <button class="btn btn-primary" id="saveHibBtn">Save Settings</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Adblock & Filter Lists -->
+      <section class="section" id="sec-adblock">
+        <h2>Adblock &amp; Filter Lists</h2>
+        <p class="sub">Powered by Brave's native <span class="mono">adblock-rust</span> engine with binary cache (<span class="mono">engine.dat</span>).</p>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Filter Lists</div>
+              <div class="hint" id="cacheStatus">Checking cache status…</div>
+            </div>
+            <button class="btn btn-primary" id="updateFiltersBtn">Download / Update EasyList &amp; EasyPrivacy</button>
+          </div>
+          <div class="pill-list" id="filterFilesList"></div>
+          <div class="status-msg" id="adblockStatus"></div>
+        </div>
+        <div class="card">
+          <div class="label">Paused Hosts</div>
+          <div class="pill-list" id="pausedHostsList"></div>
+        </div>
+        <div class="card">
+          <div class="label">Element Zapper Rules</div>
+          <div class="hint">Custom CSS hide rules created via Element Zapper (Ctrl+K or right-click Shield).</div>
+          <div class="pill-list" id="zapperRulesList"></div>
+        </div>
+      </section>
+
+      <!-- Sites & Custom CSS -->
+      <section class="section" id="sec-sites">
+        <h2>Sites &amp; Custom CSS</h2>
+        <p class="sub">Per-domain remembered zoom levels and custom User-CSS overrides.</p>
+        <div class="card">
+          <div class="label">Add / Edit Site User-CSS</div>
+          <div class="inline-form">
+            <input type="text" id="siteCssHost" placeholder="example.com" style="flex:1;" />
+          </div>
+          <textarea id="siteCssBody" placeholder="/* Custom CSS injected on this host */&#10;body { max-width: 960px !important; margin: 0 auto !important; }"></textarea>
+          <div class="row">
+            <span class="status-msg" id="siteCssStatus"></span>
+            <button class="btn btn-primary" id="saveSiteCssBtn">Save Site CSS</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="label">Saved Site Preferences</div>
+          <div class="pill-list" id="sitePrefsList"></div>
+        </div>
+      </section>
+
+      <!-- Import Data -->
+      <section class="section" id="sec-import">
+        <h2>Import Data</h2>
+        <p class="sub">Bring over bookmarks and passwords from Opera, Chrome, or Edge.</p>
+        <div class="card">
+          <div class="label">Import Bookmarks</div>
+          <div class="hint">Auto-detected installed browsers on this PC:</div>
+          <div class="pill-list" id="browsersList"></div>
+          <div class="status-msg" id="importBmStatus"></div>
+        </div>
+        <div class="card">
+          <div class="label">Import Passwords from CSV</div>
+          <div class="hint">Export passwords from Opera / Chrome / Edge Settings as CSV, then paste below (encrypted into local DPAPI + AES-256-GCM vault).</div>
+          <textarea id="csvInput" placeholder="name,url,username,password&#10;GitHub,https://github.com,you,secret"></textarea>
+          <div class="row">
+            <span class="status-msg" id="importPwStatus"></span>
+            <button class="btn btn-primary" id="importCsvBtn">Import Passwords to Vault</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Windows Default Browser</div>
+              <div class="hint">Per-user HKCU registration (no Admin/UAC needed). Opens Windows Default Apps to Edgey.</div>
+            </div>
+            <button class="btn btn-primary" id="defaultBrowserBtn">Register &amp; Open Default Apps</button>
+          </div>
+          <div class="status-msg" id="defaultBrowserStatus"></div>
+        </div>
+      </section>
+
+      <!-- Updates -->
+      <section class="section" id="sec-updates">
+        <h2>Updates</h2>
+        <p class="sub">OTA delta updates delivered via Velopack &amp; GitHub Releases.</p>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Edgey <span class="mono" id="aboutVersion">v1.0.0</span></div>
+              <div class="hint" id="updateRepoHint">https://github.com/robbss/edgey-browser</div>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-ghost" id="checkUpdatesBtn">Check for Updates</button>
+              <button class="btn btn-primary" id="applyUpdateBtn" style="display:none;">Update &amp; Restart</button>
+            </div>
+          </div>
+          <div class="status-msg" id="updateStatusText"></div>
+          <div class="hint" id="updateNotes" style="display:none; white-space:pre-wrap; margin-top:6px;"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const ACTIONS = [
+        ["go_back", "Go Back"],
+        ["go_forward", "Go Forward"],
+        ["reload", "Reload"],
+        ["stop", "Stop"],
+        ["new_tab", "New Tab"],
+        ["close_tab", "Close Tab"],
+        ["minimize_window", "Minimize Window"],
+        ["open_link_tab", "Open Link (Foreground Tab)"],
+        ["open_link_bg_tab", "Open Link (Background Tab)"],
+        ["open_link_new_window", "Open Link (New Window)"],
+        ["search_text_tab", "Search Google (Foreground Tab)"],
+        ["search_text_bg_tab", "Search Google (Background Tab)"],
+        ["open_image_tab", "Open Image (Foreground Tab)"],
+        ["open_image_bg_tab", "Open Image (Background Tab)"],
+        ["reopen_closed_tab", "Reopen Closed Tab"],
+        ["prev_tab", "Previous Tab"],
+        ["next_tab", "Next Tab"],
+        ["duplicate_tab", "Duplicate Tab"],
+        ["copy_link", "Copy Link Address"],
+        ["copy_text", "Copy Selected Text"],
+        ["clip_to_scratchpad", "Clip Selection to Scratchpad"],
+      ];
+      const actionLabel = (id) => (ACTIONS.find((a) => a[0] === id) || [id, id])[1];
+
+      let data = null;
+      let activeCtx = "page";
+
+      const actionSel = document.getElementById("newAction");
+      ACTIONS.forEach(([val, lbl]) => {
+        const opt = document.createElement("option");
+        opt.value = val; opt.textContent = lbl;
+        actionSel.appendChild(opt);
+      });
+
+      function send(msg) {
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage(JSON.stringify(msg));
+          }
+        } catch (_) {}
+      }
+
+      const navIndicator = document.getElementById("navIndicator");
+      function applyMotionMode(m) {
+        document.documentElement.classList.toggle("motion-reduced", m === "reduced");
+        document.documentElement.classList.toggle("motion-off", m === "off");
+      }
+      function positionNavIndicator(instant) {
+        const active = document.querySelector(".nav-item.active");
+        if (!active || !navIndicator) return;
+        if (instant) navIndicator.style.transition = "none";
+        navIndicator.style.transform = `translateY(${active.offsetTop}px)`;
+        if (instant) {
+          navIndicator.offsetHeight;
+          navIndicator.style.transition = "";
+        }
+      }
+      function setStatus(id, text) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = text;
+        el.classList.remove("status-flash");
+        void el.offsetWidth;
+        el.classList.add("status-flash");
+      }
+
+      document.querySelectorAll(".nav-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+          document.querySelectorAll(".section").forEach((s) => s.classList.remove("active"));
+          btn.classList.add("active");
+          document.getElementById("sec-" + btn.dataset.sec).classList.add("active");
+          positionNavIndicator(false);
+        });
+      });
+      positionNavIndicator(true);
+
+      document.getElementById("dohPreset").addEventListener("change", (e) => {
+        document.getElementById("customDohWrap").style.display = e.target.value === "custom" ? "flex" : "none";
+      });
+
+      document.querySelectorAll("#ctxTabs .ctx-tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          activeCtx = btn.dataset.ctx;
+          document.querySelectorAll("#ctxTabs .ctx-tab").forEach((b) => b.classList.toggle("active", b === btn));
+          renderGestures();
+        });
+      });
+
+      function renderGestures() {
+        const body = document.getElementById("gesturesBody");
+        body.innerHTML = "";
+        if (!data || !data.gestures) return;
+        const map = data.gestures[activeCtx] || {};
+        const entries = Object.entries(map).sort((a, b) => a[0].localeCompare(b[0]));
+        if (!entries.length) {
+          body.innerHTML = `<tr><td colspan="3" class="hint">No custom mappings (falls back to Page).</td></tr>`;
+          return;
+        }
+        entries.forEach(([stroke, action]) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td class="mono">${stroke}</td><td>${actionLabel(action)}</td><td></td>`;
+          const del = document.createElement("button");
+          del.className = "btn btn-ghost btn-sm";
+          del.textContent = "Remove";
+          del.addEventListener("click", () => {
+            delete data.gestures[activeCtx][stroke];
+            send({ type: "settings_save_gestures", gestures: data.gestures });
+          });
+          tr.lastChild.appendChild(del);
+          body.appendChild(tr);
+        });
+      }
+
+      function renderAll(s) {
+        data = s;
+        applyMotionMode(s.config.motion_mode || "full");
+        // Privacy
+        document.getElementById("httpsOnly").checked = !!s.config.https_only;
+        document.getElementById("stripTracking").checked = s.config.strip_tracking_params !== false;
+        document.getElementById("dohPreset").value = s.config.doh_preset || "system";
+        document.getElementById("dohCustomUrl").value = s.config.doh_custom_url || "";
+        document.getElementById("motionMode").value = s.config.motion_mode || "full";
+        document.getElementById("customDohWrap").style.display = s.config.doh_preset === "custom" ? "flex" : "none";
+
+        // Updates
+        if (s.repo_url) {
+          document.getElementById("updateRepoHint").textContent = s.repo_url;
+        }
+        const upd = s.update_status || { state: "idle", current: "1.0.0" };
+        document.getElementById("aboutVersion").textContent = `v${upd.current || "1.0.0"}`;
+        const updText = document.getElementById("updateStatusText");
+        const updNotes = document.getElementById("updateNotes");
+        const applyBtn = document.getElementById("applyUpdateBtn");
+        const checkBtn = document.getElementById("checkUpdatesBtn");
+        applyBtn.style.display = "none";
+        updNotes.style.display = "none";
+        checkBtn.disabled = false;
+        if (upd.state === "checking") {
+          updText.textContent = "Checking GitHub Releases for updates…";
+          checkBtn.disabled = true;
+        } else if (upd.state === "up_to_date") {
+          updText.textContent = "You're on the latest version of Edgey.";
+        } else if (upd.state === "not_installed") {
+          updText.textContent = "Running a local/portable build — install Edgey Setup.exe to enable OTA updates.";
+        } else if (upd.state === "downloading") {
+          updText.textContent = `Downloading Edgey v${upd.version} (${upd.progress || 0}%)…`;
+          checkBtn.disabled = true;
+        } else if (upd.state === "ready_to_restart") {
+          updText.textContent = `Edgey v${upd.version} is downloaded and ready. Restarting preserves all windows & tabs.`;
+          applyBtn.style.display = "";
+          if (upd.notes) {
+            updNotes.textContent = upd.notes;
+            updNotes.style.display = "block";
+          }
+        } else if (upd.state === "error") {
+          updText.textContent = `Update check error: ${upd.message || "Unknown error"}`;
+        } else {
+          updText.textContent = "Checks automatically in the background on startup.";
+        }
+
+        const exc = document.getElementById("httpsExceptionsList");
+        exc.innerHTML = "";
+        if (!s.config.https_exceptions || !s.config.https_exceptions.length) {
+          exc.innerHTML = `<div class="hint">No HTTP exceptions added.</div>`;
+        } else {
+          s.config.https_exceptions.forEach((h) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            p.innerHTML = `<span class="mono">${h}</span>`;
+            const rm = document.createElement("button");
+            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
+            rm.addEventListener("click", () => send({ type: "settings_remove_https_exception", host: h }));
+            p.appendChild(rm); exc.appendChild(p);
+          });
+        }
+
+        // Gestures
+        renderGestures();
+
+        // Keywords
+        const kb = document.getElementById("keywordsBody");
+        kb.innerHTML = "";
+        (s.keywords || []).forEach((k) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `<td class="mono">${k.keyword}</td><td>${k.name}</td><td class="mono" style="color:#9aa3b2;">${k.url_template}</td><td></td>`;
+          const del = document.createElement("button");
+          del.className = "btn btn-ghost btn-sm"; del.textContent = "Delete";
+          del.addEventListener("click", () => send({ type: "settings_delete_keyword", keyword: k.keyword }));
+          tr.lastChild.appendChild(del); kb.appendChild(tr);
+        });
+
+        // Hibernation & Vault
+        document.getElementById("softMin").value = s.config.hibernation_soft_minutes;
+        document.getElementById("deepMin").value = s.config.hibernation_deep_minutes;
+        document.getElementById("requireHello").checked = !!s.config.vault_require_windows_hello;
+        document.getElementById("autoLockMin").value = s.config.vault_auto_lock_minutes;
+
+        // Adblock
+        document.getElementById("cacheStatus").textContent = s.adblockFromCache
+          ? "Engine loaded instantaneously from binary cache (engine.dat)."
+          : "Engine compiled from filter lists and cached to engine.dat.";
+        const ff = document.getElementById("filterFilesList");
+        ff.innerHTML = `<div class="pill"><span>Built-in Starter Rules</span><span class="mono hint">embedded</span></div>`;
+        (s.filterFiles || []).forEach(([name, bytes]) => {
+          const p = document.createElement("div");
+          p.className = "pill";
+          p.innerHTML = `<span class="mono">${name}</span><span class="mono hint">${(bytes / 1024).toFixed(1)} KB</span>`;
+          ff.appendChild(p);
+        });
+        const ph = document.getElementById("pausedHostsList");
+        ph.innerHTML = "";
+        if (!s.pausedHosts || !s.pausedHosts.length) {
+          ph.innerHTML = `<div class="hint">Shield is active on all sites.</div>`;
+        } else {
+          s.pausedHosts.forEach((h) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            p.innerHTML = `<span class="mono">${h}</span>`;
+            const rm = document.createElement("button");
+            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Resume";
+            rm.addEventListener("click", () => send({ type: "settings_resume_host", host: h }));
+            p.appendChild(rm); ph.appendChild(p);
+          });
+        }
+
+        // Zapper rules
+        const zr = document.getElementById("zapperRulesList");
+        zr.innerHTML = "";
+        if (!s.zapperRules || !s.zapperRules.length) {
+          zr.innerHTML = `<div class="hint">No custom element zapper rules yet.</div>`;
+        } else {
+          s.zapperRules.forEach((rule) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const sp = document.createElement("span");
+            sp.className = "mono";
+            sp.textContent = rule;
+            const rm = document.createElement("button");
+            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
+            rm.addEventListener("click", () => send({ type: "settings_remove_zapper_rule", rule }));
+            p.appendChild(sp); p.appendChild(rm); zr.appendChild(p);
+          });
+        }
+
+        // Sites & CSS
+        const spList = document.getElementById("sitePrefsList");
+        spList.innerHTML = "";
+        if (!s.sitePrefs || !s.sitePrefs.length) {
+          spList.innerHTML = `<div class="hint">No per-site zoom or CSS overrides saved yet.</div>`;
+        } else {
+          s.sitePrefs.forEach((sp) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const info = document.createElement("div");
+            const lbl = document.createElement("div");
+            lbl.className = "label mono";
+            lbl.textContent = sp.host;
+            const hint = document.createElement("div");
+            hint.className = "hint";
+            hint.textContent = `Zoom: ${Math.round((sp.zoom_factor || 1) * 100)}%` + (sp.custom_css ? ` · Custom CSS (${sp.custom_css.length} chars)` : "");
+            info.appendChild(lbl); info.appendChild(hint);
+            const btns = document.createElement("div");
+            btns.style.cssText = "display:flex;gap:6px;";
+            const editBtn = document.createElement("button");
+            editBtn.className = "btn btn-ghost btn-sm"; editBtn.textContent = "Edit CSS";
+            editBtn.addEventListener("click", () => {
+              document.getElementById("siteCssHost").value = sp.host;
+              document.getElementById("siteCssBody").value = sp.custom_css || "";
+              document.getElementById("siteCssBody").focus();
+            });
+            const rst = document.createElement("button");
+            rst.className = "btn btn-ghost btn-sm"; rst.textContent = "Reset";
+            rst.addEventListener("click", () => send({ type: "settings_reset_site_pref", host: sp.host }));
+            btns.appendChild(editBtn); btns.appendChild(rst);
+            p.appendChild(info); p.appendChild(btns); spList.appendChild(p);
+          });
+        }
+
+        // Detected browsers
+        const bl = document.getElementById("browsersList");
+        bl.innerHTML = "";
+        if (!s.detectedBrowsers || !s.detectedBrowsers.length) {
+          bl.innerHTML = `<div class="hint">No Opera, Chrome, or Edge bookmark files detected on this PC.</div>`;
+        } else {
+          s.detectedBrowsers.forEach((b) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            p.innerHTML = `<div><div class="label">${b.name}</div><div class="hint mono">${b.bookmarks_path}</div></div>`;
+            const btn = document.createElement("button");
+            btn.className = "btn btn-primary btn-sm"; btn.textContent = "Import Bookmarks";
+            btn.addEventListener("click", () => {
+              document.getElementById("importBmStatus").textContent = `Importing from ${b.name}…`;
+              send({ type: "settings_import_bookmarks", browserId: b.id });
+            });
+            p.appendChild(btn); bl.appendChild(p);
+          });
+        }
+      }
+
+      function saveConfigPayload() {
+        return {
+          type: "settings_save_config",
+          httpsOnly: document.getElementById("httpsOnly").checked,
+          dohPreset: document.getElementById("dohPreset").value,
+          dohCustomUrl: document.getElementById("dohCustomUrl").value.trim(),
+          softMin: parseInt(document.getElementById("softMin").value || "15", 10),
+          deepMin: parseInt(document.getElementById("deepMin").value || "60", 10),
+          requireHello: document.getElementById("requireHello").checked,
+          autoLockMin: parseInt(document.getElementById("autoLockMin").value || "15", 10),
+          motionMode: document.getElementById("motionMode").value,
+          stripTrackingParams: document.getElementById("stripTracking").checked,
+        };
+      }
+
+      document.getElementById("motionMode").addEventListener("change", () => {
+        applyMotionMode(document.getElementById("motionMode").value);
+        send(saveConfigPayload());
+        setStatus("privacyStatus", "Motion updated.");
+      });
+
+      document.getElementById("savePrivacyBtn").addEventListener("click", () => {
+        send(saveConfigPayload());
+        setStatus("privacyStatus", "Saved.");
+      });
+
+      document.getElementById("saveHibBtn").addEventListener("click", () => {
+        send(saveConfigPayload());
+        setStatus("hibStatus", "Saved.");
+      });
+
+      document.getElementById("addGestureBtn").addEventListener("click", () => {
+        const stroke = document.getElementById("newStroke").value.trim();
+        if (!stroke || !data) return;
+        data.gestures[activeCtx] = data.gestures[activeCtx] || {};
+        data.gestures[activeCtx][stroke] = actionSel.value;
+        document.getElementById("newStroke").value = "";
+        send({ type: "settings_save_gestures", gestures: data.gestures });
+        document.getElementById("gesturesStatus").textContent = "Applied live.";
+      });
+
+      document.getElementById("resetGesturesBtn").addEventListener("click", () => {
+        send({ type: "settings_reset_gestures" });
+        document.getElementById("gesturesStatus").textContent = "Reset to latest Opera defaults.";
+      });
+
+      document.getElementById("addKwBtn").addEventListener("click", () => {
+        const keyword = document.getElementById("kwKey").value.trim();
+        const name = document.getElementById("kwName").value.trim();
+        const tpl = document.getElementById("kwTpl").value.trim();
+        if (!keyword || !name || !tpl.includes("{query}")) {
+          document.getElementById("kwStatus").textContent = "Template must include {query}.";
+          return;
+        }
+        send({ type: "settings_upsert_keyword", keyword, name, urlTemplate: tpl });
+        document.getElementById("kwKey").value = "";
+        document.getElementById("kwName").value = "";
+        document.getElementById("kwTpl").value = "";
+        document.getElementById("kwStatus").textContent = "Keyword saved.";
+      });
+
+      document.getElementById("updateFiltersBtn").addEventListener("click", () => {
+        document.getElementById("adblockStatus").textContent = "Downloading EasyList & EasyPrivacy…";
+        send({ type: "settings_update_filters" });
+      });
+
+      document.getElementById("importCsvBtn").addEventListener("click", () => {
+        const csv = document.getElementById("csvInput").value;
+        if (!csv.trim()) return;
+        send({ type: "settings_import_csv", csv });
+        document.getElementById("csvInput").value = "";
+      });
+
+      document.getElementById("saveSiteCssBtn").addEventListener("click", () => {
+        const host = document.getElementById("siteCssHost").value.trim().toLowerCase();
+        const css = document.getElementById("siteCssBody").value;
+        if (!host) {
+          setStatus("siteCssStatus", "Enter a hostname (e.g. example.com).");
+          return;
+        }
+        send({ type: "settings_upsert_site_css", host, css });
+        setStatus("siteCssStatus", `Saved User-CSS for ${host}.`);
+      });
+
+      document.getElementById("defaultBrowserBtn").addEventListener("click", () => {
+        send({ type: "register_default_browser" });
+        setStatus("defaultBrowserStatus", "Registered in HKCU. Opening Windows Default Apps…");
+      });
+
+      document.getElementById("checkUpdatesBtn").addEventListener("click", () => {
+        send({ type: "settings_check_updates" });
+      });
+
+      document.getElementById("applyUpdateBtn").addEventListener("click", () => {
+        send({ type: "settings_apply_update" });
+      });
+
+      window.chrome?.webview?.addEventListener("message", (event) => {
+        try {
+          const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+          if (msg.type === "settings_state") renderAll(msg);
+          else if (msg.type === "open_site_css" && msg.host) {
+            document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.sec === "sites"));
+            document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "sec-sites"));
+            positionNavIndicator(false);
+            document.getElementById("siteCssHost").value = msg.host;
+            document.getElementById("siteCssBody").value = msg.css || "";
+            document.getElementById("siteCssBody").focus();
+          } else if (msg.type === "settings_status") {
+            setStatus(msg.target, msg.text);
+          }
+        } catch (_) {}
+      });
+
+      send({ type: "settings_ready" });
+    })();
+  </script>
+</body>
+</html>

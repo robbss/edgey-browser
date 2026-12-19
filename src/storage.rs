@@ -1,0 +1,1905 @@
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_CLOSED_TABS: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visit_count: i64,
+    pub last_visited: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkEntry {
+    pub url: String,
+    pub title: String,
+    pub folder: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedDialTile {
+    pub id: i64,
+    pub title: String,
+    pub url: String,
+    pub badge: String,
+    pub position: i64,
+    pub favicon_data: String,
+    pub folder_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteEntry {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    pub source_url: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SitePref {
+    pub host: String,
+    pub zoom_factor: f64,
+    pub custom_css: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchKeyword {
+    pub keyword: String,
+    pub name: String,
+    pub url_template: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSessionTab {
+    pub url: String,
+    pub title: String,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    pub workspace_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceEntry {
+    pub id: i64,
+    pub name: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRecord {
+    pub id: i64,
+    pub origin: String,
+    pub username: String,
+    pub password_nonce: Vec<u8>,
+    pub password_ct: Vec<u8>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSessionWindow {
+    pub window_id: String,
+    pub active_workspace_id: i64,
+    pub placement: WindowPlacement,
+}
+
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let storage = Self { conn };
+        storage.init()?;
+        Ok(storage)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let storage = Self { conn };
+        storage.init()?;
+        Ok(storage)
+    }
+
+    fn init(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            r#"
+            PRAGMA busy_timeout = 5000;
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                visit_count INTEGER NOT NULL DEFAULT 1,
+                last_visited INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                url,
+                title,
+                content='history',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS history_ai AFTER INSERT ON history BEGIN
+                INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_ad AFTER DELETE ON history BEGIN
+                INSERT INTO history_fts(history_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
+                INSERT INTO history_fts(history_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
+                INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                folder TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
+                url,
+                title,
+                content='bookmarks',
+                content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS bookmarks_ai AFTER INSERT ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+            CREATE TRIGGER IF NOT EXISTS bookmarks_ad AFTER DELETE ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(bookmarks_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
+            END;
+            CREATE TRIGGER IF NOT EXISTS bookmarks_au AFTER UPDATE ON bookmarks BEGIN
+                INSERT INTO bookmarks_fts(bookmarks_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
+                INSERT INTO bookmarks_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TABLE IF NOT EXISTS speed_dial (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                badge TEXT NOT NULL,
+                position INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS search_keywords (
+                keyword TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url_template TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_tabs (
+                position INTEGER PRIMARY KEY,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                is_active INTEGER NOT NULL,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                workspace_id INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS session_windows (
+                window_id TEXT PRIMARY KEY,
+                z_order INTEGER NOT NULL DEFAULT 0,
+                active_workspace_id INTEGER NOT NULL DEFAULT 1,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                maximized INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS window_session_tabs (
+                window_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                is_active INTEGER NOT NULL,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                workspace_id INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (window_id, position)
+            );
+
+            CREATE TABLE IF NOT EXISTS workspaces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source_url TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS site_prefs (
+                host TEXT PRIMARY KEY,
+                zoom_factor REAL NOT NULL DEFAULT 1.0,
+                custom_css TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS host_favicons (
+                host TEXT PRIMARY KEY,
+                data_uri TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS closed_tabs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                closed_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vault_credentials (
+                id INTEGER PRIMARY KEY,
+                origin TEXT NOT NULL,
+                username TEXT NOT NULL,
+                password_nonce BLOB NOT NULL,
+                password_ct BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(origin, username)
+            );
+            "#,
+        )?;
+
+        // Safe migration for existing Milestone 2 databases lacking is_pinned
+        let _ = self.conn.execute(
+            "ALTER TABLE session_tabs ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Safe migration for existing databases lacking workspace_id
+        let _ = self.conn.execute(
+            "ALTER TABLE session_tabs ADD COLUMN workspace_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        // Safe migrations for Speed Dial favicons & folders
+        let _ = self.conn.execute(
+            "ALTER TABLE speed_dial ADD COLUMN favicon_data TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE speed_dial ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
+        self.seed_defaults()?;
+        self.migrate_legacy_session();
+        Ok(())
+    }
+
+    fn migrate_legacy_session(&self) {
+        let win_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_windows", [], |r| r.get(0))
+            .unwrap_or(0);
+        if win_count > 0 {
+            return;
+        }
+        let legacy_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_tabs", [], |r| r.get(0))
+            .unwrap_or(0);
+        if legacy_count <= 0 {
+            return;
+        }
+        let wp = self.load_window_placement().unwrap_or(WindowPlacement {
+            x: 100,
+            y: 100,
+            width: 1280,
+            height: 820,
+            maximized: false,
+        });
+        let active_ws = self.load_active_workspace_id().unwrap_or(1);
+        let now = unix_now();
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO session_windows (window_id, z_order, active_workspace_id, x, y, width, height, maximized, updated_at) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    "w-migrated",
+                    active_ws,
+                    wp.x,
+                    wp.y,
+                    wp.width,
+                    wp.height,
+                    if wp.maximized { 1i64 } else { 0i64 },
+                    now
+                ],
+            );
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO window_session_tabs (window_id, position, url, title, is_active, is_pinned, workspace_id) SELECT 'w-migrated', position, url, title, is_active, is_pinned, workspace_id FROM session_tabs",
+                [],
+            );
+            let _ = tx.commit();
+        }
+    }
+
+    fn seed_defaults(&self) -> rusqlite::Result<()> {
+        if !self.has_meta("speed_dial_seeded") {
+            let defaults = [
+                ("Google", "https://www.google.com", "G"),
+                ("YouTube", "https://www.youtube.com", "YT"),
+                ("GitHub", "https://github.com", "GH"),
+                ("Reddit", "https://www.reddit.com", "R"),
+                ("Hacker News", "https://news.ycombinator.com", "HN"),
+                ("Wikipedia", "https://en.wikipedia.org", "W"),
+                ("crates.io", "https://crates.io", "CR"),
+                ("Rust Docs", "https://doc.rust-lang.org/std/", "RS"),
+            ];
+            for (pos, (title, url, badge)) in defaults.iter().enumerate() {
+                self.conn.execute(
+                    "INSERT INTO speed_dial (title, url, badge, position) VALUES (?1, ?2, ?3, ?4)",
+                    params![title, url, badge, pos as i64],
+                )?;
+            }
+            self.set_meta("speed_dial_seeded", "1")?;
+        }
+
+        if !self.has_meta("keywords_seeded") {
+            let defaults = [
+                ("g", "Google", "https://www.google.com/search?q={query}"),
+                (
+                    "yt",
+                    "YouTube",
+                    "https://www.youtube.com/results?search_query={query}",
+                ),
+                (
+                    "w",
+                    "Wikipedia",
+                    "https://en.wikipedia.org/wiki/Special:Search?search={query}",
+                ),
+                ("gh", "GitHub", "https://github.com/search?q={query}"),
+            ];
+            for (kw, name, tpl) in defaults {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO search_keywords (keyword, name, url_template) VALUES (?1, ?2, ?3)",
+                    params![kw, name, tpl],
+                )?;
+            }
+            self.set_meta("keywords_seeded", "1")?;
+        }
+
+        if !self.has_meta("workspaces_seeded") {
+            self.conn.execute(
+                "INSERT INTO workspaces (name, position) VALUES (?1, ?2)",
+                params!["Main", 0i64],
+            )?;
+            self.set_meta("workspaces_seeded", "1")?;
+        }
+
+        Ok(())
+    }
+
+    fn has_meta(&self, key: &str) -> bool {
+        self.conn
+            .query_row("SELECT 1 FROM meta WHERE key = ?1", params![key], |_| Ok(()))
+            .is_ok()
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .ok()
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: &str) {
+        let _ = self.set_meta(key, value);
+    }
+
+    pub fn load_window_placement(&self) -> Option<WindowPlacement> {
+        let raw = self.get_meta("window_placement")?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_window_placement(&self, wp: &WindowPlacement) {
+        if let Ok(json) = serde_json::to_string(wp) {
+            self.set_meta_value("window_placement", &json);
+        }
+    }
+
+    pub fn upsert_vault_credential(
+        &self,
+        origin: &str,
+        username: &str,
+        nonce: &[u8],
+        ct: &[u8],
+    ) {
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO vault_credentials (origin, username, password_nonce, password_ct, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(origin, username) DO UPDATE SET
+                password_nonce = excluded.password_nonce,
+                password_ct = excluded.password_ct,
+                updated_at = excluded.updated_at
+            "#,
+            params![origin.trim(), username.trim(), nonce, ct, unix_now()],
+        );
+    }
+
+    pub fn list_vault_credentials(&self) -> Vec<VaultRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, origin, username, password_nonce, password_ct, updated_at FROM vault_credentials ORDER BY origin ASC, username ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(VaultRecord {
+                id: r.get(0)?,
+                origin: r.get(1)?,
+                username: r.get(2)?,
+                password_nonce: r.get(3)?,
+                password_ct: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn find_vault_credentials_for_origin(&self, origin: &str) -> Vec<VaultRecord> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, origin, username, password_nonce, password_ct, updated_at FROM vault_credentials WHERE origin = ?1 ORDER BY updated_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![origin.trim()], |r| {
+            Ok(VaultRecord {
+                id: r.get(0)?,
+                origin: r.get(1)?,
+                username: r.get(2)?,
+                password_nonce: r.get(3)?,
+                password_ct: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn find_vault_credentials_for_site(&self, origin: &str) -> Vec<VaultRecord> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for variant in crate::vault::origin_www_variants(origin) {
+            for rec in self.find_vault_credentials_for_origin(&variant) {
+                if seen.insert(rec.id) {
+                    out.push(rec);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn delete_vault_credential(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM vault_credentials WHERE id = ?1", params![id]);
+    }
+
+    pub fn record_visit(&self, url: &str, title: &str) {
+        if !is_trackable_url(url) {
+            return;
+        }
+        let now = unix_now();
+        let clean_title = if title.trim().is_empty() {
+            url.trim()
+        } else {
+            title.trim()
+        };
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO history (url, title, visit_count, last_visited)
+            VALUES (?1, ?2, 1, ?3)
+            ON CONFLICT(url) DO UPDATE SET
+                title = CASE WHEN length(excluded.title) > 0 THEN excluded.title ELSE history.title END,
+                visit_count = history.visit_count + 1,
+                last_visited = excluded.last_visited
+            "#,
+            params![url.trim(), clean_title, now],
+        );
+    }
+
+    pub fn search_history(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
+        let q = query.trim();
+        let fts = build_fts_query(q);
+        if let Some(fts_q) = fts {
+            let sql = r#"
+                SELECT h.url, h.title, h.visit_count, h.last_visited
+                FROM history_fts f
+                JOIN history h ON h.id = f.rowid
+                WHERE history_fts MATCH ?1
+                ORDER BY bm25(history_fts), h.visit_count DESC, h.last_visited DESC
+                LIMIT ?2
+            "#;
+            if let Ok(mut stmt) = self.conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params![fts_q, limit as i64], |r| {
+                    Ok(HistoryEntry {
+                        url: r.get(0)?,
+                        title: r.get(1)?,
+                        visit_count: r.get(2)?,
+                        last_visited: r.get(3)?,
+                    })
+                }) {
+                    return rows.flatten().collect();
+                }
+            }
+            return Vec::new();
+        }
+
+        let sql = r#"
+            SELECT url, title, visit_count, last_visited
+            FROM history
+            ORDER BY last_visited DESC, visit_count DESC
+            LIMIT ?1
+        "#;
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(HistoryEntry {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                visit_count: r.get(2)?,
+                last_visited: r.get(3)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn clear_history(&self) {
+        let _ = self.conn.execute("DELETE FROM history", []);
+    }
+
+    pub fn autocomplete_url_candidates(&self, query: &str, limit: usize) -> Vec<String> {
+        let mut q = query.trim();
+        let lower = q.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+        {
+            q = &q[(q.len() - rest.len())..];
+        }
+        let lower = q.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("www.") {
+            q = &q[(q.len() - rest.len())..];
+        }
+        if q.is_empty() || q.chars().any(char::is_whitespace) || limit == 0 {
+            return Vec::new();
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT url FROM bookmarks WHERE lower(url) LIKE lower(?1) ESCAPE '\\' ORDER BY created_at DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0)) {
+                for url in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT url FROM history WHERE lower(url) LIKE lower(?1) ESCAPE '\\' ORDER BY visit_count DESC, last_visited DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0)) {
+                for url in rows.flatten() {
+                    if seen.insert(url.clone()) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM bookmarks WHERE url = ?1",
+                params![url.trim()],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// Toggles bookmark state for `url`. Returns `true` if now bookmarked, `false` if removed.
+    pub fn toggle_bookmark(&self, url: &str, title: &str) -> bool {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return false;
+        }
+        if self.is_bookmarked(clean_url) {
+            let _ = self
+                .conn
+                .execute("DELETE FROM bookmarks WHERE url = ?1", params![clean_url]);
+            return false;
+        }
+        let clean_title = if title.trim().is_empty() {
+            clean_url
+        } else {
+            title.trim()
+        };
+        let _ = self.conn.execute(
+            "INSERT INTO bookmarks (url, title, folder, created_at) VALUES (?1, ?2, '', ?3)",
+            params![clean_url, clean_title, unix_now()],
+        );
+        true
+    }
+
+    /// Inserts a bookmark if not already present. Returns `true` if newly added.
+    pub fn import_bookmark(&self, url: &str, title: &str) -> bool {
+        let clean_url = url.trim();
+        if clean_url.is_empty() || self.is_bookmarked(clean_url) {
+            return false;
+        }
+        let clean_title = if title.trim().is_empty() {
+            clean_url
+        } else {
+            title.trim()
+        };
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO bookmarks (url, title, folder, created_at) VALUES (?1, ?2, '', ?3)",
+                params![clean_url, clean_title, unix_now()],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn search_bookmarks(&self, query: &str, limit: usize) -> Vec<BookmarkEntry> {
+        let q = query.trim();
+        if let Some(fts_q) = build_fts_query(q) {
+            let sql = r#"
+                SELECT b.url, b.title, b.folder, b.created_at
+                FROM bookmarks_fts f
+                JOIN bookmarks b ON b.id = f.rowid
+                WHERE bookmarks_fts MATCH ?1
+                ORDER BY bm25(bookmarks_fts), b.created_at DESC
+                LIMIT ?2
+            "#;
+            if let Ok(mut stmt) = self.conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params![fts_q, limit as i64], |r| {
+                    Ok(BookmarkEntry {
+                        url: r.get(0)?,
+                        title: r.get(1)?,
+                        folder: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                }) {
+                    return rows.flatten().collect();
+                }
+            }
+            return Vec::new();
+        }
+
+        let sql = r#"
+            SELECT url, title, folder, created_at
+            FROM bookmarks
+            ORDER BY created_at DESC
+            LIMIT ?1
+        "#;
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], |r| {
+            Ok(BookmarkEntry {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                folder: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn list_speed_dial(&self) -> Vec<SpeedDialTile> {
+        let fav_map: std::collections::HashMap<String, String> = self
+            .conn
+            .prepare("SELECT host, data_uri FROM host_favicons")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, title, url, badge, position, favicon_data, folder_name FROM speed_dial ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let url: String = r.get(2)?;
+            let mut fav: String = r.get(5)?;
+            if fav.is_empty() {
+                let host = crate::omnibox::extract_host(&url);
+                let host_no_www = host.strip_prefix("www.").unwrap_or(&host);
+                if let Some(cached) = fav_map.get(&host).or_else(|| fav_map.get(host_no_www)) {
+                    fav = cached.clone();
+                }
+            }
+            Ok(SpeedDialTile {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                url,
+                badge: r.get(3)?,
+                position: r.get(4)?,
+                favicon_data: fav,
+                folder_name: r.get(6)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn add_speed_dial(&self, title: &str, url: &str) -> Vec<SpeedDialTile> {
+        self.add_speed_dial_with_folder(title, url, "")
+    }
+
+    pub fn add_speed_dial_with_folder(
+        &self,
+        title: &str,
+        url: &str,
+        folder_name: &str,
+    ) -> Vec<SpeedDialTile> {
+        let clean_title = title.trim();
+        let clean_url = url.trim();
+        let clean_folder = folder_name.trim();
+        if !clean_url.is_empty() {
+            let final_title = if clean_title.is_empty() {
+                clean_url
+            } else {
+                clean_title
+            };
+            let badge = derive_badge(final_title, clean_url);
+            let next_pos: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1 FROM speed_dial",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let _ = self.conn.execute(
+                "INSERT INTO speed_dial (title, url, badge, position, folder_name) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![final_title, clean_url, badge, next_pos, clean_folder],
+            );
+        }
+        self.list_speed_dial()
+    }
+
+    #[cfg(test)]
+    pub fn update_speed_dial(&self, id: i64, title: &str, url: &str) -> Vec<SpeedDialTile> {
+        self.update_speed_dial_with_folder(id, title, url, None)
+    }
+
+    pub fn update_speed_dial_with_folder(
+        &self,
+        id: i64,
+        title: &str,
+        url: &str,
+        folder_name: Option<&str>,
+    ) -> Vec<SpeedDialTile> {
+        let clean_title = title.trim();
+        let clean_url = url.trim();
+        if !clean_url.is_empty() {
+            let final_title = if clean_title.is_empty() {
+                clean_url
+            } else {
+                clean_title
+            };
+            let badge = derive_badge(final_title, clean_url);
+            if let Some(folder) = folder_name {
+                let _ = self.conn.execute(
+                    "UPDATE speed_dial SET title = ?1, url = ?2, badge = ?3, folder_name = ?4 WHERE id = ?5",
+                    params![final_title, clean_url, badge, folder.trim(), id],
+                );
+            } else {
+                let _ = self.conn.execute(
+                    "UPDATE speed_dial SET title = ?1, url = ?2, badge = ?3 WHERE id = ?4",
+                    params![final_title, clean_url, badge, id],
+                );
+            }
+        }
+        self.list_speed_dial()
+    }
+
+    pub fn reorder_speed_dial(&self, from_id: i64, to_id: i64) -> Vec<SpeedDialTile> {
+        if from_id == to_id {
+            return self.list_speed_dial();
+        }
+        let mut tiles = self.list_speed_dial();
+        let Some(from_idx) = tiles.iter().position(|t| t.id == from_id) else {
+            return tiles;
+        };
+        let Some(to_idx) = tiles.iter().position(|t| t.id == to_id) else {
+            return tiles;
+        };
+        let item = tiles.remove(from_idx);
+        tiles.insert(to_idx, item);
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for (pos, t) in tiles.iter().enumerate() {
+                let _ = tx.execute(
+                    "UPDATE speed_dial SET position = ?1 WHERE id = ?2",
+                    params![pos as i64, t.id],
+                );
+            }
+            let _ = tx.commit();
+        }
+        self.list_speed_dial()
+    }
+
+    pub fn upsert_host_favicon(&self, host: &str, data_uri: &str) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() || !data_uri.starts_with("data:image/") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO host_favicons (host, data_uri, updated_at) VALUES (?1, ?2, ?3)",
+            params![h, data_uri, unix_now()],
+        );
+    }
+
+    pub fn has_host_favicon(&self, host: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        self.conn
+            .query_row("SELECT 1 FROM host_favicons WHERE host = ?1", params![h], |_| Ok(()))
+            .is_ok()
+    }
+
+    pub fn list_notes(&self, query: &str) -> Vec<NoteEntry> {
+        let q = query.trim().to_ascii_lowercase();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, title, body, source_url, updated_at FROM notes ORDER BY updated_at DESC, id DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(NoteEntry {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                body: r.get(2)?,
+                source_url: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter(|n| {
+                    q.is_empty()
+                        || n.title.to_ascii_lowercase().contains(&q)
+                        || n.body.to_ascii_lowercase().contains(&q)
+                        || n.source_url.to_ascii_lowercase().contains(&q)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn create_note(&self, title: &str, body: &str, source_url: &str) -> i64 {
+        let clean_title = if title.trim().is_empty() {
+            "Untitled note"
+        } else {
+            title.trim()
+        };
+        let _ = self.conn.execute(
+            "INSERT INTO notes (title, body, source_url, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![clean_title, body, source_url.trim(), unix_now()],
+        );
+        self.conn.last_insert_rowid()
+    }
+
+    pub fn update_note(&self, id: i64, title: &str, body: &str) {
+        let clean_title = if title.trim().is_empty() {
+            "Untitled note"
+        } else {
+            title.trim()
+        };
+        let _ = self.conn.execute(
+            "UPDATE notes SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4",
+            params![clean_title, body, unix_now(), id],
+        );
+    }
+
+    pub fn delete_note(&self, id: i64) {
+        let _ = self.conn.execute("DELETE FROM notes WHERE id = ?1", params![id]);
+    }
+
+    pub fn get_site_prefs(&self, host: &str) -> Option<SitePref> {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT host, zoom_factor, custom_css FROM site_prefs WHERE host = ?1",
+                params![h],
+                |r| {
+                    Ok(SitePref {
+                        host: r.get(0)?,
+                        zoom_factor: r.get(1)?,
+                        custom_css: r.get(2)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn set_site_zoom(&self, host: &str, zoom: f64) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return;
+        }
+        let z = zoom.clamp(0.5, 3.0);
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO site_prefs (host, zoom_factor, custom_css) VALUES (?1, ?2, '')
+            ON CONFLICT(host) DO UPDATE SET zoom_factor = excluded.zoom_factor
+            "#,
+            params![h, z],
+        );
+    }
+
+    pub fn set_site_css(&self, host: &str, css: &str) {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO site_prefs (host, zoom_factor, custom_css) VALUES (?1, 1.0, ?2)
+            ON CONFLICT(host) DO UPDATE SET custom_css = excluded.custom_css
+            "#,
+            params![h, css],
+        );
+    }
+
+    pub fn delete_site_pref(&self, host: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM site_prefs WHERE host = ?1",
+            params![host.trim().to_ascii_lowercase()],
+        );
+    }
+
+    pub fn list_site_prefs(&self) -> Vec<SitePref> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT host, zoom_factor, custom_css FROM site_prefs ORDER BY host ASC")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(SitePref {
+                host: r.get(0)?,
+                zoom_factor: r.get(1)?,
+                custom_css: r.get(2)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn remove_speed_dial(&self, id: i64) -> Vec<SpeedDialTile> {
+        let _ = self
+            .conn
+            .execute("DELETE FROM speed_dial WHERE id = ?1", params![id]);
+        self.list_speed_dial()
+    }
+
+    pub fn recent_speed_dial_suggestions(&self, limit: usize) -> Vec<(String, String, String)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut seen: std::collections::HashSet<String> = self
+            .list_speed_dial()
+            .into_iter()
+            .map(|t| t.url.trim().trim_end_matches('/').to_ascii_lowercase())
+            .collect();
+
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT url, title FROM history ORDER BY last_visited DESC, visit_count DESC LIMIT 50",
+        ) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (url, title) in rows.flatten() {
+                if !is_trackable_url(&url) {
+                    continue;
+                }
+                let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if !seen.insert(norm) {
+                    continue;
+                }
+                let final_title = if title.trim().is_empty() {
+                    url.trim()
+                } else {
+                    title.trim()
+                };
+                let badge = derive_badge(final_title, &url);
+                out.push((final_title.to_string(), url.trim().to_string(), badge));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_search_keywords(&self) -> Vec<SearchKeyword> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT keyword, name, url_template FROM search_keywords ORDER BY keyword ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(SearchKeyword {
+                keyword: r.get(0)?,
+                name: r.get(1)?,
+                url_template: r.get(2)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn upsert_search_keyword(&self, keyword: &str, name: &str, url_template: &str) {
+        let kw = keyword.trim().to_ascii_lowercase();
+        let nm = name.trim();
+        let tpl = url_template.trim();
+        if kw.is_empty() || nm.is_empty() || !tpl.contains("{query}") {
+            return;
+        }
+        let _ = self.conn.execute(
+            "INSERT OR REPLACE INTO search_keywords (keyword, name, url_template) VALUES (?1, ?2, ?3)",
+            params![kw, nm, tpl],
+        );
+    }
+
+    pub fn delete_search_keyword(&self, keyword: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM search_keywords WHERE keyword = ?1",
+            params![keyword.trim().to_ascii_lowercase()],
+        );
+    }
+
+    #[cfg(test)]
+    pub fn save_session(&self, tabs: &[(String, String, bool, bool, i64)]) {
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let _ = tx.execute("DELETE FROM session_tabs", []);
+            for (idx, (url, title, is_active, is_pinned, workspace_id)) in tabs.iter().enumerate() {
+                let _ = tx.execute(
+                    "INSERT INTO session_tabs (position, url, title, is_active, is_pinned, workspace_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        idx as i64,
+                        url,
+                        title,
+                        if *is_active { 1i64 } else { 0i64 },
+                        if *is_pinned { 1i64 } else { 0i64 },
+                        workspace_id
+                    ],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clear_session(&self) {
+        let _ = self.conn.execute("DELETE FROM session_tabs", []);
+    }
+
+    #[cfg(test)]
+    pub fn load_session(&self) -> Vec<SavedSessionTab> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT url, title, is_active, is_pinned, workspace_id FROM session_tabs ORDER BY position ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let active: i64 = r.get(2)?;
+            let pinned: i64 = r.get(3)?;
+            Ok(SavedSessionTab {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                is_active: active != 0,
+                is_pinned: pinned != 0,
+                workspace_id: r.get(4)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn save_window_session(
+        &self,
+        window_id: &str,
+        active_workspace_id: i64,
+        placement: &WindowPlacement,
+        tabs: &[(String, String, bool, bool, i64)],
+    ) {
+        if window_id.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let existing_z: Option<i64> = tx
+                .query_row(
+                    "SELECT z_order FROM session_windows WHERE window_id = ?1",
+                    params![window_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let z_order = existing_z.unwrap_or_else(|| {
+                tx.query_row(
+                    "SELECT COALESCE(MAX(z_order) + 1, 0) FROM session_windows",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            });
+            let _ = tx.execute(
+                "INSERT INTO session_windows (window_id, z_order, active_workspace_id, x, y, width, height, maximized, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(window_id) DO UPDATE SET
+                   active_workspace_id = excluded.active_workspace_id,
+                   x = excluded.x,
+                   y = excluded.y,
+                   width = excluded.width,
+                   height = excluded.height,
+                   maximized = excluded.maximized,
+                   updated_at = excluded.updated_at",
+                params![
+                    window_id,
+                    z_order,
+                    active_workspace_id,
+                    placement.x,
+                    placement.y,
+                    placement.width,
+                    placement.height,
+                    if placement.maximized { 1i64 } else { 0i64 },
+                    now
+                ],
+            );
+            let _ = tx.execute(
+                "DELETE FROM window_session_tabs WHERE window_id = ?1",
+                params![window_id],
+            );
+            for (idx, (url, title, is_active, is_pinned, workspace_id)) in tabs.iter().enumerate() {
+                let _ = tx.execute(
+                    "INSERT INTO window_session_tabs (window_id, position, url, title, is_active, is_pinned, workspace_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        window_id,
+                        idx as i64,
+                        url,
+                        title,
+                        if *is_active { 1i64 } else { 0i64 },
+                        if *is_pinned { 1i64 } else { 0i64 },
+                        workspace_id
+                    ],
+                );
+            }
+            let _ = tx.commit();
+        }
+    }
+
+    pub fn update_session_window_placement(
+        &self,
+        window_id: &str,
+        active_workspace_id: i64,
+        placement: &WindowPlacement,
+    ) {
+        self.save_window_placement(placement);
+        if window_id.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        let _ = self.conn.execute(
+            "UPDATE session_windows SET active_workspace_id = ?1, x = ?2, y = ?3, width = ?4, height = ?5, maximized = ?6, updated_at = ?7 WHERE window_id = ?8",
+            params![
+                active_workspace_id,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                if placement.maximized { 1i64 } else { 0i64 },
+                now,
+                window_id
+            ],
+        );
+    }
+
+    pub fn delete_session_window(&self, window_id: &str) {
+        if window_id.is_empty() {
+            return;
+        }
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let _ = tx.execute(
+                "DELETE FROM window_session_tabs WHERE window_id = ?1",
+                params![window_id],
+            );
+            let _ = tx.execute(
+                "DELETE FROM session_windows WHERE window_id = ?1",
+                params![window_id],
+            );
+            let _ = tx.commit();
+        }
+    }
+
+    pub fn prune_empty_session_windows(&self) {
+        let _ = self.conn.execute(
+            "DELETE FROM session_windows WHERE NOT EXISTS (SELECT 1 FROM window_session_tabs t WHERE t.window_id = session_windows.window_id)",
+            [],
+        );
+    }
+
+    pub fn list_session_windows(&self) -> Vec<SavedSessionWindow> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT window_id, active_workspace_id, x, y, width, height, maximized
+             FROM session_windows
+             WHERE EXISTS (SELECT 1 FROM window_session_tabs t WHERE t.window_id = session_windows.window_id)
+             ORDER BY z_order ASC, updated_at ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let maximized: i64 = r.get(6)?;
+            Ok(SavedSessionWindow {
+                window_id: r.get(0)?,
+                active_workspace_id: r.get(1)?,
+                placement: WindowPlacement {
+                    x: r.get(2)?,
+                    y: r.get(3)?,
+                    width: r.get(4)?,
+                    height: r.get(5)?,
+                    maximized: maximized != 0,
+                },
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn load_window_tabs(&self, window_id: &str) -> Vec<SavedSessionTab> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT url, title, is_active, is_pinned, workspace_id
+             FROM window_session_tabs
+             WHERE window_id = ?1
+             ORDER BY position ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![window_id], |r| {
+            let active: i64 = r.get(2)?;
+            let pinned: i64 = r.get(3)?;
+            Ok(SavedSessionTab {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                is_active: active != 0,
+                is_pinned: pinned != 0,
+                workspace_id: r.get(4)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn list_workspaces(&self) -> Vec<WorkspaceEntry> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id, name, position FROM workspaces ORDER BY position ASC, id ASC")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(WorkspaceEntry {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                position: r.get(2)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn create_workspace(&self, name: &str) -> WorkspaceEntry {
+        let clean = name.trim();
+        let final_name = if clean.is_empty() { "Workspace" } else { clean };
+        let next_pos: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM workspaces",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let _ = self.conn.execute(
+            "INSERT INTO workspaces (name, position) VALUES (?1, ?2)",
+            params![final_name, next_pos],
+        );
+        let id = self.conn.last_insert_rowid();
+        WorkspaceEntry {
+            id,
+            name: final_name.to_string(),
+            position: next_pos,
+        }
+    }
+
+    pub fn rename_workspace(&self, id: i64, name: &str) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            "UPDATE workspaces SET name = ?1 WHERE id = ?2",
+            params![clean, id],
+        );
+    }
+
+    pub fn delete_workspace(&self, id: i64) -> bool {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+            .unwrap_or(0);
+        if count <= 1 {
+            return false;
+        }
+        self.conn
+            .execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn load_active_workspace_id(&self) -> Option<i64> {
+        self.get_meta("active_workspace_id")?.parse().ok()
+    }
+
+    pub fn save_active_workspace_id(&self, id: i64) {
+        self.set_meta_value("active_workspace_id", &id.to_string());
+    }
+
+    pub fn push_closed_tab(&self, url: &str, title: &str) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            "INSERT INTO closed_tabs (url, title, closed_at) VALUES (?1, ?2, ?3)",
+            params![url.trim(), title.trim(), unix_now()],
+        );
+        // Prune oldest beyond MAX_CLOSED_TABS
+        let _ = self.conn.execute(
+            r#"
+            DELETE FROM closed_tabs
+            WHERE id NOT IN (
+                SELECT id FROM closed_tabs ORDER BY id DESC LIMIT ?1
+            )
+            "#,
+            params![MAX_CLOSED_TABS as i64],
+        );
+    }
+
+    pub fn pop_closed_tab(&self) -> Option<ClosedTabEntry> {
+        let row: Option<(i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, url, title FROM closed_tabs ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let (id, url, title) = row?;
+        let _ = self
+            .conn
+            .execute("DELETE FROM closed_tabs WHERE id = ?1", params![id]);
+        Some(ClosedTabEntry { url, title })
+    }
+
+    pub fn closed_tab_count(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM closed_tabs", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_trackable_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Converts user search text into a safe FTS5 prefix query, stripping punctuation that could break MATCH syntax.
+fn build_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| {
+            tok.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+pub(crate) fn derive_badge(title: &str, url: &str) -> String {
+    let words: Vec<&str> = title
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+        .collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().find(|c| c.is_alphanumeric());
+        let b = words[1].chars().find(|c| c.is_alphanumeric());
+        if let (Some(a), Some(b)) = (a, b) {
+            return format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase());
+        }
+    }
+    if let Some(first) = words.first() {
+        let chars: String = first
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(2)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if !chars.is_empty() {
+            return chars;
+        }
+    }
+    url.chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "E".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_fts5_and_visit_counts() {
+        let db = Storage::open_in_memory().unwrap();
+        db.record_visit("https://rust-lang.org/", "Rust Programming Language");
+        db.record_visit("https://rust-lang.org/", "Rust Language");
+        db.record_visit("https://sqlite.org/fts5.html", "SQLite FTS5 Extension");
+        // Non-http URLs ignored
+        db.record_visit("edgey://newtab", "Speed Dial");
+
+        let all = db.search_history("", 10);
+        assert_eq!(all.len(), 2);
+        let rust = all.iter().find(|h| h.url.contains("rust-lang")).unwrap();
+        assert_eq!(rust.visit_count, 2);
+        assert_eq!(rust.title, "Rust Language");
+
+        let hits = db.search_history("ft\"", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://sqlite.org/fts5.html");
+
+        db.clear_history();
+        assert!(db.search_history("", 10).is_empty());
+    }
+
+    #[test]
+    fn bookmarks_toggle_and_fts5() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(!db.is_bookmarked("https://github.com/brave/adblock-rust"));
+        assert!(db.toggle_bookmark("https://github.com/brave/adblock-rust", "adblock-rust"));
+        assert!(db.is_bookmarked("https://github.com/brave/adblock-rust"));
+
+        let hits = db.search_bookmarks("adbl", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "adblock-rust");
+
+        assert!(!db.toggle_bookmark("https://github.com/brave/adblock-rust", "adblock-rust"));
+        assert!(!db.is_bookmarked("https://github.com/brave/adblock-rust"));
+        assert!(db.search_bookmarks("adbl", 10).is_empty());
+    }
+
+    #[test]
+    fn speed_dial_seed_add_remove() {
+        let db = Storage::open_in_memory().unwrap();
+        let initial = db.list_speed_dial();
+        assert_eq!(initial.len(), 8);
+        assert_eq!(initial[0].title, "Google");
+
+        let after_add = db.add_speed_dial("Docs RS", "https://docs.rs");
+        assert_eq!(after_add.len(), 9);
+        let added = after_add.last().unwrap();
+        assert_eq!(added.badge, "DR");
+
+        let after_remove = db.remove_speed_dial(added.id);
+        assert_eq!(after_remove.len(), 8);
+    }
+
+    #[test]
+    fn session_and_closed_tabs_cap() {
+        let db = Storage::open_in_memory().unwrap();
+        db.save_session(&[
+            ("edgey://newtab".into(), "Speed Dial".into(), false, true, 1),
+            ("https://github.com".into(), "GitHub".into(), true, false, 1),
+        ]);
+        let loaded = db.load_session();
+        assert_eq!(loaded.len(), 2);
+        assert!(!loaded[0].is_active);
+        assert!(loaded[0].is_pinned);
+        assert!(loaded[1].is_active);
+        assert!(!loaded[1].is_pinned);
+        assert_eq!(loaded[1].url, "https://github.com");
+
+        for i in 0..105 {
+            db.push_closed_tab(&format!("https://example.com/{i}"), &format!("Page {i}"));
+        }
+        assert_eq!(db.closed_tab_count(), MAX_CLOSED_TABS);
+        let popped = db.pop_closed_tab().unwrap();
+        assert_eq!(popped.url, "https://example.com/104");
+        assert_eq!(db.closed_tab_count(), MAX_CLOSED_TABS - 1);
+    }
+
+    #[test]
+    fn vault_credentials_crud() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_vault_credential("https://github.com", "robbi", &[1u8; 12], &[2u8; 20]);
+        let list = db.list_vault_credentials();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].username, "robbi");
+
+        // Update existing origin+username
+        db.upsert_vault_credential("https://github.com", "robbi", &[3u8; 12], &[4u8; 20]);
+        let found = db.find_vault_credentials_for_origin("https://github.com");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].password_nonce, vec![3u8; 12]);
+
+        db.delete_vault_credential(found[0].id);
+        assert!(db.list_vault_credentials().is_empty());
+    }
+
+    #[test]
+    fn clear_session_empties_saved_tabs_keeps_closed_stack() {
+        let db = Storage::open_in_memory().unwrap();
+        db.save_session(&[("https://example.com".into(), "Example".into(), true, false, 1)]);
+        db.push_closed_tab("https://example.com", "Example");
+        assert_eq!(db.load_session().len(), 1);
+        assert_eq!(db.closed_tab_count(), 1);
+
+        db.clear_session();
+        assert!(db.load_session().is_empty());
+        assert_eq!(db.closed_tab_count(), 1);
+        assert_eq!(
+            db.pop_closed_tab().unwrap().url,
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn pinned_session_and_keywords_crud() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.import_bookmark("https://crates.io", "crates.io"));
+        assert!(!db.import_bookmark("https://crates.io", "duplicate"));
+
+        db.upsert_search_keyword("cr", "crates.io", "https://crates.io/search?q={query}");
+        assert!(db.list_search_keywords().iter().any(|k| k.keyword == "cr"));
+
+        db.delete_search_keyword("cr");
+        assert!(!db.list_search_keywords().iter().any(|k| k.keyword == "cr"));
+    }
+
+    #[test]
+    fn autocomplete_url_candidates_matches_bookmarks_and_history() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.import_bookmark("https://github.com/brave/adblock-rust", "adblock-rust"));
+        db.record_visit("https://github.com/rust-lang/rust", "Rust");
+        db.record_visit("https://www.youtube.com/watch?v=123", "Video");
+
+        let cands = db.autocomplete_url_candidates("git", 10);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], "https://github.com/brave/adblock-rust");
+        assert_eq!(cands[1], "https://github.com/rust-lang/rust");
+
+        let cands2 = db.autocomplete_url_candidates("github.c", 10);
+        assert_eq!(cands2.len(), 2);
+
+        let cands3 = db.autocomplete_url_candidates("https://www.you", 10);
+        assert_eq!(cands3, vec!["https://www.youtube.com/watch?v=123"]);
+
+        assert!(db.autocomplete_url_candidates("g foo", 10).is_empty());
+        assert!(db.autocomplete_url_candidates("", 10).is_empty());
+    }
+
+    #[test]
+    fn speed_dial_edit_updates_title_url_and_badge() {
+        let db = Storage::open_in_memory().unwrap();
+        let tiles = db.add_speed_dial("Old Docs", "https://example.com");
+        let added = tiles.iter().find(|t| t.title == "Old Docs").unwrap();
+        let id = added.id;
+        let pos = added.position;
+
+        let updated = db.update_speed_dial(id, "Rust Book", "https://doc.rust-lang.org/book/");
+        let tile = updated.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(tile.position, pos);
+        assert_eq!(tile.title, "Rust Book");
+        assert_eq!(tile.url, "https://doc.rust-lang.org/book/");
+        assert_eq!(tile.badge, "RB");
+    }
+
+    #[test]
+    fn recent_speed_dial_suggestions_excludes_existing_tiles_and_orders_most_recent() {
+        let db = Storage::open_in_memory().unwrap();
+        // Default speed dial includes https://github.com (no trailing slash) and https://www.google.com
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, 100)",
+                params!["https://old.example/", "Old Site"],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, 300)",
+                params!["https://new.example/path", "New Site"],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 5, 400)",
+                params!["https://github.com/", "GitHub"],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 2, 200)",
+                params!["https://mid.example", "Mid Site"],
+            )
+            .unwrap();
+
+        let suggestions = db.recent_speed_dial_suggestions(8);
+        let urls: Vec<&str> = suggestions.iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["https://new.example/path", "https://mid.example", "https://old.example/"]
+        );
+        assert_eq!(suggestions[0].0, "New Site");
+        assert_eq!(suggestions[0].2, "NS");
+    }
+
+    #[test]
+    fn window_placement_round_trip() {
+        let db = Storage::open_in_memory().unwrap();
+        assert_eq!(db.load_window_placement(), None);
+        let wp = WindowPlacement {
+            x: 120,
+            y: 80,
+            width: 1440,
+            height: 900,
+            maximized: true,
+        };
+        db.save_window_placement(&wp);
+        assert_eq!(db.load_window_placement(), Some(wp));
+    }
+
+    #[test]
+    fn vault_site_lookup_matches_www_variant() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_vault_credential("https://www.reddit.com", "alice", &[1u8; 12], &[2u8; 20]);
+        db.upsert_vault_credential("https://reddit.com", "bob", &[3u8; 12], &[4u8; 20]);
+        db.upsert_vault_credential("https://old.reddit.com", "charlie", &[5u8; 12], &[6u8; 20]);
+
+        let found = db.find_vault_credentials_for_site("https://reddit.com");
+        let users: Vec<&str> = found.iter().map(|r| r.username.as_str()).collect();
+        // Exact origin first, then www. variant; unrelated subdomain excluded
+        assert_eq!(users, vec!["bob", "alice"]);
+    }
+
+    #[test]
+    fn workspaces_crud_and_session_workspace_id() {
+        let db = Storage::open_in_memory().unwrap();
+        let initial = db.list_workspaces();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].name, "Main");
+        assert!(!db.delete_workspace(initial[0].id));
+
+        let dev = db.create_workspace("Dev");
+        assert_eq!(dev.name, "Dev");
+        db.rename_workspace(dev.id, "Code");
+        assert_eq!(db.list_workspaces()[1].name, "Code");
+
+        db.save_active_workspace_id(dev.id);
+        assert_eq!(db.load_active_workspace_id(), Some(dev.id));
+
+        db.save_session(&[
+            ("https://a.example".into(), "A".into(), false, false, initial[0].id),
+            ("https://b.example".into(), "B".into(), true, true, dev.id),
+        ]);
+        let loaded = db.load_session();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].workspace_id, initial[0].id);
+        assert_eq!(loaded[1].workspace_id, dev.id);
+        assert!(loaded[1].is_pinned);
+
+        assert!(db.delete_workspace(dev.id));
+        assert_eq!(db.list_workspaces().len(), 1);
+    }
+
+    #[test]
+    fn notes_crud_and_search() {
+        let db = Storage::open_in_memory().unwrap();
+        let id = db.create_note("API Ideas", "Try WebView2 CDP", "https://docs.microsoft.com");
+        assert_eq!(db.list_notes("").len(), 1);
+        assert_eq!(db.list_notes("cdp").len(), 1);
+        assert!(db.list_notes("nonexistent").is_empty());
+
+        db.update_note(id, "CDP Ideas", "Screenshots & site data");
+        let updated = db.list_notes("screenshots");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].title, "CDP Ideas");
+
+        db.delete_note(id);
+        assert!(db.list_notes("").is_empty());
+    }
+
+    #[test]
+    fn site_prefs_zoom_and_css_crud() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.get_site_prefs("example.com").is_none());
+        db.set_site_zoom("Example.com", 1.25);
+        db.set_site_css("example.com", "body { max-width: 900px; }");
+        let p = db.get_site_prefs("example.com").unwrap();
+        assert!((p.zoom_factor - 1.25).abs() < 0.001);
+        assert_eq!(p.custom_css, "body { max-width: 900px; }");
+        assert_eq!(db.list_site_prefs().len(), 1);
+        db.delete_site_pref("example.com");
+        assert!(db.list_site_prefs().is_empty());
+    }
+
+    #[test]
+    fn speed_dial_reorder_folders_and_favicons() {
+        let db = Storage::open_in_memory().unwrap();
+        let tiles = db.add_speed_dial_with_folder("Crates", "https://crates.example", "Dev");
+        let added = tiles.iter().find(|t| t.title == "Crates").unwrap();
+        assert_eq!(added.folder_name, "Dev");
+
+        db.upsert_host_favicon("crates.example", "data:image/png;base64,AAAA");
+        assert!(db.has_host_favicon("crates.example"));
+        let refreshed = db.list_speed_dial();
+        assert_eq!(
+            refreshed.iter().find(|t| t.id == added.id).unwrap().favicon_data,
+            "data:image/png;base64,AAAA"
+        );
+
+        let first_id = refreshed[0].id;
+        let reordered = db.reorder_speed_dial(added.id, first_id);
+        assert_eq!(reordered[0].id, added.id);
+    }
+
+    #[test]
+    fn multi_window_session_crud_and_migration() {
+        let db = Storage::open_in_memory().unwrap();
+        let wp1 = WindowPlacement {
+            x: 100,
+            y: 120,
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        let wp2 = WindowPlacement {
+            x: 200,
+            y: 240,
+            width: 1400,
+            height: 900,
+            maximized: true,
+        };
+        db.save_window_session(
+            "w1",
+            1,
+            &wp1,
+            &[("https://one.example".into(), "One".into(), true, false, 1)],
+        );
+        db.save_window_session(
+            "w2",
+            2,
+            &wp2,
+            &[
+                ("https://two-a.example".into(), "TwoA".into(), false, true, 2),
+                ("https://two-b.example".into(), "TwoB".into(), true, false, 2),
+            ],
+        );
+        db.save_window_session("w-empty", 1, &wp1, &[]);
+        db.prune_empty_session_windows();
+
+        let windows = db.list_session_windows();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].window_id, "w1");
+        assert_eq!(windows[0].placement, wp1);
+        assert_eq!(windows[1].window_id, "w2");
+        assert_eq!(windows[1].active_workspace_id, 2);
+        assert_eq!(windows[1].placement, wp2);
+
+        let t1 = db.load_window_tabs("w1");
+        let t2 = db.load_window_tabs("w2");
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].url, "https://one.example");
+        assert_eq!(t2.len(), 2);
+        assert!(t2[0].is_pinned);
+        assert_eq!(t2[1].url, "https://two-b.example");
+
+        db.delete_session_window("w1");
+        let after = db.list_session_windows();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].window_id, "w2");
+    }
+}

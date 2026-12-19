@@ -1,0 +1,6176 @@
+use crate::adblock::{download_easylist_async, AdblockService};
+use crate::config::{Config, DohPreset, MotionMode};
+use crate::gestures::{default_gestures_path, GestureAction, GestureConfig};
+use crate::importer::{
+    detect_browsers, find_bookmarks_path, parse_chromium_bookmarks_json, parse_passwords_csv,
+    DetectedBrowser,
+};
+use crate::omnibox::{
+    eval_calculator, extract_host, find_inline_autocomplete, fuzzy_score, google_search_url,
+    is_direct_url, match_keyword_preview, resolve_input_with_keywords, strip_tracking_params,
+    substring_score, NEWTAB_URL, SETTINGS_URL,
+};
+use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
+use crate::storage::{
+    derive_badge, BookmarkEntry, HistoryEntry, NoteEntry, SearchKeyword, SitePref, SpeedDialTile,
+    Storage, WindowPlacement, WorkspaceEntry,
+};
+use crate::vault::{
+    generate_password, normalize_origin, origins_match_site, request_windows_hello_async,
+    VaultService,
+};
+use crate::webview::{
+    capture_screenshot, clear_origin_site_data, clip_active_selection, create_chrome_webview,
+    create_overlay_webview, create_sidebar_webview, create_tab_webview, create_webview_environment,
+    encode_base64, execute_autofill, execute_find_in_page, inject_user_css, post_json_to_webview,
+    resume_tab_webview, set_controller_bounds, set_controller_muted, set_controller_visible,
+    set_controller_zoom, show_https_interstitial, start_element_zapper, suspend_tab_webview,
+    toggle_reader_mode, webview_go_back, webview_go_forward, webview_reload, webview_stop,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, IsZoomed, PostMessageW, SendMessageW, SetForegroundWindow, ShowWindow,
+    HTCAPTION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_NCLBUTTONDOWN,
+};
+
+pub const WM_APP_DISPATCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+pub const CHROME_HEIGHT_DIP: f32 = 70.0;
+pub const SIDEBAR_WIDTH_DIP: f32 = 276.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabSleepState {
+    Active,
+    SoftSleeping,
+    DeepDiscarded,
+}
+
+impl TabSleepState {
+    fn as_str(self) -> &'static str {
+        match self {
+            TabSleepState::Active => "active",
+            TabSleepState::SoftSleeping => "soft",
+            TabSleepState::DeepDiscarded => "deep",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarPanel {
+    Bookmarks,
+    History,
+    Downloads,
+    Vault,
+    Notes,
+}
+
+impl SidebarPanel {
+    fn as_str(self) -> &'static str {
+        match self {
+            SidebarPanel::Bookmarks => "bookmarks",
+            SidebarPanel::History => "history",
+            SidebarPanel::Downloads => "downloads",
+            SidebarPanel::Vault => "vault",
+            SidebarPanel::Notes => "notes",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "history" => SidebarPanel::History,
+            "downloads" => SidebarPanel::Downloads,
+            "vault" => SidebarPanel::Vault,
+            "notes" => SidebarPanel::Notes,
+            _ => SidebarPanel::Bookmarks,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayMode {
+    Hidden,
+    Omnibox,
+    Palette,
+    SaveLogin,
+    Find,
+    Autofill,
+    Menu,
+    Prompt,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingVaultAction {
+    JustUnlock,
+    AutofillActive,
+    FillCredential(i64),
+    SavePendingLogin,
+    ImportCsv(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingLogin {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadItem {
+    pub id: u64,
+    pub filename: String,
+    pub path: String,
+    pub received_bytes: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum OverlayAction {
+    Navigate(String),
+    SwitchTab(u64),
+    NewTab,
+    NewWindow,
+    NewPrivateWindow,
+    CloseAllWindows,
+    CloseTab,
+    ReopenClosedTab,
+    ToggleBookmark,
+    ToggleShield,
+    ToggleSidebar,
+    TogglePinActive,
+    OpenSettings,
+    OpenFind,
+    HibernateIdleTabs,
+    LockVault,
+    ToggleHttpsOnly,
+    CycleDohPreset,
+    Reload,
+    ClearHistory,
+    OpenGesturesConfig,
+    OpenConfigToml,
+    FillVaultCredential(i64),
+    MoveTabToWorkspace(u64, i64),
+    MoveTabToNewWindow(u64),
+    DuplicateTab(u64),
+    ToggleMuteTab(u64),
+    HibernateTab(u64),
+    CopyText(String),
+    CloseOtherTabs(u64),
+    CloseTabsToRight(u64),
+    CloseSpecificTab(u64),
+    PinSpecificTab(u64),
+    SwitchWorkspace(i64),
+    PromptNewWorkspace,
+    PromptRenameWorkspace,
+    DeleteActiveWorkspace,
+    GenerateAndFillPassword,
+    GeneratePasswordCopy(bool),
+    StartElementZapper,
+    OpenSiteCssForCurrentHost,
+    ClearSiteDataActive,
+    ToggleReaderMode,
+    CaptureScreenshot {
+        full_page: bool,
+        save_to_file: bool,
+    },
+    ClipSelectionToScratchpad,
+    CheckForUpdates,
+    ApplyUpdateAndRestart,
+    OpenScratchpad,
+}
+
+#[derive(Debug, Clone)]
+pub struct GestureContextPayload {
+    pub kind: String,
+    pub url: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    // Lifecycle
+    EnvironmentReady(ICoreWebView2Environment),
+    ChromeReady(ICoreWebView2Controller, ICoreWebView2),
+    ChromeUiLoaded,
+    SidebarReady(ICoreWebView2Controller, ICoreWebView2),
+    OverlayReady(ICoreWebView2Controller, ICoreWebView2),
+    TabReady {
+        tab_id: u64,
+        controller: ICoreWebView2Controller,
+        webview: ICoreWebView2,
+        initial_url: String,
+    },
+    // Chrome UI actions
+    NewTab {
+        url: String,
+        activate: bool,
+    },
+    NewWindow,
+    NewPrivateWindow,
+    CloseAllWindows,
+    MoveTabToNewWindow(u64),
+    CloseTab(Option<u64>),
+    ReopenClosedTab,
+    SwitchTab(u64),
+    CycleTab(isize),
+    TogglePin(u64),
+    ReorderTab {
+        from_id: u64,
+        to_id: u64,
+    },
+    NavigateInput(String),
+    GoBack,
+    GoForward,
+    ReloadOrStop,
+    Reload,
+    Stop,
+    ToggleShield,
+    ToggleMute(u64),
+    ToggleBookmark,
+    ToggleSidebar,
+    OpenSettings,
+    FocusOmnibox,
+    OpenFind,
+    FindQuery {
+        query: String,
+        backwards: bool,
+    },
+    ZoomDelta(f64),
+    ZoomReset,
+    // Sidebar actions
+    SidebarLoaded,
+    SidebarSelectPanel(SidebarPanel),
+    SidebarSearch {
+        query: String,
+    },
+    SidebarOpenUrl(String),
+    SidebarDeleteBookmark(String),
+    SidebarClearHistory,
+    SidebarRevealDownload(String),
+    // Settings actions
+    SettingsReady,
+    SettingsSaveConfig {
+        https_only: bool,
+        doh_preset: DohPreset,
+        doh_custom_url: String,
+        soft_min: u64,
+        deep_min: u64,
+        require_hello: bool,
+        auto_lock_min: u64,
+        motion_mode: MotionMode,
+        strip_tracking_params: bool,
+    },
+    SettingsRemoveHttpsException(String),
+    SettingsSaveGestures(GestureConfig),
+    SettingsResetGestures,
+    SettingsUpsertKeyword {
+        keyword: String,
+        name: String,
+        url_template: String,
+    },
+    SettingsDeleteKeyword(String),
+    SettingsResumeHost(String),
+    SettingsUpdateFilters,
+    AdblockListsDownloaded {
+        ok: bool,
+        message: String,
+    },
+    SettingsImportBookmarks(String),
+    SettingsImportCsv(String),
+    // Vault actions
+    VaultUnlockRequest(PendingVaultAction),
+    VaultAuthCompleted {
+        ok: bool,
+        pending_action: PendingVaultAction,
+    },
+    VaultLock,
+    VaultAdd {
+        origin: String,
+        username: String,
+        password: String,
+    },
+    VaultFillId(i64),
+    VaultCopyId(i64),
+    VaultDeleteId(i64),
+    VaultAutofillActive,
+    VaultCapture {
+        tab_id: u64,
+        username: String,
+        password: String,
+    },
+    VaultFieldFocus {
+        tab_id: u64,
+        left: f32,
+        top: f32,
+        width: f32,
+        bottom: f32,
+        is_password: bool,
+    },
+    VaultFieldBlur,
+    SaveLoginConfirm,
+    // Downloads
+    DownloadStarted {
+        id: u64,
+        path: String,
+    },
+    DownloadUpdated {
+        id: u64,
+        received_bytes: u64,
+        status: String,
+    },
+    // HTTPS-Only
+    HttpsUpgrade {
+        tab_id: u64,
+        original_http: String,
+        https_url: String,
+    },
+    AllowHttpHost {
+        tab_id: u64,
+        url: String,
+    },
+    // Maintenance
+    MaintenanceTick,
+    HibernateIdleTabs,
+    // Overlay / Omnibox / Palette
+    OmniboxQuery {
+        query: String,
+        left: f32,
+        width: f32,
+        allow_autocomplete: bool,
+    },
+    OmniboxMove(isize),
+    OmniboxSubmit(String),
+    OpenPalette,
+    PaletteQuery(String),
+    OverlaySelect {
+        index: usize,
+        new_tab: bool,
+    },
+    HideOverlay,
+    OverlayLostFocus,
+    ContentFocused,
+    WindowDeactivated,
+    // Speed Dial
+    SpeedDialReady(u64),
+    SpeedDialAdd {
+        title: String,
+        url: String,
+        folder: String,
+    },
+    SpeedDialEdit {
+        id: i64,
+        title: String,
+        url: String,
+        folder: String,
+    },
+    SpeedDialReorder {
+        from_id: i64,
+        to_id: i64,
+    },
+    SpeedDialRemove(i64),
+    // Window controls
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    // Tab WebView updates
+    TabNavigationStarting {
+        tab_id: u64,
+    },
+    TabNavigationCompleted {
+        tab_id: u64,
+        success: bool,
+    },
+    TabSourceChanged {
+        tab_id: u64,
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    TabTitleChanged {
+        tab_id: u64,
+        title: String,
+    },
+    TabFaviconChanged {
+        tab_id: u64,
+        uri: String,
+    },
+    TabAudioChanged {
+        tab_id: u64,
+        is_playing: bool,
+    },
+    TabBlockedRequest {
+        tab_id: u64,
+    },
+    // Opera mouse gesture
+    Gesture {
+        stroke: String,
+        shift: bool,
+        context: GestureContextPayload,
+    },
+    CopyText(String),
+    // Workspaces & Custom Context Menus
+    SwitchWorkspace(i64),
+    SwitchWorkspaceByIndex(usize),
+    CreateWorkspace(String),
+    RenameWorkspace {
+        id: i64,
+        name: String,
+    },
+    DeleteActiveWorkspace,
+    MoveTabToWorkspace {
+        tab_id: u64,
+        workspace_id: i64,
+    },
+    DuplicateTab(u64),
+    HibernateTab(u64),
+    CloseOtherTabs(u64),
+    CloseTabsToRight(u64),
+    OpenTabMenu {
+        tab_id: u64,
+        x: f32,
+        y: f32,
+    },
+    OpenWorkspaceMenu {
+        x: f32,
+        y: f32,
+    },
+    OverlayPromptSubmit {
+        action: String,
+        value: String,
+    },
+    // M6: Scratchpad + Password Generator
+    NoteCreate {
+        title: String,
+        body: String,
+        source_url: String,
+    },
+    NoteUpdate {
+        id: i64,
+        title: String,
+        body: String,
+    },
+    NoteDelete(i64),
+    VaultGeneratePassword {
+        passphrase: bool,
+    },
+    ClipSelectionRequest,
+    ClipSelectionResult(String),
+    // M7: Zapper + Tracking Stripper + Site CSS/Data
+    TrackingStrippedNavigate {
+        tab_id: u64,
+        cleaned_url: String,
+    },
+    StartElementZapper,
+    ZapperAddRule {
+        tab_id: u64,
+        selector: String,
+    },
+    SettingsRemoveZapperRule(String),
+    SettingsUpsertSiteCss {
+        host: String,
+        css: String,
+    },
+    SettingsResetSitePref(String),
+    OpenSiteCssForCurrentHost,
+    ClearSiteDataActive,
+    SiteDataCleared {
+        origin: String,
+        ok: bool,
+    },
+    // M8: Reader + Screenshots + Default Browser + Favicon Cache
+    ToggleReaderMode,
+    CaptureScreenshot {
+        full_page: bool,
+        save_to_file: bool,
+    },
+    ScreenshotCaptured {
+        png_bytes: Vec<u8>,
+        save_to_file: bool,
+    },
+    ScreenshotFailed,
+    RegisterDefaultBrowser,
+    CheckForUpdates {
+        manual: bool,
+    },
+    ApplyUpdateAndRestart,
+    UpdateStatusChanged {
+        status: crate::updater::UpdateStatus,
+        manual: bool,
+    },
+    FaviconCached {
+        host: String,
+        data_uri: String,
+    },
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub workspace_id: i64,
+    pub controller: Option<ICoreWebView2Controller>,
+    pub webview: Option<ICoreWebView2>,
+    pub is_creating: bool,
+    pub title: String,
+    pub url: String,
+    pub favicon_uri: String,
+    pub pinned: bool,
+    pub zoom_factor: f64,
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_playing_audio: bool,
+    pub is_muted: bool,
+    pub blocked_count: u32,
+    pub awaiting_first_load: bool,
+    pub sleep_state: TabSleepState,
+    pub last_active_at: Instant,
+    pub upgraded_from_http: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabSnapshot {
+    id: u64,
+    title: String,
+    url: String,
+    favicon_uri: String,
+    pinned: bool,
+    is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+    is_playing_audio: bool,
+    is_muted: bool,
+    blocked_count: u32,
+    shield_enabled: bool,
+    sleep_state: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSnapshot {
+    id: i64,
+    name: String,
+    tab_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChromeStateSnapshot {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    tabs: Vec<TabSnapshot>,
+    active_tab_id: u64,
+    workspaces: Vec<WorkspaceSnapshot>,
+    active_workspace_id: i64,
+    maximized: bool,
+    sidebar_open: bool,
+    is_private: bool,
+    motion_mode: &'static str,
+    update_version_ready: String,
+}
+
+#[derive(Serialize)]
+struct VaultEntryDto {
+    id: i64,
+    origin: String,
+    username: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SidebarStateSnapshot {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    panel: &'static str,
+    query: String,
+    bookmarks: Vec<BookmarkEntry>,
+    history: Vec<HistoryEntry>,
+    downloads: Vec<DownloadItem>,
+    vault_unlocked: bool,
+    vault_entries: Vec<VaultEntryDto>,
+    notes: Vec<NoteEntry>,
+    active_origin: String,
+    motion_mode: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsStateSnapshot {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    config: Config,
+    gestures: GestureConfig,
+    keywords: Vec<SearchKeyword>,
+    filter_files: Vec<(String, u64)>,
+    paused_hosts: Vec<String>,
+    zapper_rules: Vec<String>,
+    site_prefs: Vec<SitePref>,
+    adblock_from_cache: bool,
+    detected_browsers: Vec<DetectedBrowser>,
+    update_status: crate::updater::UpdateStatus,
+    repo_url: &'static str,
+}
+
+#[derive(Serialize)]
+struct SettingsStatusPayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    target: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct OverlayItemDto {
+    kind: &'static str,
+    title: String,
+    sub: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayStateSnapshot {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    mode: &'static str,
+    items: Vec<OverlayItemDto>,
+    selected: usize,
+    focus_input: bool,
+    query: String,
+    title: String,
+    sub: String,
+    animate_open: bool,
+    motion_mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct SpeedDialSuggestion {
+    title: String,
+    url: String,
+    badge: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeedDialPayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    tiles: Vec<SpeedDialTile>,
+    recent: Vec<SpeedDialSuggestion>,
+    motion_mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct ToastPayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct OmniboxAutocompletePayload {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    typed: String,
+    full: String,
+}
+
+#[derive(Deserialize)]
+struct RawChromeMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    #[serde(rename = "tabId")]
+    tab_id: Option<u64>,
+    #[serde(rename = "fromId")]
+    from_id: Option<u64>,
+    #[serde(rename = "toId")]
+    to_id: Option<u64>,
+    input: Option<String>,
+    query: Option<String>,
+    left: Option<f32>,
+    width: Option<f32>,
+    #[serde(rename = "allowAutocomplete")]
+    allow_autocomplete: Option<bool>,
+    delta: Option<isize>,
+    x: Option<f32>,
+    y: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct RawSidebarMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    panel: Option<String>,
+    query: Option<String>,
+    url: Option<String>,
+    path: Option<String>,
+    origin: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    passphrase: Option<bool>,
+    id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawOverlayMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    query: Option<String>,
+    index: Option<usize>,
+    backwards: Option<bool>,
+    #[serde(rename = "newTab")]
+    new_tab: Option<bool>,
+    action: Option<String>,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawGestureContext {
+    kind: Option<String>,
+    url: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawContentMessage {
+    #[serde(rename = "type")]
+    msg_type: String,
+    stroke: Option<String>,
+    shift: Option<bool>,
+    context: Option<RawGestureContext>,
+    input: Option<String>,
+    title: Option<String>,
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    id: Option<i64>,
+    // Settings messages
+    #[serde(rename = "httpsOnly")]
+    https_only: Option<bool>,
+    #[serde(rename = "dohPreset")]
+    doh_preset: Option<String>,
+    #[serde(rename = "dohCustomUrl")]
+    doh_custom_url: Option<String>,
+    #[serde(rename = "softMin")]
+    soft_min: Option<u64>,
+    #[serde(rename = "deepMin")]
+    deep_min: Option<u64>,
+    #[serde(rename = "requireHello")]
+    require_hello: Option<bool>,
+    #[serde(rename = "autoLockMin")]
+    auto_lock_min: Option<u64>,
+    #[serde(rename = "motionMode")]
+    motion_mode: Option<String>,
+    host: Option<String>,
+    gestures: Option<GestureConfig>,
+    keyword: Option<String>,
+    name: Option<String>,
+    #[serde(rename = "urlTemplate")]
+    url_template: Option<String>,
+    #[serde(rename = "browserId")]
+    browser_id: Option<String>,
+    csv: Option<String>,
+    left: Option<f32>,
+    top: Option<f32>,
+    width: Option<f32>,
+    bottom: Option<f32>,
+    #[serde(rename = "isPassword")]
+    is_password: Option<bool>,
+    selector: Option<String>,
+    rule: Option<String>,
+    css: Option<String>,
+    text: Option<String>,
+    folder: Option<String>,
+    #[serde(rename = "fromId")]
+    from_id: Option<i64>,
+    #[serde(rename = "toId")]
+    to_id: Option<i64>,
+    #[serde(rename = "stripTrackingParams")]
+    strip_tracking_params: Option<bool>,
+}
+
+pub struct AppState {
+    pub hwnd: HWND,
+    pub dpi: u32,
+    pub is_private: bool,
+    pub window_id: String,
+    pub restore_existing_session: bool,
+    pub preserve_session_on_close: bool,
+    pub environment: Option<ICoreWebView2Environment>,
+    pub chrome_controller: Option<ICoreWebView2Controller>,
+    pub chrome_webview: Option<ICoreWebView2>,
+    pub chrome_ui_loaded: bool,
+    pub sidebar_controller: Option<ICoreWebView2Controller>,
+    pub sidebar_webview: Option<ICoreWebView2>,
+    pub sidebar_open: bool,
+    pub sidebar_panel: SidebarPanel,
+    pub sidebar_query: String,
+    pub overlay_hwnd: HWND,
+    pub overlay_controller: Option<ICoreWebView2Controller>,
+    pub overlay_webview: Option<ICoreWebView2>,
+    pub overlay_mode: OverlayMode,
+    pub overlay_opened_at: Instant,
+    pub overlay_items: Vec<OverlayAction>,
+    pub overlay_selected: usize,
+    pub overlay_query: String,
+    pub overlay_allow_autocomplete: bool,
+    pub pending_save_login: Option<PendingLogin>,
+    pub pending_settings_css_host: Option<String>,
+    pub omnibox_rect_dip: Option<(f32, f32, f32)>,
+    pub tabs: Vec<Tab>,
+    pub active_tab_id: u64,
+    pub tab_mru: Vec<u64>,
+    pub next_tab_id: u64,
+    pub workspaces: Vec<WorkspaceEntry>,
+    pub active_workspace_id: i64,
+    pub downloads: Vec<DownloadItem>,
+    pub next_download_id: u64,
+    pub initial_url: String,
+    pub save_session_enabled: bool,
+    pub filters_dir: PathBuf,
+    pub config: Config,
+    pub config_path: PathBuf,
+    pub storage: Storage,
+    pub update_status: crate::updater::UpdateStatus,
+    pub vault: VaultService,
+    pub search_keywords: Vec<SearchKeyword>,
+    pub gestures: GestureConfig,
+    pub adblock: Arc<AdblockService>,
+    pub pending_events: VecDeque<AppEvent>,
+}
+
+pub enum BgEvent {
+    VaultAuthCompleted {
+        ok: bool,
+        pending_action: PendingVaultAction,
+    },
+    AdblockListsDownloaded {
+        ok: bool,
+        message: String,
+    },
+    FaviconCached {
+        host: String,
+        data_uri: String,
+    },
+    UpdateStatusChanged {
+        status: crate::updater::UpdateStatus,
+        manual: bool,
+    },
+}
+
+static BG_EVENTS: Mutex<VecDeque<BgEvent>> = Mutex::new(VecDeque::new());
+static MAIN_HWND_EVENT: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static APP_STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
+}
+
+pub fn install_app_state(state: Rc<RefCell<AppState>>) {
+    MAIN_HWND_EVENT.store(state.borrow().hwnd.0 as isize, Ordering::Relaxed);
+    APP_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(state);
+    });
+}
+
+pub fn enqueue_bg_event(event: BgEvent) {
+    if let Ok(mut q) = BG_EVENTS.lock() {
+        q.push_back(event);
+    }
+    let raw = MAIN_HWND_EVENT.load(Ordering::Relaxed);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_APP_DISPATCH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn with_app_state<R>(f: impl FnOnce(&Rc<RefCell<AppState>>) -> R) -> Option<R> {
+    APP_STATE.with(|slot| slot.borrow().as_ref().map(f))
+}
+
+pub fn enqueue_event(event: AppEvent) {
+    let hwnd = with_app_state(|state_rc| {
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            st.pending_events.push_back(event);
+            Some(st.hwnd)
+        } else {
+            None
+        }
+    })
+    .flatten();
+
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn next_download_id_sync() -> u64 {
+    with_app_state(|state_rc| {
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            let id = st.next_download_id;
+            st.next_download_id += 1;
+            id
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+pub fn check_https_upgrade(uri: &str) -> Option<String> {
+    with_app_state(|state_rc| {
+        state_rc
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.config.should_upgrade_to_https(uri))
+    })
+    .flatten()
+}
+
+pub fn check_strip_tracking(uri: &str) -> Option<String> {
+    with_app_state(|state_rc| {
+        state_rc.try_borrow().ok().and_then(|st| {
+            if st.config.strip_tracking_params {
+                strip_tracking_params(uri)
+            } else {
+                None
+            }
+        })
+    })
+    .flatten()
+}
+
+pub fn is_active_tab_pdf() -> bool {
+    with_app_state(|state_rc| {
+        let Ok(st) = state_rc.try_borrow() else {
+            return false;
+        };
+        let Some(tab) = st.tabs.iter().find(|t| t.id == st.active_tab_id) else {
+            return false;
+        };
+        let base = tab.url.split(['?', '#']).next().unwrap_or("");
+        base.to_ascii_lowercase().ends_with(".pdf")
+    })
+    .unwrap_or(false)
+}
+
+pub fn start_webview_init(state_rc: &Rc<RefCell<AppState>>) {
+    let (hwnd, user_data_dir, doh) = {
+        let st = state_rc.borrow();
+        let dir = crate::gestures::default_config_dir().join("profile");
+        (st.hwnd, dir, st.config.doh_template_url())
+    };
+    create_webview_environment(hwnd, &user_data_dir, doh.as_deref());
+}
+
+pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
+    loop {
+        let next_bg = BG_EVENTS.lock().ok().and_then(|mut q| q.pop_front());
+        if let Some(bg) = next_bg {
+            let ev = match bg {
+                BgEvent::VaultAuthCompleted { ok, pending_action } => {
+                    AppEvent::VaultAuthCompleted { ok, pending_action }
+                }
+                BgEvent::AdblockListsDownloaded { ok, message } => {
+                    AppEvent::AdblockListsDownloaded { ok, message }
+                }
+                BgEvent::FaviconCached { host, data_uri } => {
+                    AppEvent::FaviconCached { host, data_uri }
+                }
+                BgEvent::UpdateStatusChanged { status, manual } => {
+                    AppEvent::UpdateStatusChanged { status, manual }
+                }
+            };
+            handle_event(state_rc, ev);
+            continue;
+        }
+        let next = state_rc.borrow_mut().pending_events.pop_front();
+        let Some(event) = next else {
+            break;
+        };
+        handle_event(state_rc, event);
+    }
+}
+
+pub fn focus_active_webview(state_rc: &Rc<RefCell<AppState>>) {
+    let target = state_rc.try_borrow().ok().and_then(|st| {
+        st.tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id && !t.awaiting_first_load)
+            .and_then(|t| t.controller.clone())
+            .or_else(|| st.chrome_controller.clone())
+    });
+    if let Some(ctrl) = target {
+        unsafe {
+            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+    }
+}
+
+fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
+    let (prev_mode, main_hwnd, ov_hwnd, ov_ctrl) = {
+        let mut st = state_rc.borrow_mut();
+        let prev = st.overlay_mode;
+        if prev == OverlayMode::Hidden {
+            (prev, st.hwnd, HWND(std::ptr::null_mut()), None)
+        } else {
+            st.overlay_mode = OverlayMode::Hidden;
+            st.overlay_items.clear();
+            st.overlay_selected = 0;
+            (prev, st.hwnd, st.overlay_hwnd, st.overlay_controller.clone())
+        }
+    };
+    if prev_mode != OverlayMode::Hidden {
+        hide_overlay(ov_hwnd, ov_ctrl.as_ref());
+        if restore_focus
+            && matches!(
+                prev_mode,
+                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+            )
+        {
+            unsafe {
+                let _ = SetForegroundWindow(main_hwnd);
+            }
+            focus_active_webview(state_rc);
+        }
+    }
+}
+
+pub fn hide_overlay_if_open(state_rc: &Rc<RefCell<AppState>>) {
+    hide_overlay_inner(state_rc, true);
+}
+
+pub fn hide_overlay_without_focus(state_rc: &Rc<RefCell<AppState>>) {
+    hide_overlay_inner(state_rc, false);
+}
+
+pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
+    let st = state_rc.borrow();
+    let mut rc = RECT::default();
+    unsafe {
+        if GetClientRect(st.hwnd, &mut rc).is_err() {
+            return;
+        }
+    }
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+    let scale = (st.dpi.max(96) as f32) / 96.0;
+    let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
+    let chrome_h = chrome_px.min(height);
+
+    if let Some(ref chrome) = st.chrome_controller {
+        set_controller_bounds(
+            chrome,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: chrome_h,
+            },
+        );
+        set_controller_visible(chrome, st.chrome_ui_loaded);
+    }
+
+    let sidebar_w = if st.sidebar_open {
+        ((SIDEBAR_WIDTH_DIP * scale).round() as i32).min(width / 2)
+    } else {
+        0
+    };
+
+    if let Some(ref sb) = st.sidebar_controller {
+        if st.sidebar_open {
+            set_controller_bounds(
+                sb,
+                RECT {
+                    left: 0,
+                    top: chrome_h,
+                    right: sidebar_w,
+                    bottom: height,
+                },
+            );
+            set_controller_visible(sb, true);
+        } else {
+            set_controller_visible(sb, false);
+        }
+    }
+
+    let content_rect = RECT {
+        left: sidebar_w,
+        top: chrome_h,
+        right: width,
+        bottom: height,
+    };
+
+    for tab in &st.tabs {
+        if let Some(ref ctrl) = tab.controller {
+            if tab.id == st.active_tab_id {
+                set_controller_bounds(ctrl, content_rect);
+                set_controller_visible(ctrl, !tab.awaiting_first_load);
+            } else {
+                set_controller_visible(ctrl, false);
+            }
+        }
+    }
+}
+
+pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (chrome_wv, payload) = {
+        let st = state_rc.borrow();
+        if !st.chrome_ui_loaded {
+            return;
+        }
+        let Some(ref chrome_wv) = st.chrome_webview else {
+            return;
+        };
+        let maximized = unsafe { IsZoomed(st.hwnd).as_bool() };
+        let tabs: Vec<TabSnapshot> = st
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id == st.active_workspace_id)
+            .map(|t| {
+                let host = extract_host(&t.url);
+                TabSnapshot {
+                    id: t.id,
+                    title: t.title.clone(),
+                    url: t.url.clone(),
+                    favicon_uri: t.favicon_uri.clone(),
+                    pinned: t.pinned,
+                    is_loading: t.is_loading,
+                    can_go_back: t.can_go_back,
+                    can_go_forward: t.can_go_forward,
+                    is_playing_audio: t.is_playing_audio,
+                    is_muted: t.is_muted,
+                    blocked_count: t.blocked_count,
+                    shield_enabled: st.adblock.is_host_enabled(&host),
+                    sleep_state: t.sleep_state.as_str(),
+                }
+            })
+            .collect();
+
+        let workspaces: Vec<WorkspaceSnapshot> = st
+            .workspaces
+            .iter()
+            .map(|w| WorkspaceSnapshot {
+                id: w.id,
+                name: w.name.clone(),
+                tab_count: st.tabs.iter().filter(|t| t.workspace_id == w.id).count(),
+            })
+            .collect();
+
+        let update_version_ready = match &st.update_status {
+            crate::updater::UpdateStatus::ReadyToRestart { version, .. } => version.clone(),
+            _ => String::new(),
+        };
+
+        let snap = ChromeStateSnapshot {
+            msg_type: "state",
+            tabs,
+            active_tab_id: st.active_tab_id,
+            workspaces,
+            active_workspace_id: st.active_workspace_id,
+            maximized,
+            sidebar_open: st.sidebar_open,
+            is_private: st.is_private,
+            motion_mode: st.config.motion_mode.as_str(),
+            update_version_ready,
+        };
+        let json = serde_json::to_string(&snap).unwrap_or_default();
+        (chrome_wv.clone(), json)
+    };
+
+    post_json_to_webview(&chrome_wv, &payload);
+}
+
+fn push_sidebar_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (sb_wv, payload) = {
+        let st = state_rc.borrow();
+        let Some(ref sb_wv) = st.sidebar_webview else {
+            return;
+        };
+        let q = st.sidebar_query.trim();
+        let bookmarks = st.storage.search_bookmarks(q, 100);
+        let history = st.storage.search_history(q, 100);
+        let vault_unlocked = st.vault.is_unlocked();
+        let vault_entries = if vault_unlocked {
+            st.storage
+                .list_vault_credentials()
+                .into_iter()
+                .map(|r| VaultEntryDto {
+                    id: r.id,
+                    origin: r.origin,
+                    username: r.username,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let notes = st.storage.list_notes(q);
+        let active_origin = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .and_then(|t| normalize_origin(&t.url))
+            .unwrap_or_default();
+
+        let snap = SidebarStateSnapshot {
+            msg_type: "sidebar_state",
+            panel: st.sidebar_panel.as_str(),
+            query: st.sidebar_query.clone(),
+            bookmarks,
+            history,
+            downloads: st.downloads.clone(),
+            vault_unlocked,
+            vault_entries,
+            notes,
+            active_origin,
+            motion_mode: st.config.motion_mode.as_str(),
+        };
+        let json = serde_json::to_string(&snap).unwrap_or_default();
+        (sb_wv.clone(), json)
+    };
+
+    post_json_to_webview(&sb_wv, &payload);
+}
+
+fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, payload) = {
+        let st = state_rc.borrow();
+        let targets: Vec<ICoreWebView2> = st
+            .tabs
+            .iter()
+            .filter(|t| t.url == SETTINGS_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        let snap = SettingsStateSnapshot {
+            msg_type: "settings_state",
+            config: st.config.clone(),
+            gestures: st.gestures.clone(),
+            keywords: st.search_keywords.clone(),
+            filter_files: st.adblock.list_filter_files(),
+            paused_hosts: st.adblock.paused_hosts(),
+            zapper_rules: st.adblock.list_zapper_rules(),
+            site_prefs: st.storage.list_site_prefs(),
+            adblock_from_cache: st.adblock.loaded_from_cache(),
+            detected_browsers: detect_browsers(),
+            update_status: st.update_status.clone(),
+            repo_url: crate::updater::REPO_URL,
+        };
+        (targets, serde_json::to_string(&snap).unwrap_or_default())
+    };
+    for wv in targets {
+        post_json_to_webview(&wv, &payload);
+    }
+}
+
+fn broadcast_settings_status(state_rc: &Rc<RefCell<AppState>>, target: &'static str, text: &str) {
+    let targets: Vec<ICoreWebView2> = state_rc
+        .borrow()
+        .tabs
+        .iter()
+        .filter(|t| t.url == SETTINGS_URL)
+        .filter_map(|t| t.webview.clone())
+        .collect();
+    if let Ok(json) = serde_json::to_string(&SettingsStatusPayload {
+        msg_type: "settings_status",
+        target,
+        text: text.to_string(),
+    }) {
+        for wv in targets {
+            post_json_to_webview(&wv, &json);
+        }
+    }
+}
+
+fn push_toast(state_rc: &Rc<RefCell<AppState>>, text: &str) {
+    let chrome_wv = state_rc.borrow().chrome_webview.clone();
+    if let Some(wv) = chrome_wv {
+        let payload = ToastPayload {
+            msg_type: "toast",
+            text: text.to_string(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            post_json_to_webview(&wv, &json);
+        }
+    }
+}
+
+pub fn save_session_now(state_rc: &Rc<RefCell<AppState>>) {
+    let st = state_rc.borrow();
+    if !st.save_session_enabled || st.is_private || st.tabs.is_empty() || st.window_id.is_empty() {
+        return;
+    }
+    let placement = crate::window::capture_window_placement(st.hwnd)
+        .or_else(|| st.storage.load_window_placement())
+        .unwrap_or(WindowPlacement {
+            x: 100,
+            y: 100,
+            width: 1280,
+            height: 820,
+            maximized: false,
+        });
+    let items: Vec<(String, String, bool, bool, i64)> = st
+        .tabs
+        .iter()
+        .map(|t| {
+            (
+                t.url.clone(),
+                t.title.clone(),
+                t.id == st.active_tab_id,
+                t.pinned,
+                t.workspace_id,
+            )
+        })
+        .collect();
+    st.storage
+        .save_window_session(&st.window_id, st.active_workspace_id, &placement, &items);
+}
+
+fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let args = {
+        let mut st = state_rc.borrow_mut();
+        let env = st.environment.clone();
+        let hwnd = st.hwnd;
+        let adblock = st.adblock.clone();
+        let is_private = st.is_private;
+        if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if tab.controller.is_none() && !tab.is_creating {
+                tab.is_creating = true;
+                tab.sleep_state = TabSleepState::Active;
+                tab.last_active_at = Instant::now();
+                env.map(|e| (e, hwnd, tab.url.clone(), adblock, is_private))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((env, hwnd, url, adblock, is_private)) = args {
+        create_tab_webview(&env, hwnd, tab_id, url, adblock, is_private);
+    }
+}
+
+fn collect_speed_dial_suggestions(st: &AppState, tiles: &[SpeedDialTile]) -> Vec<SpeedDialSuggestion> {
+    const MAX_SUGGESTIONS: usize = 8;
+    let mut seen: std::collections::HashSet<String> = tiles
+        .iter()
+        .map(|t| t.url.trim().trim_end_matches('/').to_ascii_lowercase())
+        .collect();
+
+    let mut out = Vec::new();
+    for (title, url, badge) in st.storage.recent_speed_dial_suggestions(MAX_SUGGESTIONS) {
+        let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if seen.insert(norm) {
+            out.push(SpeedDialSuggestion { title, url, badge });
+        }
+    }
+
+    if out.len() < MAX_SUGGESTIONS {
+        for tab in &st.tabs {
+            let lower = tab.url.trim().to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                continue;
+            }
+            let norm = tab.url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if !seen.insert(norm) {
+                continue;
+            }
+            let title = if tab.title.trim().is_empty() {
+                tab.url.trim().to_string()
+            } else {
+                tab.title.trim().to_string()
+            };
+            let badge = derive_badge(&title, &tab.url);
+            out.push(SpeedDialSuggestion {
+                title,
+                url: tab.url.trim().to_string(),
+                badge,
+            });
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn push_speed_dial_to_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let (wv, tiles, recent, motion_mode, uncached) = {
+        let st = state_rc.borrow();
+        let wv = st
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.webview.clone());
+        let tiles = st.storage.list_speed_dial();
+        let mut uncached = Vec::new();
+        for tile in &tiles {
+            if tile.favicon_data.is_empty() {
+                let host = extract_host(&tile.url);
+                if !host.is_empty() && !st.storage.has_host_favicon(&host) {
+                    uncached.push((host.clone(), format!("https://{host}/favicon.ico")));
+                }
+            }
+        }
+        let recent = collect_speed_dial_suggestions(&st, &tiles);
+        (wv, tiles, recent, st.config.motion_mode.as_str(), uncached)
+    };
+    for (host, url) in uncached {
+        spawn_favicon_fetch(host, url);
+    }
+    if let Some(wv) = wv {
+        if let Ok(json) = serde_json::to_string(&SpeedDialPayload {
+            msg_type: "speed_dial_tiles",
+            tiles,
+            recent,
+            motion_mode,
+        }) {
+            post_json_to_webview(&wv, &json);
+        }
+    }
+}
+
+fn broadcast_speed_dial(state_rc: &Rc<RefCell<AppState>>) {
+    let (targets, tiles, recent, motion_mode, uncached) = {
+        let st = state_rc.borrow();
+        let targets: Vec<ICoreWebView2> = st
+            .tabs
+            .iter()
+            .filter(|t| t.url == NEWTAB_URL)
+            .filter_map(|t| t.webview.clone())
+            .collect();
+        let tiles = st.storage.list_speed_dial();
+        let mut uncached = Vec::new();
+        for tile in &tiles {
+            if tile.favicon_data.is_empty() {
+                let host = extract_host(&tile.url);
+                if !host.is_empty() && !st.storage.has_host_favicon(&host) {
+                    uncached.push((host.clone(), format!("https://{host}/favicon.ico")));
+                }
+            }
+        }
+        let recent = collect_speed_dial_suggestions(&st, &tiles);
+        (targets, tiles, recent, st.config.motion_mode.as_str(), uncached)
+    };
+    for (host, url) in uncached {
+        spawn_favicon_fetch(host, url);
+    }
+    if let Ok(json) = serde_json::to_string(&SpeedDialPayload {
+        msg_type: "speed_dial_tiles",
+        tiles,
+        recent,
+        motion_mode,
+    }) {
+        for wv in targets {
+            post_json_to_webview(&wv, &json);
+        }
+    }
+}
+
+pub fn parse_chrome_message(raw: &str) {
+    let Ok(msg) = serde_json::from_str::<RawChromeMessage>(raw) else {
+        return;
+    };
+    let ev = match msg.msg_type.as_str() {
+        "chrome_ready" => AppEvent::ChromeUiLoaded,
+        "toggle_sidebar" => AppEvent::ToggleSidebar,
+        "new_tab" => AppEvent::NewTab {
+            url: NEWTAB_URL.to_string(),
+            activate: true,
+        },
+        "close_tab" => AppEvent::CloseTab(msg.tab_id),
+        "switch_tab" => {
+            let Some(id) = msg.tab_id else { return };
+            AppEvent::SwitchTab(id)
+        }
+        "toggle_pin" => {
+            let Some(id) = msg.tab_id else { return };
+            AppEvent::TogglePin(id)
+        }
+        "reorder_tab" => {
+            let (Some(from_id), Some(to_id)) = (msg.from_id, msg.to_id) else {
+                return;
+            };
+            AppEvent::ReorderTab { from_id, to_id }
+        }
+        "toggle_mute" => {
+            let Some(id) = msg.tab_id else { return };
+            AppEvent::ToggleMute(id)
+        }
+        "navigate" => {
+            let Some(input) = msg.input else { return };
+            AppEvent::NavigateInput(input)
+        }
+        "omnibox_query" => AppEvent::OmniboxQuery {
+            query: msg.query.unwrap_or_default(),
+            left: msg.left.unwrap_or(100.0),
+            width: msg.width.unwrap_or(600.0),
+            allow_autocomplete: msg.allow_autocomplete.unwrap_or(false),
+        },
+        "omnibox_move" => AppEvent::OmniboxMove(msg.delta.unwrap_or(1)),
+        "omnibox_submit" => AppEvent::OmniboxSubmit(msg.input.unwrap_or_default()),
+        "hide_overlay" => AppEvent::HideOverlay,
+        "go_back" => AppEvent::GoBack,
+        "go_forward" => AppEvent::GoForward,
+        "reload_or_stop" => AppEvent::ReloadOrStop,
+        "toggle_shield" => AppEvent::ToggleShield,
+        "start_element_zapper" => AppEvent::StartElementZapper,
+        "apply_update_restart" => AppEvent::ApplyUpdateAndRestart,
+        "open_tab_menu" => {
+            let Some(tab_id) = msg.tab_id else { return };
+            AppEvent::OpenTabMenu {
+                tab_id,
+                x: msg.x.unwrap_or(100.0),
+                y: msg.y.unwrap_or(36.0),
+            }
+        }
+        "open_workspace_menu" => AppEvent::OpenWorkspaceMenu {
+            x: msg.x.unwrap_or(40.0),
+            y: msg.y.unwrap_or(36.0),
+        },
+        "window_drag" => AppEvent::WindowDrag,
+        "window_minimize" => AppEvent::WindowMinimize,
+        "window_toggle_maximize" => AppEvent::WindowToggleMaximize,
+        "window_close" => AppEvent::WindowClose,
+        _ => return,
+    };
+    enqueue_event(ev);
+}
+
+pub fn parse_sidebar_message(raw: &str) {
+    let Ok(msg) = serde_json::from_str::<RawSidebarMessage>(raw) else {
+        return;
+    };
+    let ev = match msg.msg_type.as_str() {
+        "sidebar_ready" => AppEvent::SidebarLoaded,
+        "sidebar_select_panel" => {
+            let p = SidebarPanel::from_str(msg.panel.as_deref().unwrap_or("bookmarks"));
+            AppEvent::SidebarSelectPanel(p)
+        }
+        "sidebar_search" => AppEvent::SidebarSearch {
+            query: msg.query.unwrap_or_default(),
+        },
+        "sidebar_open_url" => {
+            let Some(url) = msg.url else { return };
+            AppEvent::SidebarOpenUrl(url)
+        }
+        "sidebar_delete_bookmark" => {
+            let Some(url) = msg.url else { return };
+            AppEvent::SidebarDeleteBookmark(url)
+        }
+        "sidebar_clear_history" => AppEvent::SidebarClearHistory,
+        "sidebar_reveal_download" => {
+            let Some(path) = msg.path else { return };
+            AppEvent::SidebarRevealDownload(path)
+        }
+        "vault_unlock" => AppEvent::VaultUnlockRequest(PendingVaultAction::JustUnlock),
+        "vault_lock" => AppEvent::VaultLock,
+        "vault_add" => {
+            let (Some(origin), Some(password)) = (msg.origin, msg.password) else {
+                return;
+            };
+            AppEvent::VaultAdd {
+                origin,
+                username: msg.username.unwrap_or_default(),
+                password,
+            }
+        }
+        "vault_fill_id" => {
+            let Some(id) = msg.id else { return };
+            AppEvent::VaultFillId(id)
+        }
+        "vault_copy_id" => {
+            let Some(id) = msg.id else { return };
+            AppEvent::VaultCopyId(id)
+        }
+        "vault_delete_id" => {
+            let Some(id) = msg.id else { return };
+            AppEvent::VaultDeleteId(id)
+        }
+        "vault_generate_password" => AppEvent::VaultGeneratePassword {
+            passphrase: msg.passphrase.unwrap_or(false),
+        },
+        "note_create" => AppEvent::NoteCreate {
+            title: msg.title.unwrap_or_default(),
+            body: msg.body.unwrap_or_default(),
+            source_url: msg.url.unwrap_or_default(),
+        },
+        "note_update" => {
+            let Some(id) = msg.id else { return };
+            AppEvent::NoteUpdate {
+                id,
+                title: msg.title.unwrap_or_default(),
+                body: msg.body.unwrap_or_default(),
+            }
+        }
+        "note_delete" => {
+            let Some(id) = msg.id else { return };
+            AppEvent::NoteDelete(id)
+        }
+        _ => return,
+    };
+    enqueue_event(ev);
+}
+
+pub fn parse_overlay_message(raw: &str) {
+    let Ok(msg) = serde_json::from_str::<RawOverlayMessage>(raw) else {
+        return;
+    };
+    match msg.msg_type.as_str() {
+        "palette_query" => enqueue_event(AppEvent::PaletteQuery(msg.query.unwrap_or_default())),
+        "overlay_select" => {
+            if let Some(index) = msg.index {
+                enqueue_event(AppEvent::OverlaySelect {
+                    index,
+                    new_tab: msg.new_tab.unwrap_or(false),
+                });
+            }
+        }
+        "save_login_confirm" => enqueue_event(AppEvent::SaveLoginConfirm),
+        "find_query" => enqueue_event(AppEvent::FindQuery {
+            query: msg.query.unwrap_or_default(),
+            backwards: msg.backwards.unwrap_or(false),
+        }),
+        "hide_overlay" => enqueue_event(AppEvent::HideOverlay),
+        "overlay_prompt_submit" => {
+            if let (Some(action), Some(value)) = (msg.action, msg.value) {
+                enqueue_event(AppEvent::OverlayPromptSubmit { action, value });
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_content_message(tab_id: u64, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<RawContentMessage>(raw) else {
+        return;
+    };
+    match msg.msg_type.as_str() {
+        "gesture" => {
+            let Some(stroke) = msg.stroke else { return };
+            let ctx = msg.context.unwrap_or(RawGestureContext {
+                kind: Some("page".to_string()),
+                url: None,
+                text: None,
+            });
+            enqueue_event(AppEvent::Gesture {
+                stroke,
+                shift: msg.shift.unwrap_or(false),
+                context: GestureContextPayload {
+                    kind: ctx.kind.unwrap_or_else(|| "page".to_string()),
+                    url: ctx.url.unwrap_or_default(),
+                    text: ctx.text.unwrap_or_default(),
+                },
+            });
+        }
+        "navigate_input" => {
+            if let Some(input) = msg.input {
+                enqueue_event(AppEvent::NavigateInput(input));
+            }
+        }
+        "speed_dial_ready" => enqueue_event(AppEvent::SpeedDialReady(tab_id)),
+        "speed_dial_add" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::SpeedDialAdd {
+                    title: msg.title.unwrap_or_default(),
+                    url,
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "speed_dial_edit" => {
+            if let (Some(id), Some(url)) = (msg.id, msg.url) {
+                enqueue_event(AppEvent::SpeedDialEdit {
+                    id,
+                    title: msg.title.unwrap_or_default(),
+                    url,
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "speed_dial_reorder" => {
+            if let (Some(from_id), Some(to_id)) = (msg.from_id, msg.to_id) {
+                enqueue_event(AppEvent::SpeedDialReorder { from_id, to_id });
+            }
+        }
+        "speed_dial_remove" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::SpeedDialRemove(id));
+            }
+        }
+        "vault_capture" => {
+            if let Some(password) = msg.password {
+                if !password.is_empty() {
+                    enqueue_event(AppEvent::VaultCapture {
+                        tab_id,
+                        username: msg.username.unwrap_or_default(),
+                        password,
+                    });
+                }
+            }
+        }
+        "vault_field_focus" => {
+            if let (Some(left), Some(top), Some(width), Some(bottom)) =
+                (msg.left, msg.top, msg.width, msg.bottom)
+            {
+                enqueue_event(AppEvent::VaultFieldFocus {
+                    tab_id,
+                    left,
+                    top,
+                    width,
+                    bottom,
+                    is_password: msg.is_password.unwrap_or(false),
+                });
+            }
+        }
+        "vault_field_blur" => enqueue_event(AppEvent::VaultFieldBlur),
+        "allow_http_host" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::AllowHttpHost { tab_id, url });
+            }
+        }
+        "settings_ready" => enqueue_event(AppEvent::SettingsReady),
+        "settings_save_config" => {
+            let preset = match msg.doh_preset.as_deref() {
+                Some("cloudflare") => DohPreset::Cloudflare,
+                Some("quad9") => DohPreset::Quad9,
+                Some("mullvad") => DohPreset::Mullvad,
+                Some("custom") => DohPreset::Custom,
+                _ => DohPreset::System,
+            };
+            let motion_mode = match msg.motion_mode.as_deref() {
+                Some("reduced") => MotionMode::Reduced,
+                Some("off") => MotionMode::Off,
+                _ => MotionMode::Full,
+            };
+            enqueue_event(AppEvent::SettingsSaveConfig {
+                https_only: msg.https_only.unwrap_or(true),
+                doh_preset: preset,
+                doh_custom_url: msg.doh_custom_url.unwrap_or_default(),
+                soft_min: msg.soft_min.unwrap_or(15),
+                deep_min: msg.deep_min.unwrap_or(60),
+                require_hello: msg.require_hello.unwrap_or(true),
+                auto_lock_min: msg.auto_lock_min.unwrap_or(15),
+                motion_mode,
+                strip_tracking_params: msg.strip_tracking_params.unwrap_or(true),
+            });
+        }
+        "settings_remove_https_exception" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsRemoveHttpsException(host));
+            }
+        }
+        "settings_save_gestures" => {
+            if let Some(gestures) = msg.gestures {
+                enqueue_event(AppEvent::SettingsSaveGestures(gestures));
+            }
+        }
+        "settings_reset_gestures" => enqueue_event(AppEvent::SettingsResetGestures),
+        "settings_upsert_keyword" => {
+            if let (Some(k), Some(n), Some(t)) = (msg.keyword, msg.name, msg.url_template) {
+                enqueue_event(AppEvent::SettingsUpsertKeyword {
+                    keyword: k,
+                    name: n,
+                    url_template: t,
+                });
+            }
+        }
+        "settings_delete_keyword" => {
+            if let Some(k) = msg.keyword {
+                enqueue_event(AppEvent::SettingsDeleteKeyword(k));
+            }
+        }
+        "settings_resume_host" => {
+            if let Some(h) = msg.host {
+                enqueue_event(AppEvent::SettingsResumeHost(h));
+            }
+        }
+        "settings_update_filters" => enqueue_event(AppEvent::SettingsUpdateFilters),
+        "settings_import_bookmarks" => {
+            if let Some(bid) = msg.browser_id {
+                enqueue_event(AppEvent::SettingsImportBookmarks(bid));
+            }
+        }
+        "settings_import_csv" => {
+            if let Some(csv) = msg.csv {
+                enqueue_event(AppEvent::SettingsImportCsv(csv));
+            }
+        }
+        "zapper_add_rule" => {
+            if let Some(selector) = msg.selector {
+                enqueue_event(AppEvent::ZapperAddRule { tab_id, selector });
+            }
+        }
+        "clip_selection_result" => {
+            enqueue_event(AppEvent::ClipSelectionResult(msg.text.unwrap_or_default()));
+        }
+        "settings_remove_zapper_rule" => {
+            if let Some(rule) = msg.rule {
+                enqueue_event(AppEvent::SettingsRemoveZapperRule(rule));
+            }
+        }
+        "settings_upsert_site_css" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsUpsertSiteCss {
+                    host,
+                    css: msg.css.unwrap_or_default(),
+                });
+            }
+        }
+        "settings_reset_site_pref" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsResetSitePref(host));
+            }
+        }
+        "register_default_browser" => enqueue_event(AppEvent::RegisterDefaultBrowser),
+        "settings_check_updates" => enqueue_event(AppEvent::CheckForUpdates { manual: true }),
+        "settings_apply_update" => enqueue_event(AppEvent::ApplyUpdateAndRestart),
+        _ => {}
+    }
+}
+
+fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
+    match event {
+        AppEvent::EnvironmentReady(env) => {
+            let (hwnd, ov_hwnd) = {
+                let mut st = state_rc.borrow_mut();
+                st.environment = Some(env.clone());
+                (st.hwnd, st.overlay_hwnd)
+            };
+            create_chrome_webview(&env, hwnd);
+            create_sidebar_webview(&env, hwnd);
+            create_overlay_webview(&env, ov_hwnd);
+        }
+
+        AppEvent::SidebarReady(ctrl, wv) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_controller = Some(ctrl);
+                st.sidebar_webview = Some(wv);
+            }
+            layout_webviews(state_rc);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::SidebarLoaded => {
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::OverlayReady(ctrl, wv) => {
+            let mut st = state_rc.borrow_mut();
+            st.overlay_controller = Some(ctrl);
+            st.overlay_webview = Some(wv);
+        }
+
+        AppEvent::ChromeReady(controller, webview) => {
+            let active_to_load = {
+                let mut st = state_rc.borrow_mut();
+                st.chrome_controller = Some(controller);
+                st.chrome_webview = Some(webview);
+
+                let restored = if st.restore_existing_session
+                    && st.save_session_enabled
+                    && !st.is_private
+                    && !st.window_id.is_empty()
+                {
+                    st.storage.load_window_tabs(&st.window_id)
+                } else {
+                    Vec::new()
+                };
+
+                if !restored.is_empty() {
+                    let mut chosen_active = 0u64;
+                    for saved in restored {
+                        let id = st.next_tab_id;
+                        st.next_tab_id += 1;
+                        let title = if saved.title.is_empty() {
+                            default_title_for_url(&saved.url)
+                        } else {
+                            saved.title
+                        };
+                        if saved.is_active {
+                            chosen_active = id;
+                        }
+                        let ws_id = if st.workspaces.iter().any(|w| w.id == saved.workspace_id) {
+                            saved.workspace_id
+                        } else {
+                            st.active_workspace_id
+                        };
+                        st.tabs.push(make_tab(id, ws_id, saved.url, title, saved.is_pinned));
+                    }
+                    sort_pinned_tabs(&mut st.tabs);
+                    if chosen_active == 0 {
+                        chosen_active = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.workspace_id == st.active_workspace_id)
+                            .map(|t| t.id)
+                            .unwrap_or(st.tabs[0].id);
+                    }
+                    if let Some(ws_id) = st.tabs.iter().find(|t| t.id == chosen_active).map(|t| t.workspace_id) {
+                        st.active_workspace_id = ws_id;
+                    }
+                    st.active_tab_id = chosen_active;
+                    record_tab_active(&mut st.tab_mru, chosen_active);
+                    chosen_active
+                } else {
+                    let id = st.next_tab_id;
+                    st.next_tab_id += 1;
+                    let url = st.initial_url.clone();
+                    let title = default_title_for_url(&url);
+                    let ws_id = st.active_workspace_id;
+                    st.tabs.push(make_tab(id, ws_id, url, title, false));
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                    id
+                }
+            };
+
+            layout_webviews(state_rc);
+            ensure_tab_loaded(state_rc, active_to_load);
+            save_session_now(state_rc);
+            let should_check = {
+                let st = state_rc.borrow();
+                !st.is_private && crate::window::count_other_normal_edgey_windows(st.hwnd) == 0
+            };
+            if should_check {
+                crate::updater::check_for_updates_async(false, 4);
+            }
+        }
+
+        AppEvent::ChromeUiLoaded => {
+            state_rc.borrow_mut().chrome_ui_loaded = true;
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::TabReady {
+            tab_id,
+            controller,
+            webview,
+            initial_url,
+        } => {
+            let wv_for_nav = webview.clone();
+            let (activate, awaiting_first_load) = {
+                let mut st = state_rc.borrow_mut();
+                let awaiting = initial_url == NEWTAB_URL || initial_url == SETTINGS_URL;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.controller = Some(controller);
+                    tab.webview = Some(webview);
+                    tab.is_creating = false;
+                    tab.awaiting_first_load = awaiting;
+                    tab.sleep_state = TabSleepState::Active;
+                } else {
+                    unsafe {
+                        let _ = controller.Close();
+                    }
+                    return;
+                }
+                (st.active_tab_id == tab_id, awaiting)
+            };
+            crate::webview::navigate_tab(&wv_for_nav, &initial_url);
+            layout_webviews(state_rc);
+            if activate && !awaiting_first_load {
+                let st = state_rc.borrow();
+                if let Some(ctrl) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.controller.as_ref())
+                {
+                    unsafe {
+                        let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
+                }
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::NewTab { url, activate } => {
+            hide_overlay_if_open(state_rc);
+            let tab_id = {
+                let mut st = state_rc.borrow_mut();
+                let resolved = resolve_input_with_keywords(&url, &st.search_keywords);
+                let id = st.next_tab_id;
+                st.next_tab_id += 1;
+                let title = default_title_for_url(&resolved);
+                let ws_id = st.active_workspace_id;
+                st.tabs.push(make_tab(id, ws_id, resolved, title, false));
+                if activate {
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                }
+                id
+            };
+            ensure_tab_loaded(state_rc, tab_id);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::NewWindow => {
+            hide_overlay_if_open(state_rc);
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe).arg("--new-window").spawn();
+            }
+        }
+
+        AppEvent::NewPrivateWindow => {
+            hide_overlay_if_open(state_rc);
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe).arg("--private").spawn();
+            }
+        }
+
+        AppEvent::CloseAllWindows => {
+            hide_overlay_if_open(state_rc);
+            let hwnd = state_rc.borrow().hwnd;
+            crate::window::broadcast_exit_all(hwnd);
+        }
+
+        AppEvent::MoveTabToNewWindow(tab_id) => {
+            hide_overlay_if_open(state_rc);
+            let url = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.clone())
+            };
+            if let Some(url) = url {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("--new-window");
+                    if url != NEWTAB_URL {
+                        cmd.arg(&url);
+                    }
+                    let _ = cmd.spawn();
+                }
+                handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
+            }
+        }
+
+        AppEvent::CloseTab(opt_id) => {
+            hide_overlay_if_open(state_rc);
+            let need_switch_load = {
+                let mut st = state_rc.borrow_mut();
+                let target_id = opt_id.unwrap_or(st.active_tab_id);
+                let Some(idx) = st.tabs.iter().position(|t| t.id == target_id) else {
+                    return;
+                };
+                if st.tabs.len() <= 1 {
+                    if st.tabs[idx].url == NEWTAB_URL {
+                        return;
+                    }
+                    let removed = st.tabs.remove(idx);
+                    st.tab_mru.retain(|&id| id != target_id);
+                    let removed_ws = removed.workspace_id;
+                    if !st.is_private && removed.url != NEWTAB_URL {
+                        st.storage.push_closed_tab(&removed.url, &removed.title);
+                    }
+                    if let Some(ctrl) = removed.controller {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    let id = st.next_tab_id;
+                    st.next_tab_id += 1;
+                    st.tabs.push(make_tab(
+                        id,
+                        removed_ws,
+                        NEWTAB_URL.to_string(),
+                        default_title_for_url(NEWTAB_URL),
+                        false,
+                    ));
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                    Some(id)
+                } else {
+                    let removed = st.tabs.remove(idx);
+                    st.tab_mru.retain(|&id| id != target_id);
+                    let removed_ws = removed.workspace_id;
+                    if !st.is_private && removed.url != NEWTAB_URL {
+                        st.storage.push_closed_tab(&removed.url, &removed.title);
+                    }
+                    if let Some(ctrl) = removed.controller {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    if st.active_tab_id == target_id {
+                        let same_ws_ids: Vec<u64> = st
+                            .tabs
+                            .iter()
+                            .filter(|t| t.workspace_id == removed_ws)
+                            .map(|t| t.id)
+                            .collect();
+                        let next_id = if !same_ws_ids.is_empty() {
+                            pick_next_active_tab(&same_ws_ids, 0, &st.tab_mru)
+                                .expect("same_ws_ids is non-empty")
+                        } else {
+                            // Keep user in their workspace by spawning a fresh Speed Dial tab
+                            let id = st.next_tab_id;
+                            st.next_tab_id += 1;
+                            st.tabs.push(make_tab(
+                                id,
+                                removed_ws,
+                                NEWTAB_URL.to_string(),
+                                default_title_for_url(NEWTAB_URL),
+                                false,
+                            ));
+                            id
+                        };
+                        st.active_tab_id = next_id;
+                        record_tab_active(&mut st.tab_mru, next_id);
+                        if let Some(t) = st.tabs.iter_mut().find(|t| t.id == next_id) {
+                            t.last_active_at = Instant::now();
+                            if t.sleep_state == TabSleepState::SoftSleeping {
+                                if let Some(ref wv) = t.webview {
+                                    resume_tab_webview(wv);
+                                }
+                                t.sleep_state = TabSleepState::Active;
+                            } else if t.sleep_state == TabSleepState::DeepDiscarded {
+                                t.sleep_state = TabSleepState::Active;
+                            }
+                        }
+                        Some(next_id)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(id) = need_switch_load {
+                ensure_tab_loaded(state_rc, id);
+            }
+            layout_webviews(state_rc);
+            if need_switch_load.is_some() {
+                focus_active_webview(state_rc);
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::ReopenClosedTab => {
+            if state_rc.borrow().is_private {
+                return;
+            }
+            let popped = state_rc.borrow().storage.pop_closed_tab();
+            if let Some(closed) = popped {
+                enqueue_event(AppEvent::NewTab {
+                    url: closed.url,
+                    activate: true,
+                });
+            }
+        }
+
+        AppEvent::SwitchTab(tab_id) => {
+            hide_overlay_if_open(state_rc);
+            let (changed, to_resume) = {
+                let mut st = state_rc.borrow_mut();
+                if let Some(target_ws) = st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.workspace_id) {
+                    if st.active_tab_id != tab_id || st.active_workspace_id != target_ws {
+                        st.active_workspace_id = target_ws;
+                        st.active_tab_id = tab_id;
+                        record_tab_active(&mut st.tab_mru, tab_id);
+                        let resume_wv = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            tab.last_active_at = Instant::now();
+                            match tab.sleep_state {
+                                TabSleepState::SoftSleeping => {
+                                    tab.sleep_state = TabSleepState::Active;
+                                    tab.webview.clone()
+                                }
+                                TabSleepState::DeepDiscarded => {
+                                    tab.sleep_state = TabSleepState::Active;
+                                    None
+                                }
+                                TabSleepState::Active => None,
+                            }
+                        } else {
+                            None
+                        };
+                        (true, resume_wv)
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                }
+            };
+            if changed {
+                if let Some(wv) = to_resume {
+                    resume_tab_webview(&wv);
+                }
+                ensure_tab_loaded(state_rc, tab_id);
+                layout_webviews(state_rc);
+                focus_active_webview(state_rc);
+                push_chrome_state(state_rc);
+                push_sidebar_state(state_rc);
+                save_session_now(state_rc);
+            }
+        }
+
+        AppEvent::CycleTab(delta) => {
+            let next_id = {
+                let st = state_rc.borrow();
+                let ws_tabs: Vec<u64> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| t.workspace_id == st.active_workspace_id)
+                    .map(|t| t.id)
+                    .collect();
+                if ws_tabs.len() <= 1 {
+                    return;
+                }
+                let cur = ws_tabs
+                    .iter()
+                    .position(|&id| id == st.active_tab_id)
+                    .unwrap_or(0) as isize;
+                let len = ws_tabs.len() as isize;
+                let idx = (cur + delta).rem_euclid(len) as usize;
+                ws_tabs[idx]
+            };
+            handle_event(state_rc, AppEvent::SwitchTab(next_id));
+        }
+
+        AppEvent::TogglePin(tab_id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.pinned = !tab.pinned;
+                }
+                sort_pinned_tabs(&mut st.tabs);
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::ReorderTab { from_id, to_id } => {
+            if from_id == to_id {
+                return;
+            }
+            {
+                let mut st = state_rc.borrow_mut();
+                let from_idx = st.tabs.iter().position(|t| t.id == from_id);
+                let to_idx = st.tabs.iter().position(|t| t.id == to_id);
+                if let (Some(f), Some(t)) = (from_idx, to_idx) {
+                    let item = st.tabs.remove(f);
+                    st.tabs.insert(t, item);
+                    sort_pinned_tabs(&mut st.tabs);
+                }
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::OpenSettings => {
+            let existing = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.url == SETTINGS_URL)
+                .map(|t| t.id);
+            if let Some(id) = existing {
+                handle_event(state_rc, AppEvent::SwitchTab(id));
+            } else {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: SETTINGS_URL.to_string(),
+                        activate: true,
+                    },
+                );
+            }
+        }
+
+        AppEvent::NavigateInput(raw) => {
+            hide_overlay_if_open(state_rc);
+            let (wv_opt, target, active_id) = {
+                let mut st = state_rc.borrow_mut();
+                let target = resolve_input_with_keywords(&raw, &st.search_keywords);
+                let active_id = st.active_tab_id;
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == active_id) else {
+                    return;
+                };
+                tab.url = target.clone();
+                tab.favicon_uri.clear();
+                tab.upgraded_from_http = None;
+                tab.last_active_at = Instant::now();
+                if target == NEWTAB_URL || target == SETTINGS_URL {
+                    tab.title = default_title_for_url(&target);
+                    tab.blocked_count = 0;
+                }
+                (tab.webview.clone(), target, active_id)
+            };
+            if let Some(wv) = wv_opt {
+                crate::webview::navigate_tab(&wv, &target);
+            } else {
+                ensure_tab_loaded(state_rc, active_id);
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::GoBack => {
+            if let Some(wv) = active_webview(state_rc) {
+                webview_go_back(&wv);
+            }
+        }
+
+        AppEvent::GoForward => {
+            if let Some(wv) = active_webview(state_rc) {
+                webview_go_forward(&wv);
+            }
+        }
+
+        AppEvent::ReloadOrStop => {
+            let action = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.is_loading)))
+            };
+            if let Some((wv, loading)) = action {
+                if loading {
+                    webview_stop(&wv);
+                } else {
+                    webview_reload(&wv);
+                }
+            }
+        }
+
+        AppEvent::Reload => {
+            if let Some(wv) = active_webview(state_rc) {
+                webview_reload(&wv);
+            }
+        }
+
+        AppEvent::Stop => {
+            if let Some(wv) = active_webview(state_rc) {
+                webview_stop(&wv);
+            }
+        }
+
+        AppEvent::ToggleShield => {
+            let wv_to_reload = {
+                let st = state_rc.borrow();
+                let active = st.tabs.iter().find(|t| t.id == st.active_tab_id);
+                if let Some(tab) = active {
+                    let host = extract_host(&tab.url);
+                    if !host.is_empty() {
+                        st.adblock.toggle_host(&host);
+                        tab.webview.clone()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(wv) = wv_to_reload {
+                webview_reload(&wv);
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::ToggleMute(tab_id) => {
+            let target = {
+                let mut st = state_rc.borrow_mut();
+                st.tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
+                    t.is_muted = !t.is_muted;
+                    (t.webview.clone(), t.is_muted)
+                })
+            };
+            if let Some((Some(wv), muted)) = target {
+                set_controller_muted(&wv, muted);
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::ToggleBookmark => {
+            let msg = {
+                let st = state_rc.borrow();
+                let Some(tab) = st.tabs.iter().find(|t| t.id == st.active_tab_id) else {
+                    return;
+                };
+                if !tab.url.starts_with("http://") && !tab.url.starts_with("https://") {
+                    None
+                } else if st.storage.toggle_bookmark(&tab.url, &tab.title) {
+                    Some("Bookmarked")
+                } else {
+                    Some("Bookmark removed")
+                }
+            };
+            if let Some(text) = msg {
+                push_toast(state_rc, text);
+                push_sidebar_state(state_rc);
+            }
+        }
+
+        AppEvent::ToggleSidebar => {
+            let (just_opened, sb_wv) = {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_open = !st.sidebar_open;
+                (st.sidebar_open, st.sidebar_webview.clone())
+            };
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            if just_opened {
+                if let Some(wv) = sb_wv {
+                    post_json_to_webview(&wv, r#"{"type":"sidebar_opened"}"#);
+                }
+            }
+        }
+
+        AppEvent::OpenFind => {
+            show_find_overlay(state_rc);
+        }
+
+        AppEvent::FindQuery { query, backwards } => {
+            if let Some(wv) = active_webview(state_rc) {
+                execute_find_in_page(&wv, &query, backwards);
+            }
+        }
+
+        AppEvent::ZoomDelta(delta) => {
+            let res = {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                let info = st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
+                    let next = ((t.zoom_factor + delta) * 10.0).round() / 10.0;
+                    t.zoom_factor = next.clamp(0.5, 3.0);
+                    let host = if t.url.starts_with("http://") || t.url.starts_with("https://") {
+                        extract_host(&t.url)
+                    } else {
+                        String::new()
+                    };
+                    t.controller.clone().map(|c| (c, t.zoom_factor, host))
+                });
+                if let Some((_, z, ref host)) = info {
+                    if !host.is_empty() && !st.is_private {
+                        st.storage.set_site_zoom(host, z);
+                    }
+                }
+                info
+            };
+            if let Some((ctrl, z, _)) = res {
+                set_controller_zoom(&ctrl, z);
+                push_toast(state_rc, &format!("Zoom {}%", (z * 100.0).round() as i32));
+            }
+        }
+
+        AppEvent::ZoomReset => {
+            let res = {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                let info = st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
+                    t.zoom_factor = 1.0;
+                    let host = if t.url.starts_with("http://") || t.url.starts_with("https://") {
+                        extract_host(&t.url)
+                    } else {
+                        String::new()
+                    };
+                    t.controller.clone().map(|c| (c, host))
+                });
+                if let Some((_, ref host)) = info {
+                    if !host.is_empty() && !st.is_private {
+                        st.storage.set_site_zoom(host, 1.0);
+                    }
+                }
+                info
+            };
+            if let Some((ctrl, _)) = res {
+                set_controller_zoom(&ctrl, 1.0);
+                push_toast(state_rc, "Zoom 100%");
+            }
+        }
+
+        // --- Sidebar ---
+        AppEvent::SidebarSelectPanel(panel) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_panel = panel;
+                st.sidebar_query.clear();
+            }
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::SidebarSearch { query } => {
+            state_rc.borrow_mut().sidebar_query = query;
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::SidebarOpenUrl(url) => {
+            handle_event(state_rc, AppEvent::NavigateInput(url));
+        }
+
+        AppEvent::SidebarDeleteBookmark(url) => {
+            state_rc.borrow().storage.toggle_bookmark(&url, "");
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::SidebarClearHistory => {
+            state_rc.borrow().storage.clear_history();
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "History cleared");
+        }
+
+        AppEvent::SidebarRevealDownload(path) => {
+            if !path.is_empty() {
+                let _ = Command::new("explorer.exe")
+                    .arg(format!("/select,{path}"))
+                    .spawn();
+            }
+        }
+
+        // --- Settings ---
+        AppEvent::SettingsReady => {
+            broadcast_settings_state(state_rc);
+            let pending_css = {
+                let mut st = state_rc.borrow_mut();
+                st.pending_settings_css_host.take().map(|host| {
+                    let css = st
+                        .storage
+                        .get_site_prefs(&host)
+                        .map(|p| p.custom_css)
+                        .unwrap_or_default();
+                    let targets: Vec<ICoreWebView2> = st
+                        .tabs
+                        .iter()
+                        .filter(|t| t.url == SETTINGS_URL)
+                        .filter_map(|t| t.webview.clone())
+                        .collect();
+                    (host, css, targets)
+                })
+            };
+            if let Some((host, css, targets)) = pending_css {
+                if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                    "type": "open_site_css",
+                    "host": host,
+                    "css": css,
+                })) {
+                    for wv in targets {
+                        post_json_to_webview(&wv, &json);
+                    }
+                }
+            }
+        }
+
+        AppEvent::SettingsSaveConfig {
+            https_only,
+            doh_preset,
+            doh_custom_url,
+            soft_min,
+            deep_min,
+            require_hello,
+            auto_lock_min,
+            motion_mode,
+            strip_tracking_params,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.https_only = https_only;
+                st.config.doh_preset = doh_preset;
+                st.config.doh_custom_url = doh_custom_url;
+                st.config.hibernation_soft_minutes = soft_min;
+                st.config.hibernation_deep_minutes = deep_min;
+                st.config.vault_require_windows_hello = require_hello;
+                st.config.vault_auto_lock_minutes = auto_lock_min;
+                st.config.motion_mode = motion_mode;
+                st.config.strip_tracking_params = strip_tracking_params;
+                st.config.save(&st.config_path);
+            }
+            broadcast_settings_state(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::SettingsRemoveHttpsException(host) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config
+                    .https_exceptions
+                    .retain(|h| !h.eq_ignore_ascii_case(&host));
+                st.config.save(&st.config_path);
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsSaveGestures(gestures) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.gestures = gestures;
+                st.gestures.save(&default_gestures_path());
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsResetGestures => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.gestures = GestureConfig::default();
+                st.gestures.save(&default_gestures_path());
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsUpsertKeyword {
+            keyword,
+            name,
+            url_template,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage
+                    .upsert_search_keyword(&keyword, &name, &url_template);
+                st.search_keywords = st.storage.list_search_keywords();
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsDeleteKeyword(keyword) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage.delete_search_keyword(&keyword);
+                st.search_keywords = st.storage.list_search_keywords();
+            }
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsResumeHost(host) => {
+            {
+                let st = state_rc.borrow();
+                if !st.adblock.is_host_enabled(&host) {
+                    st.adblock.toggle_host(&host);
+                }
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsUpdateFilters => {
+            let dir = state_rc.borrow().filters_dir.clone();
+            download_easylist_async(dir);
+        }
+
+        AppEvent::AdblockListsDownloaded { ok, message } => {
+            if ok {
+                state_rc.borrow().adblock.reload();
+            }
+            broadcast_settings_state(state_rc);
+            broadcast_settings_status(state_rc, "adblockStatus", &message);
+        }
+
+        AppEvent::SettingsImportBookmarks(browser_id) => {
+            let Some(path) = find_bookmarks_path(&browser_id) else {
+                broadcast_settings_status(state_rc, "importBmStatus", "Bookmark file not found.");
+                return;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                broadcast_settings_status(state_rc, "importBmStatus", "Could not read bookmarks.");
+                return;
+            };
+            let entries = parse_chromium_bookmarks_json(&text);
+            let mut added = 0usize;
+            {
+                let st = state_rc.borrow();
+                for (title, url) in entries {
+                    if st.storage.import_bookmark(&url, &title) {
+                        added += 1;
+                    }
+                }
+            }
+            push_sidebar_state(state_rc);
+            broadcast_settings_status(
+                state_rc,
+                "importBmStatus",
+                &format!("Imported {added} new bookmark(s)."),
+            );
+        }
+
+        AppEvent::SettingsImportCsv(csv) => {
+            let unlocked = state_rc.borrow().vault.is_unlocked();
+            if !unlocked {
+                handle_event(
+                    state_rc,
+                    AppEvent::VaultUnlockRequest(PendingVaultAction::ImportCsv(csv)),
+                );
+                return;
+            }
+            let entries = parse_passwords_csv(&csv);
+            let mut imported = 0usize;
+            {
+                let mut st = state_rc.borrow_mut();
+                st.vault.touch();
+                for (url, user, pass) in entries {
+                    if let Some(origin) = normalize_origin(&url) {
+                        if let Ok((n, ct)) = st.vault.encrypt_password(&origin, &user, &pass) {
+                            st.storage.upsert_vault_credential(&origin, &user, &n, &ct);
+                            imported += 1;
+                        }
+                    }
+                }
+            }
+            push_sidebar_state(state_rc);
+            broadcast_settings_status(
+                state_rc,
+                "importPwStatus",
+                &format!("Imported {imported} login(s) into local DPAPI vault."),
+            );
+        }
+
+        // --- Vault ---
+        AppEvent::VaultUnlockRequest(pending_action) => {
+            let require_hello = state_rc.borrow().config.vault_require_windows_hello;
+            if require_hello {
+                request_windows_hello_async(
+                    "Unlock Edgey Local Password Vault".to_string(),
+                    pending_action,
+                );
+            } else {
+                handle_event(
+                    state_rc,
+                    AppEvent::VaultAuthCompleted {
+                        ok: true,
+                        pending_action,
+                    },
+                );
+            }
+        }
+
+        AppEvent::VaultAuthCompleted { ok, pending_action } => {
+            if !ok {
+                push_toast(state_rc, "Vault unlock canceled");
+                return;
+            }
+            let res = {
+                let mut st = state_rc.borrow_mut();
+                let AppState {
+                    ref mut vault,
+                    ref storage,
+                    ..
+                } = *st;
+                vault.unlock_with_dpapi(storage)
+            };
+            if let Err(err) = res {
+                push_toast(state_rc, &format!("Vault error: {err}"));
+                return;
+            }
+            push_sidebar_state(state_rc);
+            match pending_action {
+                PendingVaultAction::JustUnlock => push_toast(state_rc, "Vault unlocked"),
+                PendingVaultAction::AutofillActive => {
+                    handle_event(state_rc, AppEvent::VaultAutofillActive)
+                }
+                PendingVaultAction::FillCredential(id) => {
+                    handle_event(state_rc, AppEvent::VaultFillId(id))
+                }
+                PendingVaultAction::SavePendingLogin => {
+                    handle_event(state_rc, AppEvent::SaveLoginConfirm)
+                }
+                PendingVaultAction::ImportCsv(csv) => {
+                    handle_event(state_rc, AppEvent::SettingsImportCsv(csv))
+                }
+            }
+        }
+
+        AppEvent::VaultLock => {
+            state_rc.borrow_mut().vault.lock();
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "Vault locked");
+        }
+
+        AppEvent::VaultAdd {
+            origin,
+            username,
+            password,
+        } => {
+            let Some(norm) = normalize_origin(&origin) else {
+                push_toast(state_rc, "Invalid site URL");
+                return;
+            };
+            let res = {
+                let mut st = state_rc.borrow_mut();
+                st.vault.touch();
+                st.vault
+                    .encrypt_password(&norm, &username, &password)
+                    .map(|(n, ct)| st.storage.upsert_vault_credential(&norm, &username, &n, &ct))
+            };
+            match res {
+                Ok(()) => {
+                    push_sidebar_state(state_rc);
+                    push_toast(state_rc, "Login saved");
+                }
+                Err(e) => push_toast(state_rc, &e),
+            }
+        }
+
+        AppEvent::VaultFillId(id) => {
+            let fill = {
+                let mut st = state_rc.borrow_mut();
+                if !st.vault.is_unlocked() {
+                    return;
+                }
+                st.vault.touch();
+                let active_wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| normalize_origin(&t.url).zip(t.webview.clone()));
+                let rec = st
+                    .storage
+                    .list_vault_credentials()
+                    .into_iter()
+                    .find(|r| r.id == id);
+                match (active_wv, rec) {
+                    (Some((active_origin, wv)), Some(r))
+                        if origins_match_site(&active_origin, &r.origin) =>
+                    {
+                        st.vault
+                            .decrypt_password(
+                                &r.origin,
+                                &r.username,
+                                &r.password_nonce,
+                                &r.password_ct,
+                            )
+                            .ok()
+                            .map(|pw| (wv, r.username, pw))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((wv, u, p)) = fill {
+                execute_autofill(&wv, &u, &p);
+                push_toast(state_rc, "Autofilled");
+            }
+        }
+
+        AppEvent::VaultCopyId(id) => {
+            let pw = {
+                let mut st = state_rc.borrow_mut();
+                if !st.vault.is_unlocked() {
+                    return;
+                }
+                st.vault.touch();
+                let rec = st
+                    .storage
+                    .list_vault_credentials()
+                    .into_iter()
+                    .find(|r| r.id == id);
+                rec.and_then(|r| {
+                    st.vault
+                        .decrypt_password(&r.origin, &r.username, &r.password_nonce, &r.password_ct)
+                        .ok()
+                })
+            };
+            if let Some(p) = pw {
+                copy_to_clipboard(&p);
+                push_toast(state_rc, "Password copied");
+            }
+        }
+
+        AppEvent::VaultDeleteId(id) => {
+            state_rc.borrow().storage.delete_vault_credential(id);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::VaultAutofillActive => {
+            let unlocked = state_rc.borrow().vault.is_unlocked();
+            if !unlocked {
+                handle_event(
+                    state_rc,
+                    AppEvent::VaultUnlockRequest(PendingVaultAction::AutofillActive),
+                );
+                return;
+            }
+            let fill = {
+                let mut st = state_rc.borrow_mut();
+                st.vault.touch();
+                let Some(tab) = st.tabs.iter().find(|t| t.id == st.active_tab_id) else {
+                    return;
+                };
+                let (Some(origin), Some(wv)) = (normalize_origin(&tab.url), tab.webview.clone())
+                else {
+                    return;
+                };
+                let recs = st.storage.find_vault_credentials_for_site(&origin);
+                let Some(r) = recs.into_iter().next() else {
+                    push_toast(state_rc, "No saved login for site");
+                    return;
+                };
+                st.vault
+                    .decrypt_password(&r.origin, &r.username, &r.password_nonce, &r.password_ct)
+                    .ok()
+                    .map(|pw| (wv, r.username, pw))
+            };
+            if let Some((wv, u, p)) = fill {
+                execute_autofill(&wv, &u, &p);
+                push_toast(state_rc, "Autofilled");
+            } else {
+                push_toast(state_rc, "Could not decrypt login");
+            }
+        }
+
+        AppEvent::VaultCapture {
+            tab_id,
+            username,
+            password,
+        } => {
+            if state_rc.borrow().is_private {
+                return;
+            }
+            let prompt = {
+                let mut st = state_rc.borrow_mut();
+                let Some(origin) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| normalize_origin(&t.url))
+                else {
+                    return;
+                };
+                if st.vault.is_unlocked() {
+                    let existing = st.storage.find_vault_credentials_for_origin(&origin);
+                    if let Some(m) = existing.into_iter().find(|r| r.username == username) {
+                        if let Ok(pw) = st.vault.decrypt_password(
+                            &m.origin,
+                            &m.username,
+                            &m.password_nonce,
+                            &m.password_ct,
+                        ) {
+                            if pw == password {
+                                return;
+                            }
+                        }
+                    }
+                }
+                st.pending_save_login = Some(PendingLogin {
+                    origin: origin.clone(),
+                    username: username.clone(),
+                    password,
+                });
+                origin
+            };
+            show_save_login_overlay(state_rc, &prompt, &username);
+        }
+
+        AppEvent::VaultFieldFocus {
+            tab_id,
+            left,
+            top,
+            width,
+            bottom,
+            is_password,
+        } => {
+            show_autofill_overlay(state_rc, tab_id, left, top, width, bottom, is_password);
+        }
+
+        AppEvent::VaultFieldBlur => {
+            if state_rc.borrow().overlay_mode == OverlayMode::Autofill {
+                hide_overlay_without_focus(state_rc);
+            }
+        }
+
+        AppEvent::SaveLoginConfirm => {
+            let unlocked = state_rc.borrow().vault.is_unlocked();
+            if !unlocked {
+                hide_overlay_if_open(state_rc);
+                handle_event(
+                    state_rc,
+                    AppEvent::VaultUnlockRequest(PendingVaultAction::SavePendingLogin),
+                );
+                return;
+            }
+            let pending = state_rc.borrow_mut().pending_save_login.take();
+            hide_overlay_if_open(state_rc);
+            if let Some(p) = pending {
+                let res = {
+                    let mut st = state_rc.borrow_mut();
+                    st.vault.touch();
+                    st.vault
+                        .encrypt_password(&p.origin, &p.username, &p.password)
+                        .map(|(n, ct)| {
+                            st.storage
+                                .upsert_vault_credential(&p.origin, &p.username, &n, &ct)
+                        })
+                };
+                if res.is_ok() {
+                    push_sidebar_state(state_rc);
+                    push_toast(state_rc, "Login saved to local vault");
+                }
+            }
+        }
+
+        // --- Downloads ---
+        AppEvent::DownloadStarted { id, path } => {
+            let filename = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Download")
+                .to_string();
+            state_rc.borrow_mut().downloads.insert(
+                0,
+                DownloadItem {
+                    id,
+                    filename,
+                    path,
+                    received_bytes: 0,
+                    status: "Downloading".to_string(),
+                },
+            );
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "Download started");
+        }
+
+        AppEvent::DownloadUpdated {
+            id,
+            received_bytes,
+            status,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == id) {
+                    dl.received_bytes = received_bytes;
+                    dl.status = status;
+                }
+            }
+            push_sidebar_state(state_rc);
+        }
+
+        // --- HTTPS-Only ---
+        AppEvent::HttpsUpgrade {
+            tab_id,
+            original_http,
+            https_url,
+        } => {
+            let wv = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                tab.upgraded_from_http = Some(original_http);
+                tab.url = https_url.clone();
+                tab.webview.clone()
+            };
+            if let Some(wv) = wv {
+                crate::webview::navigate_tab(&wv, &https_url);
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::AllowHttpHost { tab_id, url } => {
+            let wv = {
+                let mut st = state_rc.borrow_mut();
+                let host = extract_host(&url);
+                st.config.add_https_exception(&host);
+                st.config.save(&st.config_path);
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                tab.upgraded_from_http = None;
+                tab.url = url.clone();
+                tab.webview.clone()
+            };
+            if let Some(wv) = wv {
+                crate::webview::navigate_tab(&wv, &url);
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        // --- Maintenance ---
+        AppEvent::MaintenanceTick => {
+            let (vault_locked_now, any_tab_changed) = {
+                let mut st = state_rc.borrow_mut();
+                let auto_lock = st.config.vault_auto_lock_minutes;
+                let locked_now = st.vault.check_auto_lock(auto_lock);
+
+                let soft_secs = st.config.hibernation_soft_minutes * 60;
+                let deep_secs = st.config.hibernation_deep_minutes * 60;
+                let active_id = st.active_tab_id;
+                let mut changed = false;
+
+                for tab in &mut st.tabs {
+                    if tab.id == active_id
+                        || tab.pinned
+                        || tab.is_playing_audio
+                        || tab.url == NEWTAB_URL
+                        || tab.url == SETTINGS_URL
+                    {
+                        continue;
+                    }
+                    let idle = tab.last_active_at.elapsed().as_secs();
+                    if deep_secs > 0 && idle >= deep_secs && tab.controller.is_some() {
+                        if let Some(ctrl) = tab.controller.take() {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        }
+                        tab.webview = None;
+                        tab.sleep_state = TabSleepState::DeepDiscarded;
+                        changed = true;
+                    } else if soft_secs > 0
+                        && idle >= soft_secs
+                        && tab.sleep_state == TabSleepState::Active
+                    {
+                        if let Some(ref wv) = tab.webview {
+                            suspend_tab_webview(wv);
+                            tab.sleep_state = TabSleepState::SoftSleeping;
+                            changed = true;
+                        }
+                    }
+                }
+                (locked_now, changed)
+            };
+            if vault_locked_now {
+                push_sidebar_state(state_rc);
+            }
+            if any_tab_changed {
+                push_chrome_state(state_rc);
+            }
+        }
+
+        AppEvent::HibernateIdleTabs => {
+            let count = {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                let mut n = 0usize;
+                for tab in &mut st.tabs {
+                    if tab.id == active_id
+                        || tab.pinned
+                        || tab.is_playing_audio
+                        || tab.url == NEWTAB_URL
+                        || tab.url == SETTINGS_URL
+                        || tab.sleep_state != TabSleepState::Active
+                    {
+                        continue;
+                    }
+                    if let Some(ref wv) = tab.webview {
+                        suspend_tab_webview(wv);
+                        tab.sleep_state = TabSleepState::SoftSleeping;
+                        n += 1;
+                    }
+                }
+                n
+            };
+            push_chrome_state(state_rc);
+            push_toast(state_rc, &format!("Slept {count} idle tab(s)"));
+        }
+
+        AppEvent::FocusOmnibox => {
+            hide_overlay_without_focus(state_rc);
+            let (chrome_ctrl, chrome_wv) = {
+                let st = state_rc.borrow();
+                (st.chrome_controller.clone(), st.chrome_webview.clone())
+            };
+            if let Some(ctrl) = chrome_ctrl {
+                unsafe {
+                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            }
+            if let Some(wv) = chrome_wv {
+                post_json_to_webview(&wv, r#"{"type":"focus_omnibox"}"#);
+            }
+        }
+
+        AppEvent::OmniboxQuery {
+            query,
+            left,
+            width,
+            allow_autocomplete,
+        } => {
+            show_or_update_omnibox_overlay(state_rc, query, left, width, allow_autocomplete);
+        }
+
+        AppEvent::OmniboxMove(delta) => {
+            let push = {
+                let mut st = state_rc.borrow_mut();
+                if st.overlay_mode != OverlayMode::Omnibox || st.overlay_items.is_empty() {
+                    return;
+                }
+                let len = st.overlay_items.len() as isize;
+                let cur = st.overlay_selected as isize;
+                st.overlay_selected = (cur + delta).rem_euclid(len) as usize;
+                let query = st.overlay_query.clone();
+                let selected = st.overlay_selected;
+                let dtos = build_current_dtos(&st);
+                (
+                    st.overlay_webview.clone(),
+                    dtos,
+                    selected,
+                    query,
+                    st.config.motion_mode.as_str(),
+                )
+            };
+            if let (Some(wv), items, selected, query, motion_mode) = push {
+                send_overlay_state(
+                    &wv,
+                    "omnibox",
+                    items,
+                    selected,
+                    false,
+                    &query,
+                    "",
+                    "",
+                    false,
+                    motion_mode,
+                );
+            }
+        }
+
+        AppEvent::OmniboxSubmit(raw) => {
+            let selected_action = {
+                let st = state_rc.borrow();
+                if st.overlay_mode == OverlayMode::Omnibox && !st.overlay_items.is_empty() {
+                    st.overlay_items.get(st.overlay_selected).cloned()
+                } else {
+                    None
+                }
+            };
+            hide_overlay_if_open(state_rc);
+            if let Some(action) = selected_action {
+                execute_overlay_action(state_rc, action, false);
+            } else if !raw.trim().is_empty() {
+                handle_event(state_rc, AppEvent::NavigateInput(raw));
+            }
+        }
+
+        AppEvent::OpenPalette => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+            }
+            show_or_update_palette(state_rc, String::new(), true);
+        }
+
+        AppEvent::PaletteQuery(query) => {
+            show_or_update_palette(state_rc, query, false);
+        }
+
+        AppEvent::OverlaySelect { index, new_tab } => {
+            let (action, was_omnibox) = {
+                let st = state_rc.borrow();
+                (
+                    st.overlay_items.get(index).cloned(),
+                    st.overlay_mode == OverlayMode::Omnibox,
+                )
+            };
+            let keeps_overlay = action
+                .as_ref()
+                .map(action_transitions_overlay)
+                .unwrap_or(false);
+            if !keeps_overlay {
+                hide_overlay_if_open(state_rc);
+            }
+            if was_omnibox {
+                blur_chrome_omnibox(state_rc);
+            }
+            if let Some(act) = action {
+                execute_overlay_action(state_rc, act, new_tab);
+            }
+        }
+
+        AppEvent::HideOverlay => {
+            hide_overlay_if_open(state_rc);
+        }
+
+        AppEvent::OverlayLostFocus => {
+            let (mode, opened_at) = {
+                let st = state_rc.borrow();
+                (st.overlay_mode, st.overlay_opened_at)
+            };
+            if matches!(
+                mode,
+                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+            ) && opened_at.elapsed() >= std::time::Duration::from_millis(200)
+            {
+                hide_overlay_without_focus(state_rc);
+            }
+        }
+
+        AppEvent::ContentFocused => {
+            let (mode, opened_at) = {
+                let st = state_rc.borrow();
+                (st.overlay_mode, st.overlay_opened_at)
+            };
+            let in_grace = matches!(
+                mode,
+                OverlayMode::Palette | OverlayMode::Find | OverlayMode::Menu | OverlayMode::Prompt
+            ) && opened_at.elapsed() < std::time::Duration::from_millis(200);
+            if !in_grace
+                && matches!(
+                    mode,
+                    OverlayMode::Omnibox
+                        | OverlayMode::Palette
+                        | OverlayMode::Menu
+                        | OverlayMode::Prompt
+                )
+            {
+                hide_overlay_without_focus(state_rc);
+            }
+            blur_chrome_omnibox(state_rc);
+        }
+
+        AppEvent::SwitchWorkspace(ws_id) => {
+            switch_to_workspace(state_rc, ws_id);
+        }
+
+        AppEvent::SwitchWorkspaceByIndex(idx) => {
+            let target = {
+                let mut st = state_rc.borrow_mut();
+                st.workspaces = st.storage.list_workspaces();
+                st.workspaces.get(idx).map(|w| w.id)
+            };
+            if let Some(ws_id) = target {
+                switch_to_workspace(state_rc, ws_id);
+            }
+        }
+
+        AppEvent::CreateWorkspace(name) => {
+            let ws_id = {
+                let mut st = state_rc.borrow_mut();
+                let ws = st.storage.create_workspace(&name);
+                let id = ws.id;
+                st.workspaces.push(ws);
+                id
+            };
+            switch_to_workspace(state_rc, ws_id);
+            push_toast(state_rc, "Workspace created");
+        }
+
+        AppEvent::RenameWorkspace { id, name } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage.rename_workspace(id, &name);
+                if let Some(w) = st.workspaces.iter_mut().find(|w| w.id == id) {
+                    w.name = name.trim().to_string();
+                }
+            }
+            push_chrome_state(state_rc);
+            push_toast(state_rc, "Workspace renamed");
+        }
+
+        AppEvent::DeleteActiveWorkspace => {
+            let fallback = {
+                let mut st = state_rc.borrow_mut();
+                if st.workspaces.len() <= 1 {
+                    push_toast(state_rc, "Cannot delete last workspace");
+                    return;
+                }
+                let del_id = st.active_workspace_id;
+                let Some(next_ws_id) = st
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id != del_id)
+                    .map(|w| w.id)
+                else {
+                    return;
+                };
+                for tab in &mut st.tabs {
+                    if tab.workspace_id == del_id {
+                        tab.workspace_id = next_ws_id;
+                    }
+                }
+                st.storage.delete_workspace(del_id);
+                st.workspaces.retain(|w| w.id != del_id);
+                st.active_workspace_id = next_ws_id;
+                if !st.is_private {
+                    st.storage.save_active_workspace_id(next_ws_id);
+                }
+                next_ws_id
+            };
+            switch_to_workspace(state_rc, fallback);
+            save_session_now(state_rc);
+            push_toast(state_rc, "Workspace deleted (tabs moved)");
+        }
+
+        AppEvent::MoveTabToWorkspace {
+            tab_id,
+            workspace_id,
+        } => {
+            let need_switch = {
+                let mut st = state_rc.borrow_mut();
+                if !st.workspaces.iter().any(|w| w.id == workspace_id) {
+                    return;
+                }
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                let old_ws = tab.workspace_id;
+                tab.workspace_id = workspace_id;
+                if st.active_tab_id == tab_id && old_ws == st.active_workspace_id {
+                    let same_ws: Vec<u64> = st
+                        .tabs
+                        .iter()
+                        .filter(|t| t.workspace_id == old_ws)
+                        .map(|t| t.id)
+                        .collect();
+                    let next_id = if !same_ws.is_empty() {
+                        pick_next_active_tab(&same_ws, 0, &st.tab_mru).unwrap()
+                    } else {
+                        let id = st.next_tab_id;
+                        st.next_tab_id += 1;
+                        st.tabs.push(make_tab(
+                            id,
+                            old_ws,
+                            NEWTAB_URL.to_string(),
+                            default_title_for_url(NEWTAB_URL),
+                            false,
+                        ));
+                        id
+                    };
+                    st.active_tab_id = next_id;
+                    record_tab_active(&mut st.tab_mru, next_id);
+                    Some(next_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(id) = need_switch {
+                ensure_tab_loaded(state_rc, id);
+                layout_webviews(state_rc);
+                focus_active_webview(state_rc);
+            }
+            push_chrome_state(state_rc);
+            save_session_now(state_rc);
+            push_toast(state_rc, "Moved tab");
+        }
+
+        AppEvent::DuplicateTab(tab_id) => {
+            let info = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| (t.url.clone(), t.workspace_id));
+            if let Some((url, ws_id)) = info {
+                let new_id = {
+                    let mut st = state_rc.borrow_mut();
+                    let id = st.next_tab_id;
+                    st.next_tab_id += 1;
+                    let title = default_title_for_url(&url);
+                    st.tabs.push(make_tab(id, ws_id, url, title, false));
+                    st.active_workspace_id = ws_id;
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                    id
+                };
+                ensure_tab_loaded(state_rc, new_id);
+                push_chrome_state(state_rc);
+                save_session_now(state_rc);
+            }
+        }
+
+        AppEvent::HibernateTab(tab_id) => {
+            let did = {
+                let mut st = state_rc.borrow_mut();
+                if st.active_tab_id == tab_id {
+                    push_toast(state_rc, "Cannot hibernate active tab");
+                    return;
+                }
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(ref wv) = t.webview {
+                        suspend_tab_webview(wv);
+                        t.sleep_state = TabSleepState::SoftSleeping;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if did {
+                push_chrome_state(state_rc);
+                push_toast(state_rc, "Tab hibernated");
+            }
+        }
+
+        AppEvent::CloseOtherTabs(keep_id) => {
+            let to_close: Vec<u64> = {
+                let st = state_rc.borrow();
+                let Some(ws_id) = st.tabs.iter().find(|t| t.id == keep_id).map(|t| t.workspace_id)
+                else {
+                    return;
+                };
+                st.tabs
+                    .iter()
+                    .filter(|t| t.workspace_id == ws_id && t.id != keep_id && !t.pinned)
+                    .map(|t| t.id)
+                    .collect()
+            };
+            for id in to_close {
+                handle_event(state_rc, AppEvent::CloseTab(Some(id)));
+            }
+        }
+
+        AppEvent::CloseTabsToRight(anchor_id) => {
+            let to_close: Vec<u64> = {
+                let st = state_rc.borrow();
+                let Some(ws_id) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == anchor_id)
+                    .map(|t| t.workspace_id)
+                else {
+                    return;
+                };
+                let ws_tabs: Vec<(u64, bool)> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| t.workspace_id == ws_id)
+                    .map(|t| (t.id, t.pinned))
+                    .collect();
+                let Some(pos) = ws_tabs.iter().position(|(id, _)| *id == anchor_id) else {
+                    return;
+                };
+                ws_tabs[pos + 1..]
+                    .iter()
+                    .filter(|(_, pinned)| !*pinned)
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
+            for id in to_close {
+                handle_event(state_rc, AppEvent::CloseTab(Some(id)));
+            }
+        }
+
+        AppEvent::OpenTabMenu { tab_id, x, y } => {
+            show_tab_context_menu(state_rc, tab_id, x, y);
+        }
+
+        AppEvent::OpenWorkspaceMenu { x, y } => {
+            show_workspace_menu(state_rc, x, y);
+        }
+
+        AppEvent::OverlayPromptSubmit { action, value } => {
+            hide_overlay_if_open(state_rc);
+            match action.as_str() {
+                "new_workspace" => handle_event(state_rc, AppEvent::CreateWorkspace(value)),
+                "rename_workspace" => {
+                    let id = state_rc.borrow().active_workspace_id;
+                    handle_event(state_rc, AppEvent::RenameWorkspace { id, name: value });
+                }
+                _ => {}
+            }
+        }
+
+        AppEvent::WindowDeactivated => {
+            let mode = state_rc.borrow().overlay_mode;
+            if mode == OverlayMode::Omnibox || mode == OverlayMode::Autofill {
+                hide_overlay_without_focus(state_rc);
+            }
+            blur_chrome_omnibox(state_rc);
+        }
+
+        AppEvent::SpeedDialReady(tab_id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.url = NEWTAB_URL.to_string();
+                }
+            }
+            push_speed_dial_to_tab(state_rc, tab_id);
+        }
+
+        AppEvent::SpeedDialAdd { title, url, folder } => {
+            let resolved = resolve_input_with_keywords(&url, &state_rc.borrow().search_keywords);
+            state_rc
+                .borrow()
+                .storage
+                .add_speed_dial_with_folder(&title, &resolved, &folder);
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::SpeedDialEdit {
+            id,
+            title,
+            url,
+            folder,
+        } => {
+            let resolved = resolve_input_with_keywords(&url, &state_rc.borrow().search_keywords);
+            state_rc
+                .borrow()
+                .storage
+                .update_speed_dial_with_folder(id, &title, &resolved, Some(&folder));
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::SpeedDialReorder { from_id, to_id } => {
+            state_rc.borrow().storage.reorder_speed_dial(from_id, to_id);
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::SpeedDialRemove(id) => {
+            state_rc.borrow().storage.remove_speed_dial(id);
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::WindowDrag => {
+            hide_overlay_if_open(state_rc);
+            let hwnd = state_rc.borrow().hwnd;
+            unsafe {
+                let _ = ReleaseCapture();
+                SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    None,
+                );
+            }
+        }
+
+        AppEvent::WindowMinimize => {
+            hide_overlay_if_open(state_rc);
+            let hwnd = state_rc.borrow().hwnd;
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+
+        AppEvent::WindowToggleMaximize => {
+            hide_overlay_if_open(state_rc);
+            let hwnd = state_rc.borrow().hwnd;
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::WindowClose => {
+            let hwnd = state_rc.borrow().hwnd;
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        AppEvent::TabNavigationStarting { tab_id } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_loading = true;
+                    tab.blocked_count = 0;
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::TabNavigationCompleted { tab_id, success } => {
+            let (
+                inject,
+                site_apply,
+                became_visible,
+                is_active,
+                is_newtab,
+                is_settings,
+                visit,
+                https_fail,
+            ) = {
+                let mut st = state_rc.borrow_mut();
+                let adblock = st.adblock.clone();
+                let active_id = st.active_tab_id;
+                let is_private = st.is_private;
+                let site_pref_lookup = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .map(|t| extract_host(&t.url))
+                    .and_then(|h| st.storage.get_site_prefs(&h));
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_loading = false;
+                    let revealed = tab.awaiting_first_load;
+                    tab.awaiting_first_load = false;
+                    let is_nt = tab.url == NEWTAB_URL;
+                    let is_st = tab.url == SETTINGS_URL;
+
+                    let https_fail = if !success {
+                        tab.upgraded_from_http
+                            .take()
+                            .and_then(|orig| tab.webview.clone().map(|wv| (wv, orig)))
+                    } else {
+                        tab.upgraded_from_http = None;
+                        None
+                    };
+
+                    let visit = if success && !is_private && !is_nt && !is_st {
+                        Some((tab.url.clone(), tab.title.clone()))
+                    } else {
+                        None
+                    };
+                    let host = extract_host(&tab.url);
+                    let css = adblock.cosmetic_hide_css(&tab.url, &host);
+                    let inject = tab.webview.clone().zip(css);
+                    let site_apply = if let Some(pref) = site_pref_lookup {
+                        let zoom = pref.zoom_factor.clamp(0.5, 3.0);
+                        tab.zoom_factor = zoom;
+                        Some((tab.controller.clone(), tab.webview.clone(), zoom, pref.custom_css))
+                    } else {
+                        None
+                    };
+                    (
+                        inject,
+                        site_apply,
+                        revealed,
+                        tab_id == active_id,
+                        is_nt,
+                        is_st,
+                        visit,
+                        https_fail,
+                    )
+                } else {
+                    (None, None, false, false, false, false, None, None)
+                }
+            };
+
+            if let Some((wv, orig_http)) = https_fail {
+                show_https_interstitial(&wv, &orig_http);
+            }
+            if let Some((url, title)) = visit {
+                state_rc.borrow().storage.record_visit(&url, &title);
+            }
+            if is_newtab {
+                push_speed_dial_to_tab(state_rc, tab_id);
+            }
+            if is_settings {
+                broadcast_settings_state(state_rc);
+            }
+            if became_visible {
+                layout_webviews(state_rc);
+                if is_active {
+                    let st = state_rc.borrow();
+                    if let Some(ctrl) = st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.controller.as_ref())
+                    {
+                        unsafe {
+                            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                        }
+                    }
+                }
+            }
+            if let Some((wv, css)) = inject {
+                crate::webview::inject_cosmetic_css(&wv, &css);
+            }
+            if let Some((ctrl_opt, wv_opt, zoom, user_css)) = site_apply {
+                if let Some(ctrl) = ctrl_opt {
+                    set_controller_zoom(&ctrl, zoom);
+                }
+                if let Some(wv) = wv_opt {
+                    if !user_css.trim().is_empty() {
+                        inject_user_css(&wv, &user_css);
+                    }
+                }
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::TabSourceChanged {
+            tab_id,
+            url,
+            can_go_back,
+            can_go_forward,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if !url.starts_with("data:") && url != "about:blank" {
+                        tab.url = url;
+                    }
+                    tab.can_go_back = can_go_back;
+                    tab.can_go_forward = can_go_forward;
+                }
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::TabTitleChanged { tab_id, title } => {
+            let visit = {
+                let mut st = state_rc.borrow_mut();
+                let is_private = st.is_private;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if !title.is_empty() && !title.starts_with("data:") {
+                        tab.title = title.clone();
+                        if !is_private && tab.url != NEWTAB_URL && tab.url != SETTINGS_URL {
+                            Some((tab.url.clone(), title))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((url, title)) = visit {
+                state_rc.borrow().storage.record_visit(&url, &title);
+            }
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::TabFaviconChanged { tab_id, uri } => {
+            let fetch_target = {
+                let mut st = state_rc.borrow_mut();
+                let mut target = None;
+                let tab_url = st
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| {
+                        t.favicon_uri = uri.clone();
+                        t.url.clone()
+                    });
+                if let Some(url) = tab_url {
+                    let host = extract_host(&url);
+                    if !host.is_empty()
+                        && (uri.starts_with("http://") || uri.starts_with("https://"))
+                        && !st.storage.has_host_favicon(&host)
+                    {
+                        target = Some((host, uri));
+                    }
+                }
+                target
+            };
+            if let Some((host, icon_url)) = fetch_target {
+                spawn_favicon_fetch(host, icon_url);
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::TabAudioChanged { tab_id, is_playing } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_playing_audio = is_playing;
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::TabBlockedRequest { tab_id } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.blocked_count = tab.blocked_count.saturating_add(1);
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::Gesture {
+            stroke,
+            shift,
+            context,
+        } => {
+            let action = state_rc
+                .borrow()
+                .gestures
+                .resolve(&context.kind, &stroke, shift);
+            if let Some(action) = action {
+                execute_gesture_action(state_rc, action, context);
+            }
+        }
+
+        AppEvent::CopyText(text) => {
+            copy_to_clipboard(&text);
+        }
+
+        // --- M6: Scratchpad + Password Generator ---
+        AppEvent::NoteCreate {
+            title,
+            body,
+            source_url,
+        } => {
+            state_rc
+                .borrow()
+                .storage
+                .create_note(&title, &body, &source_url);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::NoteUpdate { id, title, body } => {
+            state_rc.borrow().storage.update_note(id, &title, &body);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::NoteDelete(id) => {
+            state_rc.borrow().storage.delete_note(id);
+            push_sidebar_state(state_rc);
+        }
+
+        AppEvent::VaultGeneratePassword { passphrase } => {
+            let pw = generate_password(20, passphrase);
+            copy_to_clipboard(&pw);
+            let sb_wv = state_rc.borrow().sidebar_webview.clone();
+            if let Some(wv) = sb_wv {
+                if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                    "type": "generated_password",
+                    "password": pw,
+                })) {
+                    post_json_to_webview(&wv, &json);
+                }
+            }
+            push_toast(
+                state_rc,
+                if passphrase {
+                    "Passphrase generated & copied"
+                } else {
+                    "Password generated & copied"
+                },
+            );
+        }
+
+        AppEvent::ClipSelectionRequest => {
+            if let Some(wv) = active_webview(state_rc) {
+                clip_active_selection(&wv);
+            }
+        }
+
+        AppEvent::ClipSelectionResult(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                push_toast(state_rc, "Select text on the page first");
+                return;
+            }
+            let (tab_title, tab_url) = {
+                let mut st = state_rc.borrow_mut();
+                let info = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .map(|t| (t.title.clone(), t.url.clone()))
+                    .unwrap_or_default();
+                let note_title = if info.0.trim().is_empty() {
+                    "Clipped snippet".to_string()
+                } else {
+                    format!("Clip: {}", info.0.trim())
+                };
+                st.storage.create_note(&note_title, trimmed, &info.1);
+                st.sidebar_open = true;
+                st.sidebar_panel = SidebarPanel::Notes;
+                st.sidebar_query.clear();
+                info
+            };
+            let _ = (tab_title, tab_url);
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "Clipped to Scratchpad");
+        }
+
+        // --- M7: Zapper + Tracking Stripper + Site CSS/Data ---
+        AppEvent::TrackingStrippedNavigate {
+            tab_id,
+            cleaned_url,
+        } => {
+            let wv = {
+                let mut st = state_rc.borrow_mut();
+                st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| {
+                    t.url = cleaned_url.clone();
+                    t.webview.clone()
+                })
+            };
+            if let Some(wv) = wv {
+                crate::webview::navigate_tab(&wv, &cleaned_url);
+            }
+        }
+
+        AppEvent::StartElementZapper => {
+            let wv = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .and_then(|t| t.webview.clone())
+            };
+            if let Some(wv) = wv {
+                start_element_zapper(&wv);
+            } else {
+                push_toast(state_rc, "Element Zapper works on http/https pages");
+            }
+        }
+
+        AppEvent::ZapperAddRule { tab_id, selector } => {
+            let rule = {
+                let st = state_rc.borrow();
+                let host = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| extract_host(&t.url))
+                    .unwrap_or_default();
+                if host.is_empty() {
+                    None
+                } else {
+                    st.adblock.add_zapper_rule(&host, &selector)
+                }
+            };
+            if rule.is_some() {
+                broadcast_settings_state(state_rc);
+                push_toast(state_rc, "Zapped & saved rule");
+            }
+        }
+
+        AppEvent::SettingsRemoveZapperRule(rule) => {
+            state_rc.borrow().adblock.remove_zapper_rule(&rule);
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, "Zapper rule removed");
+        }
+
+        AppEvent::SettingsUpsertSiteCss { host, css } => {
+            let clean_host = host.trim().to_ascii_lowercase();
+            if clean_host.is_empty() {
+                return;
+            }
+            let targets: Vec<ICoreWebView2> = {
+                let st = state_rc.borrow();
+                st.storage.set_site_css(&clean_host, &css);
+                st.tabs
+                    .iter()
+                    .filter(|t| extract_host(&t.url).eq_ignore_ascii_case(&clean_host))
+                    .filter_map(|t| t.webview.clone())
+                    .collect()
+            };
+            for wv in targets {
+                inject_user_css(&wv, &css);
+            }
+            broadcast_settings_state(state_rc);
+            broadcast_settings_status(
+                state_rc,
+                "siteCssStatus",
+                &format!("Saved CSS for {clean_host}"),
+            );
+            push_toast(state_rc, &format!("Saved CSS for {clean_host}"));
+        }
+
+        AppEvent::SettingsResetSitePref(host) => {
+            let clean_host = host.trim().to_ascii_lowercase();
+            let targets: Vec<(Option<ICoreWebView2Controller>, Option<ICoreWebView2>)> = {
+                let mut st = state_rc.borrow_mut();
+                st.storage.delete_site_pref(&clean_host);
+                st.tabs
+                    .iter_mut()
+                    .filter(|t| extract_host(&t.url).eq_ignore_ascii_case(&clean_host))
+                    .map(|t| {
+                        t.zoom_factor = 1.0;
+                        (t.controller.clone(), t.webview.clone())
+                    })
+                    .collect()
+            };
+            for (ctrl_opt, wv_opt) in targets {
+                if let Some(ctrl) = ctrl_opt {
+                    set_controller_zoom(&ctrl, 1.0);
+                }
+                if let Some(wv) = wv_opt {
+                    inject_user_css(&wv, "");
+                }
+            }
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, &format!("Reset site preferences for {clean_host}"));
+        }
+
+        AppEvent::OpenSiteCssForCurrentHost => {
+            let (host, css, existing_settings) = {
+                let mut st = state_rc.borrow_mut();
+                let host = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .map(|t| extract_host(&t.url))
+                    .unwrap_or_default();
+                if host.is_empty() {
+                    push_toast(state_rc, "Open a website first to edit per-site CSS");
+                    return;
+                }
+                let css = st
+                    .storage
+                    .get_site_prefs(&host)
+                    .map(|p| p.custom_css)
+                    .unwrap_or_default();
+                let existing = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.url == SETTINGS_URL)
+                    .map(|t| (t.id, t.webview.clone()));
+                if existing.is_none() {
+                    st.pending_settings_css_host = Some(host.clone());
+                }
+                (host, css, existing)
+            };
+            if let Some((sid, wv_opt)) = existing_settings {
+                handle_event(state_rc, AppEvent::SwitchTab(sid));
+                if let Some(wv) = wv_opt {
+                    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                        "type": "open_site_css",
+                        "host": host,
+                        "css": css,
+                    })) {
+                        post_json_to_webview(&wv, &json);
+                    }
+                }
+            } else {
+                handle_event(state_rc, AppEvent::OpenSettings);
+            }
+        }
+
+        AppEvent::ClearSiteDataActive => {
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| {
+                        let origin = normalize_origin(&t.url)?;
+                        t.webview.clone().map(|wv| (wv, origin))
+                    })
+            };
+            if let Some((wv, origin)) = target {
+                clear_origin_site_data(&wv, origin);
+            } else {
+                push_toast(state_rc, "No website origin to clear");
+            }
+        }
+
+        AppEvent::SiteDataCleared { origin, ok } => {
+            if ok {
+                push_toast(state_rc, &format!("Cleared data for {origin}"));
+                handle_event(state_rc, AppEvent::Reload);
+            } else {
+                push_toast(state_rc, &format!("Failed to clear data for {origin}"));
+            }
+        }
+
+        // --- M8: Reader + Screenshots + Default Browser + Favicon Cache ---
+        AppEvent::ToggleReaderMode => {
+            let wv = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    .and_then(|t| t.webview.clone())
+            };
+            if let Some(wv) = wv {
+                toggle_reader_mode(&wv);
+            } else {
+                push_toast(state_rc, "Reader Mode works on http/https pages");
+            }
+        }
+
+        AppEvent::CaptureScreenshot {
+            full_page,
+            save_to_file,
+        } => {
+            if let Some(wv) = active_webview(state_rc) {
+                capture_screenshot(&wv, full_page, save_to_file);
+            }
+        }
+
+        AppEvent::ScreenshotCaptured {
+            png_bytes,
+            save_to_file,
+        } => {
+            let mut saved_path: Option<PathBuf> = None;
+            if save_to_file {
+                if let Ok(profile) = std::env::var("USERPROFILE") {
+                    let dir = PathBuf::from(profile).join("Pictures").join("Edgey");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let path = dir.join(format!("edgey-{ts}.png"));
+                    if std::fs::write(&path, &png_bytes).is_ok() {
+                        saved_path = Some(path);
+                    }
+                }
+            }
+            copy_png_to_clipboard(&png_bytes, saved_path.as_deref());
+            let msg = match saved_path {
+                Some(p) => format!("Copied & saved {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                None => "Screenshot copied to clipboard".to_string(),
+            };
+            push_toast(state_rc, &msg);
+        }
+
+        AppEvent::ScreenshotFailed => {
+            push_toast(state_rc, "Screenshot capture failed");
+        }
+
+        AppEvent::RegisterDefaultBrowser => match crate::default_browser::register_default_browser_hkcu() {
+            Ok(()) => {
+                broadcast_settings_status(
+                    state_rc,
+                    "defaultBrowserStatus",
+                    "Registered in HKCU. Choose Edgey in Windows Default Apps.",
+                );
+                push_toast(state_rc, "Opening Windows Default Apps…");
+            }
+            Err(e) => {
+                broadcast_settings_status(
+                    state_rc,
+                    "defaultBrowserStatus",
+                    &format!("Registration failed: {e}"),
+                );
+                push_toast(state_rc, "Default browser registration failed");
+            }
+        },
+
+        AppEvent::CheckForUpdates { manual } => {
+            crate::updater::check_for_updates_async(manual, 0);
+        }
+
+        AppEvent::UpdateStatusChanged { status, manual } => {
+            let toast_msg = match &status {
+                crate::updater::UpdateStatus::ReadyToRestart { version, .. } => {
+                    Some(format!("Edgey v{version} ready — click Update to restart"))
+                }
+                crate::updater::UpdateStatus::UpToDate { .. } if manual => {
+                    Some("Edgey is up to date".to_string())
+                }
+                crate::updater::UpdateStatus::NotInstalled { .. } if manual => {
+                    Some("Install Edgey Setup.exe to enable OTA updates".to_string())
+                }
+                crate::updater::UpdateStatus::Error { message, .. } if manual => {
+                    Some(format!("Update check failed: {message}"))
+                }
+                _ => None,
+            };
+            state_rc.borrow_mut().update_status = status;
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            if let Some(msg) = toast_msg {
+                push_toast(state_rc, &msg);
+            }
+        }
+
+        AppEvent::ApplyUpdateAndRestart => {
+            match crate::updater::stage_apply_and_restart() {
+                Ok(()) => {
+                    let hwnd = state_rc.borrow().hwnd;
+                    crate::window::broadcast_exit_all(hwnd);
+                }
+                Err(msg) => {
+                    push_toast(state_rc, &format!("Update failed: {msg}"));
+                }
+            }
+        }
+
+        AppEvent::FaviconCached { host, data_uri } => {
+            state_rc.borrow().storage.upsert_host_favicon(&host, &data_uri);
+            broadcast_speed_dial(state_rc);
+        }
+    }
+}
+
+fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool) -> Tab {
+    Tab {
+        id,
+        workspace_id,
+        controller: None,
+        webview: None,
+        is_creating: false,
+        title,
+        url,
+        favicon_uri: String::new(),
+        pinned,
+        zoom_factor: 1.0,
+        is_loading: false,
+        can_go_back: false,
+        can_go_forward: false,
+        is_playing_audio: false,
+        is_muted: false,
+        blocked_count: 0,
+        awaiting_first_load: false,
+        sleep_state: TabSleepState::Active,
+        last_active_at: Instant::now(),
+        upgraded_from_http: None,
+    }
+}
+
+fn default_title_for_url(url: &str) -> String {
+    if url == NEWTAB_URL {
+        "Speed Dial".to_string()
+    } else if url == SETTINGS_URL {
+        "Settings".to_string()
+    } else {
+        "New Tab".to_string()
+    }
+}
+
+fn sort_pinned_tabs(tabs: &mut [Tab]) {
+    tabs.sort_by_key(|t| !t.pinned);
+}
+
+fn blur_chrome_omnibox(state_rc: &Rc<RefCell<AppState>>) {
+    let chrome_wv = state_rc.borrow().chrome_webview.clone();
+    if let Some(wv) = chrome_wv {
+        post_json_to_webview(&wv, r#"{"type":"blur_omnibox"}"#);
+    }
+}
+
+fn collect_known_url_candidates(st: &AppState, query: &str) -> Vec<String> {
+    let mut cands = st.storage.autocomplete_url_candidates(query, 40);
+    for tile in st.storage.list_speed_dial() {
+        if !cands.contains(&tile.url) {
+            cands.push(tile.url);
+        }
+    }
+    for tab in &st.tabs {
+        if tab.url != NEWTAB_URL && tab.url != SETTINGS_URL && !cands.contains(&tab.url) {
+            cands.push(tab.url.clone());
+        }
+    }
+    cands
+}
+
+fn build_omnibox_entries(
+    st: &AppState,
+    query: &str,
+    allow_autocomplete: bool,
+) -> (
+    Vec<OverlayItemDto>,
+    Vec<OverlayAction>,
+    Option<(String, String)>,
+) {
+    let mut dtos = Vec::new();
+    let mut actions = Vec::new();
+    let mut inline_match: Option<(String, String)> = None;
+    let trimmed = query.trim();
+
+    if !trimmed.is_empty() {
+        if let Some((engine, q, url)) = match_keyword_preview(trimmed, &st.search_keywords) {
+            dtos.push(OverlayItemDto {
+                kind: "Keyword",
+                title: format!("{engine}: {}", if q.is_empty() { "…" } else { &q }),
+                sub: url.clone(),
+            });
+            actions.push(OverlayAction::Navigate(url));
+        } else {
+            if allow_autocomplete {
+                let cands = collect_known_url_candidates(st, trimmed);
+                inline_match = find_inline_autocomplete(trimmed, &cands);
+            }
+            if let Some((ref inline_full, ref nav_url)) = inline_match {
+                dtos.push(OverlayItemDto {
+                    kind: "URL",
+                    title: inline_full.clone(),
+                    sub: nav_url.clone(),
+                });
+                actions.push(OverlayAction::Navigate(nav_url.clone()));
+                if !is_direct_url(trimmed) {
+                    let search_url = google_search_url(trimmed);
+                    dtos.push(OverlayItemDto {
+                        kind: "Google",
+                        title: format!("Search Google for \"{trimmed}\""),
+                        sub: "google.com".to_string(),
+                    });
+                    actions.push(OverlayAction::Navigate(search_url));
+                }
+            } else if is_direct_url(trimmed) {
+                let url = resolve_input_with_keywords(trimmed, &st.search_keywords);
+                dtos.push(OverlayItemDto {
+                    kind: "URL",
+                    title: trimmed.to_string(),
+                    sub: url.clone(),
+                });
+                actions.push(OverlayAction::Navigate(url));
+            } else {
+                let url = google_search_url(trimmed);
+                dtos.push(OverlayItemDto {
+                    kind: "Google",
+                    title: format!("Search Google for \"{trimmed}\""),
+                    sub: "google.com".to_string(),
+                });
+                actions.push(OverlayAction::Navigate(url));
+            }
+        }
+    }
+
+    let already_has_url = |actions: &[OverlayAction], target: &str| {
+        actions.iter().any(|a| match a {
+            OverlayAction::Navigate(u) => u.eq_ignore_ascii_case(target),
+            _ => false,
+        })
+    };
+
+    let lq = trimmed.to_ascii_lowercase();
+    for tab in &st.tabs {
+        if actions.len() >= 8 {
+            break;
+        }
+        if lq.is_empty()
+            || tab.title.to_ascii_lowercase().contains(&lq)
+            || tab.url.to_ascii_lowercase().contains(&lq)
+        {
+            if tab.id == st.active_tab_id && lq.is_empty() {
+                continue;
+            }
+            dtos.push(OverlayItemDto {
+                kind: "Tab",
+                title: tab.title.clone(),
+                sub: tab.url.clone(),
+            });
+            actions.push(OverlayAction::SwitchTab(tab.id));
+        }
+    }
+
+    for bm in st.storage.search_bookmarks(trimmed, 4) {
+        if actions.len() >= 8 {
+            break;
+        }
+        if already_has_url(&actions, &bm.url) {
+            continue;
+        }
+        dtos.push(OverlayItemDto {
+            kind: "Bookmark",
+            title: bm.title,
+            sub: bm.url.clone(),
+        });
+        actions.push(OverlayAction::Navigate(bm.url));
+    }
+
+    for hist in st.storage.search_history(trimmed, 5) {
+        if actions.len() >= 8 {
+            break;
+        }
+        if already_has_url(&actions, &hist.url) {
+            continue;
+        }
+        dtos.push(OverlayItemDto {
+            kind: "History",
+            title: hist.title,
+            sub: hist.url.clone(),
+        });
+        actions.push(OverlayAction::Navigate(hist.url));
+    }
+
+    if !lq.is_empty() {
+        for tile in st.storage.list_speed_dial() {
+            if actions.len() >= 8 {
+                break;
+            }
+            if (tile.title.to_ascii_lowercase().contains(&lq)
+                || tile.url.to_ascii_lowercase().contains(&lq))
+                && !already_has_url(&actions, &tile.url)
+            {
+                dtos.push(OverlayItemDto {
+                    kind: "Bookmark",
+                    title: tile.title,
+                    sub: tile.url.clone(),
+                });
+                actions.push(OverlayAction::Navigate(tile.url));
+            }
+        }
+    }
+
+    (dtos, actions, inline_match)
+}
+
+fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Vec<OverlayAction>) {
+    let mut dtos = Vec::new();
+    let mut actions = Vec::new();
+    let trimmed = query.trim();
+    let lq = trimmed.to_ascii_lowercase();
+
+    // Inline calculator row at index 0
+    if let Some((calc_display, calc_copy)) = eval_calculator(trimmed) {
+        dtos.push(OverlayItemDto {
+            kind: "Calc",
+            title: calc_display,
+            sub: format!("{trimmed} · Enter to copy result"),
+        });
+        actions.push(OverlayAction::CopyText(calc_copy));
+    }
+
+    // Collect scored entries when searching (audio, open tabs, commands)
+    let mut merged: Vec<(i32, OverlayItemDto, OverlayAction)> = Vec::new();
+
+    // Background audio controls across all workspaces
+    for tab in st.tabs.iter().filter(|t| t.is_playing_audio || t.is_muted) {
+        let verb = if tab.is_muted { "Unmute" } else { "Mute" };
+        let label = format!("{verb} Audio: {}", tab.title);
+        let ws_note = if tab.workspace_id != st.active_workspace_id {
+            st.workspaces
+                .iter()
+                .find(|w| w.id == tab.workspace_id)
+                .map(|w| format!(" · {}", w.name))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if lq.is_empty() {
+            dtos.push(OverlayItemDto {
+                kind: "Audio",
+                title: label,
+                sub: format!("{}{ws_note}", tab.url),
+            });
+            actions.push(OverlayAction::ToggleMuteTab(tab.id));
+        } else if let Some(score) = fuzzy_score(&lq, &label) {
+            merged.push((
+                score,
+                OverlayItemDto {
+                    kind: "Audio",
+                    title: label,
+                    sub: format!("{}{ws_note}", tab.url),
+                },
+                OverlayAction::ToggleMuteTab(tab.id),
+            ));
+        }
+    }
+
+    // Collect scored open tabs (when searching, merge with audio & commands by score)
+    if lq.is_empty() {
+        let mut ordered_tabs: Vec<(i32, &Tab)> = st
+            .tabs
+            .iter()
+            .map(|tab| {
+                let score = if tab.workspace_id == st.active_workspace_id {
+                    10
+                } else {
+                    0
+                };
+                (score, tab)
+            })
+            .collect();
+        ordered_tabs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, tab) in ordered_tabs {
+            let ws_note = if tab.workspace_id != st.active_workspace_id {
+                st.workspaces
+                    .iter()
+                    .find(|w| w.id == tab.workspace_id)
+                    .map(|w| format!(" · {}", w.name))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            dtos.push(OverlayItemDto {
+                kind: "Tab",
+                title: tab.title.clone(),
+                sub: format!("{}{ws_note}", tab.url),
+            });
+            actions.push(OverlayAction::SwitchTab(tab.id));
+        }
+    } else {
+        for tab in &st.tabs {
+            let s_title = fuzzy_score(&lq, &tab.title);
+            let s_url = fuzzy_score(&lq, &tab.url).map(|s| {
+                if s >= 1000 {
+                    s - 250
+                } else {
+                    (s / 2).min(250)
+                }
+            });
+            let best = match (s_title, s_url) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(base_score) = best {
+                let tie = if tab.workspace_id == st.active_workspace_id {
+                    55
+                } else {
+                    40
+                };
+                let ws_note = if tab.workspace_id != st.active_workspace_id {
+                    st.workspaces
+                        .iter()
+                        .find(|w| w.id == tab.workspace_id)
+                        .map(|w| format!(" · {}", w.name))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                merged.push((
+                    base_score + tie,
+                    OverlayItemDto {
+                        kind: "Tab",
+                        title: tab.title.clone(),
+                        sub: format!("{}{ws_note}", tab.url),
+                    },
+                    OverlayAction::SwitchTab(tab.id),
+                ));
+            }
+        }
+    }
+
+    let closed_count = st.storage.closed_tab_count();
+    let active_tab = st.tabs.iter().find(|t| t.id == st.active_tab_id);
+    let bookmark_label = active_tab
+        .filter(|t| st.storage.is_bookmarked(&t.url))
+        .map(|_| "Remove Bookmark for Current Page")
+        .unwrap_or("Bookmark Current Page (Ctrl+D)");
+    let pin_label = active_tab
+        .filter(|t| t.pinned)
+        .map(|_| "Unpin Current Tab")
+        .unwrap_or("Pin Current Tab");
+    let reopen_sub = format!("Restore from persistent stack ({closed_count} saved) · Ctrl+Shift+T");
+    let https_label = if st.config.https_only {
+        "Disable HTTPS-Only Mode"
+    } else {
+        "Enable HTTPS-Only Mode"
+    };
+    let doh_sub = format!(
+        "Current: {} (restart Edgey after changing)",
+        st.config.doh_preset.display_name()
+    );
+
+    let mut cmds: Vec<(String, String, OverlayAction)> = vec![
+        ("Settings".to_string(), "Privacy, Opera Gestures, Keywords, Adblock & Import (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
+        ("New Tab".to_string(), "Open Speed Dial (Ctrl+T / Gesture: D)".to_string(), OverlayAction::NewTab),
+        ("New Window".to_string(), "Open a new browser window (Ctrl+N)".to_string(), OverlayAction::NewWindow),
+        ("New Private Window".to_string(), "Ephemeral InPrivate browsing (Ctrl+Shift+N)".to_string(), OverlayAction::NewPrivateWindow),
+        ("Close All Windows".to_string(), "Save all open windows & exit Edgey (Ctrl+Shift+X)".to_string(), OverlayAction::CloseAllWindows),
+        ("Close Current Tab".to_string(), "Close active tab (Ctrl+W / Gesture: DR)".to_string(), OverlayAction::CloseTab),
+        ("Reopen Closed Tab".to_string(), reopen_sub, OverlayAction::ReopenClosedTab),
+        (pin_label.to_string(), "Right-click any tab to toggle pin".to_string(), OverlayAction::TogglePinActive),
+        ("Find in Page".to_string(), "Search text on current page (Ctrl+F)".to_string(), OverlayAction::OpenFind),
+        ("Toggle Sidebar".to_string(), "Bookmarks, History, Downloads, Vault & Notes (Ctrl+B)".to_string(), OverlayAction::ToggleSidebar),
+        ("Open Scratchpad Notes".to_string(), "Open sidebar Scratchpad panel".to_string(), OverlayAction::OpenScratchpad),
+        ("Clip Selection to Scratchpad".to_string(), "Save highlighted page text tagged with URL".to_string(), OverlayAction::ClipSelectionToScratchpad),
+        ("Toggle Reader Mode".to_string(), "Clean Carbon Matte reading overlay (Ctrl+Alt+R)".to_string(), OverlayAction::ToggleReaderMode),
+        ("Element Zapper".to_string(), "Pick & permanently hide any page element (right-click Shield)".to_string(), OverlayAction::StartElementZapper),
+        ("Per-Site Custom CSS".to_string(), "Edit user CSS stylesheet for current host".to_string(), OverlayAction::OpenSiteCssForCurrentHost),
+        ("Clear Site Data for This Domain".to_string(), "Clear cookies, storage & cache for current origin".to_string(), OverlayAction::ClearSiteDataActive),
+        ("Screenshot: Copy Visible Area".to_string(), "Capture viewport PNG to clipboard (Ctrl+Shift+S)".to_string(), OverlayAction::CaptureScreenshot { full_page: false, save_to_file: false }),
+        ("Screenshot: Copy & Save Visible Area".to_string(), "Save PNG to Pictures\\Edgey and copy".to_string(), OverlayAction::CaptureScreenshot { full_page: false, save_to_file: true }),
+        ("Screenshot: Copy & Save Full Page".to_string(), "Capture entire scrolling page to Pictures\\Edgey".to_string(), OverlayAction::CaptureScreenshot { full_page: true, save_to_file: true }),
+        ("Generate Strong Password".to_string(), "20-char random password copied to clipboard".to_string(), OverlayAction::GeneratePasswordCopy(false)),
+        ("Generate Memorable Passphrase".to_string(), "4-word + 2-digit passphrase copied to clipboard".to_string(), OverlayAction::GeneratePasswordCopy(true)),
+        ("New Workspace…".to_string(), "Create an isolated tab workspace".to_string(), OverlayAction::PromptNewWorkspace),
+        ("Rename Active Workspace…".to_string(), "Rename current workspace".to_string(), OverlayAction::PromptRenameWorkspace),
+        ("Hibernate Idle Tabs".to_string(), "Soft-sleep inactive background tabs to free RAM".to_string(), OverlayAction::HibernateIdleTabs),
+        (bookmark_label.to_string(), "Toggle bookmark in local SQLite DB".to_string(), OverlayAction::ToggleBookmark),
+        ("Toggle Adblock for This Site".to_string(), "Pause/resume adblock-rust on current host".to_string(), OverlayAction::ToggleShield),
+        ("Lock Password Vault".to_string(), "Wipe unlocked master key from memory".to_string(), OverlayAction::LockVault),
+        (https_label.to_string(), "Auto-upgrade HTTP navigations to HTTPS".to_string(), OverlayAction::ToggleHttpsOnly),
+        ("Cycle DNS-over-HTTPS Provider".to_string(), doh_sub, OverlayAction::CycleDohPreset),
+        ("Reload Page".to_string(), "Refresh active tab (Ctrl+R / Gesture: UD)".to_string(), OverlayAction::Reload),
+        ("Open config.toml".to_string(), "Edit settings file directly".to_string(), OverlayAction::OpenConfigToml),
+        ("Open gestures.toml".to_string(), "Edit gesture bindings file directly".to_string(), OverlayAction::OpenGesturesConfig),
+        ("Check for Updates".to_string(), "Check GitHub Releases (robbss/edgey-browser) for updates".to_string(), OverlayAction::CheckForUpdates),
+        ("Clear Browsing History".to_string(), "Delete all local history entries from SQLite".to_string(), OverlayAction::ClearHistory),
+    ];
+
+    if let crate::updater::UpdateStatus::ReadyToRestart { version, .. } = &st.update_status {
+        cmds.insert(
+            0,
+            (
+                format!("Update & Restart to Edgey v{version}"),
+                "Apply downloaded Velopack update & reopen all windows".to_string(),
+                OverlayAction::ApplyUpdateAndRestart,
+            ),
+        );
+    }
+
+    for (idx, ws) in st.workspaces.iter().enumerate() {
+        let count = st.tabs.iter().filter(|t| t.workspace_id == ws.id).count();
+        let shortcut = if idx < 9 {
+            format!(" · Ctrl+Alt+{}", idx + 1)
+        } else {
+            String::new()
+        };
+        cmds.push((
+            format!("Switch to Workspace: {}", ws.name),
+            format!("{count} tabs{shortcut}"),
+            OverlayAction::SwitchWorkspace(ws.id),
+        ));
+    }
+
+    if lq.is_empty() {
+        for (title, sub, act) in cmds {
+            dtos.push(OverlayItemDto {
+                kind: "Cmd",
+                title,
+                sub,
+            });
+            actions.push(act);
+        }
+    } else {
+        for (title, sub, act) in cmds {
+            let s_title = fuzzy_score(&lq, &title);
+            let s_sub = substring_score(&lq, &sub).map(|s| s / 2);
+            let best = match (s_title, s_sub) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(score) = best {
+                merged.push((
+                    score,
+                    OverlayItemDto {
+                        kind: "Cmd",
+                        title,
+                        sub,
+                    },
+                    act,
+                ));
+            }
+        }
+        merged.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, dto, act) in merged {
+            dtos.push(dto);
+            actions.push(act);
+        }
+    }
+
+    for bm in st.storage.search_bookmarks(trimmed, 4) {
+        dtos.push(OverlayItemDto {
+            kind: "Bookmark",
+            title: bm.title,
+            sub: bm.url.clone(),
+        });
+        actions.push(OverlayAction::Navigate(bm.url));
+    }
+
+    if !trimmed.is_empty() {
+        for hist in st.storage.search_history(trimmed, 4) {
+            dtos.push(OverlayItemDto {
+                kind: "History",
+                title: hist.title,
+                sub: hist.url.clone(),
+            });
+            actions.push(OverlayAction::Navigate(hist.url));
+        }
+
+        if is_direct_url(trimmed) {
+            let url = resolve_input_with_keywords(trimmed, &st.search_keywords);
+            dtos.push(OverlayItemDto {
+                kind: "URL",
+                title: trimmed.to_string(),
+                sub: url.clone(),
+            });
+            actions.push(OverlayAction::Navigate(url));
+        }
+
+        let url = google_search_url(trimmed);
+        dtos.push(OverlayItemDto {
+            kind: "Google",
+            title: format!("Search Google for \"{trimmed}\""),
+            sub: "Default search engine · google.com".to_string(),
+        });
+        actions.push(OverlayAction::Navigate(url));
+    }
+
+    (dtos, actions)
+}
+
+fn build_current_dtos(st: &AppState) -> Vec<OverlayItemDto> {
+    if st.overlay_mode == OverlayMode::Omnibox {
+        build_omnibox_entries(st, &st.overlay_query, st.overlay_allow_autocomplete).0
+    } else {
+        build_palette_entries(st, &st.overlay_query).0
+    }
+}
+
+fn send_overlay_state(
+    wv: &ICoreWebView2,
+    mode: &'static str,
+    items: Vec<OverlayItemDto>,
+    selected: usize,
+    focus_input: bool,
+    query: &str,
+    title: &str,
+    sub: &str,
+    animate_open: bool,
+    motion_mode: &'static str,
+) {
+    let payload = OverlayStateSnapshot {
+        msg_type: "overlay_state",
+        mode,
+        items,
+        selected,
+        focus_input,
+        query: query.to_string(),
+        title: title.to_string(),
+        sub: sub.to_string(),
+        animate_open,
+        motion_mode,
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        post_json_to_webview(wv, &json);
+    }
+}
+
+fn show_find_overlay(state_rc: &Rc<RefCell<AppState>>) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        let animate_open = st.overlay_mode != OverlayMode::Find;
+        st.overlay_mode = OverlayMode::Find;
+        st.overlay_opened_at = Instant::now();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (316.0 * scale).round() as i32;
+        let h_px = (42.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: (client_w - w_px - (14.0 * scale).round() as i32).max(8),
+            y: ((CHROME_HEIGHT_DIP + 6.0) * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            animate_open,
+            st.config.motion_mode.as_str(),
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, animate_open, motion_mode) = prep {
+        send_overlay_state(
+            &wv,
+            "find",
+            Vec::new(),
+            0,
+            true,
+            "",
+            "",
+            "",
+            animate_open,
+            motion_mode,
+        );
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_save_login_overlay(state_rc: &Rc<RefCell<AppState>>, origin: &str, username: &str) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        let animate_open = st.overlay_mode != OverlayMode::SaveLogin;
+        st.overlay_mode = OverlayMode::SaveLogin;
+        st.overlay_opened_at = Instant::now();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (340.0 * scale).round() as i32;
+        let h_px = (126.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: (client_w - w_px - (12.0 * scale).round() as i32).max(8),
+            y: ((CHROME_HEIGHT_DIP + 6.0) * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        let host = origin
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let title = format!("Save login for {host}?");
+        let sub = if username.is_empty() {
+            "Encrypted locally with AES-256-GCM + DPAPI.".to_string()
+        } else {
+            format!("Username: {username} · Encrypted locally (DPAPI)")
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            title,
+            sub,
+            animate_open,
+            st.config.motion_mode.as_str(),
+        )
+    };
+
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, title, sub, animate_open, motion_mode) = prep {
+        send_overlay_state(
+            &wv,
+            "save_login",
+            Vec::new(),
+            0,
+            false,
+            "",
+            &title,
+            &sub,
+            animate_open,
+            motion_mode,
+        );
+        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_or_update_omnibox_overlay(
+    state_rc: &Rc<RefCell<AppState>>,
+    query: String,
+    left_dip: f32,
+    width_dip: f32,
+    allow_autocomplete: bool,
+) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        st.omnibox_rect_dip = Some((left_dip, width_dip, CHROME_HEIGHT_DIP));
+        let (dtos, actions, inline_match) =
+            build_omnibox_entries(&st, &query, allow_autocomplete);
+        if dtos.is_empty() {
+            st.overlay_mode = OverlayMode::Hidden;
+            st.overlay_items.clear();
+            return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+        }
+        let animate_open = st.overlay_mode != OverlayMode::Omnibox;
+        st.overlay_mode = OverlayMode::Omnibox;
+        if animate_open {
+            st.overlay_opened_at = Instant::now();
+        }
+        st.overlay_query = query.clone();
+        st.overlay_allow_autocomplete = allow_autocomplete;
+        st.overlay_selected = 0;
+        st.overlay_items = actions;
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let h_px = ((dtos.len() as f32 * 44.0 + 10.0) * scale).round() as i32;
+        let mut pt = POINT {
+            x: (left_dip * scale).round() as i32,
+            y: ((CHROME_HEIGHT_DIP + 2.0) * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let w_px = (width_dip.max(320.0) * scale).round() as i32;
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            st.chrome_webview.clone(),
+            rect,
+            dtos,
+            inline_match,
+            animate_open,
+            st.config.motion_mode.as_str(),
+        )
+    };
+
+    if let (
+        ov_hwnd,
+        Some(ctrl),
+        Some(wv),
+        chrome_wv,
+        rect,
+        dtos,
+        inline_match,
+        animate_open,
+        motion_mode,
+    ) = prep
+    {
+        if let (Some(c_wv), Some((inline_full, _))) = (chrome_wv, inline_match) {
+            if let Ok(json) = serde_json::to_string(&OmniboxAutocompletePayload {
+                msg_type: "omnibox_autocomplete",
+                typed: query.clone(),
+                full: inline_full,
+            }) {
+                post_json_to_webview(&c_wv, &json);
+            }
+        }
+        send_overlay_state(
+            &wv,
+            "omnibox",
+            dtos,
+            0,
+            false,
+            &query,
+            "",
+            "",
+            animate_open,
+            motion_mode,
+        );
+        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus_input: bool) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        let (dtos, actions) = build_palette_entries(&st, &query);
+        let animate_open = st.overlay_mode != OverlayMode::Palette;
+        st.overlay_mode = OverlayMode::Palette;
+        if animate_open {
+            st.overlay_opened_at = Instant::now();
+        }
+        st.overlay_query = query.clone();
+        st.overlay_selected = 0;
+        st.overlay_items = actions;
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = ((580.0 * scale).round() as i32).min(client_w - 48);
+        let h_px = (380.0 * scale).round() as i32;
+        let x_local = (client_w - w_px) / 2;
+        let y_local = (88.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: x_local,
+            y: y_local,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            dtos,
+            animate_open,
+            st.config.motion_mode.as_str(),
+        )
+    };
+
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode) = prep {
+        send_overlay_state(
+            &wv,
+            "palette",
+            dtos,
+            0,
+            focus_input,
+            &query,
+            "",
+            "",
+            animate_open,
+            motion_mode,
+        );
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn execute_overlay_action(
+    state_rc: &Rc<RefCell<AppState>>,
+    action: OverlayAction,
+    new_tab: bool,
+) {
+    match action {
+        OverlayAction::Navigate(url) => {
+            if new_tab {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url,
+                        activate: true,
+                    },
+                );
+            } else {
+                handle_event(state_rc, AppEvent::NavigateInput(url));
+            }
+        }
+        OverlayAction::SwitchTab(id) => handle_event(state_rc, AppEvent::SwitchTab(id)),
+        OverlayAction::NewTab => handle_event(
+            state_rc,
+            AppEvent::NewTab {
+                url: NEWTAB_URL.to_string(),
+                activate: true,
+            },
+        ),
+        OverlayAction::NewWindow => handle_event(state_rc, AppEvent::NewWindow),
+        OverlayAction::NewPrivateWindow => handle_event(state_rc, AppEvent::NewPrivateWindow),
+        OverlayAction::CloseAllWindows => handle_event(state_rc, AppEvent::CloseAllWindows),
+        OverlayAction::CloseTab => handle_event(state_rc, AppEvent::CloseTab(None)),
+        OverlayAction::ReopenClosedTab => handle_event(state_rc, AppEvent::ReopenClosedTab),
+        OverlayAction::ToggleBookmark => handle_event(state_rc, AppEvent::ToggleBookmark),
+        OverlayAction::ToggleShield => handle_event(state_rc, AppEvent::ToggleShield),
+        OverlayAction::ToggleSidebar => handle_event(state_rc, AppEvent::ToggleSidebar),
+        OverlayAction::TogglePinActive => {
+            let id = state_rc.borrow().active_tab_id;
+            handle_event(state_rc, AppEvent::TogglePin(id));
+        }
+        OverlayAction::OpenSettings => handle_event(state_rc, AppEvent::OpenSettings),
+        OverlayAction::OpenFind => handle_event(state_rc, AppEvent::OpenFind),
+        OverlayAction::HibernateIdleTabs => handle_event(state_rc, AppEvent::HibernateIdleTabs),
+        OverlayAction::LockVault => handle_event(state_rc, AppEvent::VaultLock),
+        OverlayAction::ToggleHttpsOnly => {
+            let enabled = {
+                let mut st = state_rc.borrow_mut();
+                st.config.https_only = !st.config.https_only;
+                st.config.save(&st.config_path);
+                st.config.https_only
+            };
+            push_toast(
+                state_rc,
+                if enabled {
+                    "HTTPS-Only enabled"
+                } else {
+                    "HTTPS-Only disabled"
+                },
+            );
+            broadcast_settings_state(state_rc);
+        }
+        OverlayAction::CycleDohPreset => {
+            let name = {
+                let mut st = state_rc.borrow_mut();
+                st.config.doh_preset = st.config.doh_preset.next();
+                st.config.save(&st.config_path);
+                st.config.doh_preset.display_name()
+            };
+            push_toast(state_rc, &format!("DoH: {name} (restart to apply)"));
+            broadcast_settings_state(state_rc);
+        }
+        OverlayAction::Reload => handle_event(state_rc, AppEvent::Reload),
+        OverlayAction::ClearHistory => {
+            state_rc.borrow().storage.clear_history();
+            push_sidebar_state(state_rc);
+            push_toast(state_rc, "History cleared");
+        }
+        OverlayAction::OpenGesturesConfig => {
+            let path = default_gestures_path();
+            let _ = Command::new("notepad.exe").arg(path).spawn();
+        }
+        OverlayAction::OpenConfigToml => {
+            let path = state_rc.borrow().config_path.clone();
+            let _ = Command::new("notepad.exe").arg(path).spawn();
+        }
+        OverlayAction::FillVaultCredential(id) => {
+            if state_rc.borrow().vault.is_unlocked() {
+                handle_event(state_rc, AppEvent::VaultFillId(id));
+            } else {
+                handle_event(
+                    state_rc,
+                    AppEvent::VaultUnlockRequest(PendingVaultAction::FillCredential(id)),
+                );
+            }
+        }
+        OverlayAction::MoveTabToWorkspace(tab_id, ws_id) => {
+            handle_event(
+                state_rc,
+                AppEvent::MoveTabToWorkspace {
+                    tab_id,
+                    workspace_id: ws_id,
+                },
+            );
+        }
+        OverlayAction::MoveTabToNewWindow(tab_id) => {
+            handle_event(state_rc, AppEvent::MoveTabToNewWindow(tab_id));
+        }
+        OverlayAction::DuplicateTab(id) => handle_event(state_rc, AppEvent::DuplicateTab(id)),
+        OverlayAction::ToggleMuteTab(id) => handle_event(state_rc, AppEvent::ToggleMute(id)),
+        OverlayAction::HibernateTab(id) => handle_event(state_rc, AppEvent::HibernateTab(id)),
+        OverlayAction::CopyText(text) => handle_event(state_rc, AppEvent::CopyText(text)),
+        OverlayAction::CloseOtherTabs(id) => handle_event(state_rc, AppEvent::CloseOtherTabs(id)),
+        OverlayAction::CloseTabsToRight(id) => {
+            handle_event(state_rc, AppEvent::CloseTabsToRight(id))
+        }
+        OverlayAction::CloseSpecificTab(id) => {
+            handle_event(state_rc, AppEvent::CloseTab(Some(id)))
+        }
+        OverlayAction::PinSpecificTab(id) => handle_event(state_rc, AppEvent::TogglePin(id)),
+        OverlayAction::SwitchWorkspace(id) => handle_event(state_rc, AppEvent::SwitchWorkspace(id)),
+        OverlayAction::PromptNewWorkspace => {
+            show_prompt_overlay(state_rc, "New Workspace", "new_workspace", "");
+        }
+        OverlayAction::PromptRenameWorkspace => {
+            let cur_name = {
+                let st = state_rc.borrow();
+                st.workspaces
+                    .iter()
+                    .find(|w| w.id == st.active_workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default()
+            };
+            show_prompt_overlay(state_rc, "Rename Workspace", "rename_workspace", &cur_name);
+        }
+        OverlayAction::DeleteActiveWorkspace => {
+            handle_event(state_rc, AppEvent::DeleteActiveWorkspace);
+        }
+        OverlayAction::GenerateAndFillPassword => {
+            let pw = generate_password(20, false);
+            copy_to_clipboard(&pw);
+            if let Some(wv) = active_webview(state_rc) {
+                execute_autofill(&wv, "", &pw);
+            }
+            push_toast(state_rc, "Generated & copied password");
+        }
+        OverlayAction::GeneratePasswordCopy(passphrase) => {
+            handle_event(state_rc, AppEvent::VaultGeneratePassword { passphrase });
+        }
+        OverlayAction::StartElementZapper => {
+            handle_event(state_rc, AppEvent::StartElementZapper);
+        }
+        OverlayAction::OpenSiteCssForCurrentHost => {
+            handle_event(state_rc, AppEvent::OpenSiteCssForCurrentHost);
+        }
+        OverlayAction::ClearSiteDataActive => {
+            handle_event(state_rc, AppEvent::ClearSiteDataActive);
+        }
+        OverlayAction::ToggleReaderMode => {
+            handle_event(state_rc, AppEvent::ToggleReaderMode);
+        }
+        OverlayAction::CaptureScreenshot {
+            full_page,
+            save_to_file,
+        } => {
+            handle_event(
+                state_rc,
+                AppEvent::CaptureScreenshot {
+                    full_page,
+                    save_to_file,
+                },
+            );
+        }
+        OverlayAction::ClipSelectionToScratchpad => {
+            handle_event(state_rc, AppEvent::ClipSelectionRequest);
+        }
+        OverlayAction::CheckForUpdates => {
+            handle_event(state_rc, AppEvent::CheckForUpdates { manual: true });
+        }
+        OverlayAction::ApplyUpdateAndRestart => {
+            handle_event(state_rc, AppEvent::ApplyUpdateAndRestart);
+        }
+        OverlayAction::OpenScratchpad => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.sidebar_open = true;
+                st.sidebar_panel = SidebarPanel::Notes;
+                st.sidebar_query.clear();
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_sidebar_state(state_rc);
+        }
+    }
+}
+
+fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
+    let next_tab_id = {
+        let mut st = state_rc.borrow_mut();
+        if !st.workspaces.iter().any(|w| w.id == ws_id) {
+            return;
+        }
+        st.active_workspace_id = ws_id;
+        if !st.is_private {
+            st.storage.save_active_workspace_id(ws_id);
+        }
+        let ws_ids: Vec<u64> = st
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id == ws_id)
+            .map(|t| t.id)
+            .collect();
+        let chosen = if !ws_ids.is_empty() {
+            pick_next_active_tab(&ws_ids, 0, &st.tab_mru).unwrap()
+        } else {
+            let id = st.next_tab_id;
+            st.next_tab_id += 1;
+            st.tabs.push(make_tab(
+                id,
+                ws_id,
+                NEWTAB_URL.to_string(),
+                default_title_for_url(NEWTAB_URL),
+                false,
+            ));
+            id
+        };
+        st.active_tab_id = chosen;
+        record_tab_active(&mut st.tab_mru, chosen);
+        chosen
+    };
+    ensure_tab_loaded(state_rc, next_tab_id);
+    layout_webviews(state_rc);
+    focus_active_webview(state_rc);
+    push_chrome_state(state_rc);
+    push_sidebar_state(state_rc);
+    save_session_now(state_rc);
+}
+
+fn show_context_menu_overlay(
+    state_rc: &Rc<RefCell<AppState>>,
+    x_dip: f32,
+    y_dip: f32,
+    dtos: Vec<OverlayItemDto>,
+    actions: Vec<OverlayAction>,
+) {
+    if dtos.is_empty() {
+        return;
+    }
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        st.overlay_mode = OverlayMode::Menu;
+        st.overlay_opened_at = Instant::now();
+        st.overlay_query.clear();
+        st.overlay_selected = 0;
+        st.overlay_items = actions;
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let client_h = (rc.bottom - rc.top).max(300);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (228.0 * scale).round() as i32;
+        let h_px = ((dtos.len() as f32 * 34.0 + 10.0) * scale).round() as i32;
+        let x_local = (x_dip * scale)
+            .round()
+            .clamp(6.0, (client_w - w_px - 6).max(6) as f32) as i32;
+        let y_local = (y_dip * scale)
+            .round()
+            .clamp(6.0, (client_h - h_px - 6).max(6) as f32) as i32;
+        let mut pt = POINT {
+            x: x_local,
+            y: y_local,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            st.config.motion_mode.as_str(),
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, motion_mode) = prep {
+        send_overlay_state(&wv, "menu", dtos, 0, false, "", "", "", true, motion_mode);
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_prompt_overlay(
+    state_rc: &Rc<RefCell<AppState>>,
+    title: &str,
+    action: &str,
+    initial: &str,
+) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        st.overlay_mode = OverlayMode::Prompt;
+        st.overlay_opened_at = Instant::now();
+        st.overlay_query = initial.to_string();
+        st.overlay_items.clear();
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (320.0 * scale).round() as i32;
+        let h_px = (118.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: (client_w - w_px) / 2,
+            y: (96.0 * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            st.config.motion_mode.as_str(),
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, motion_mode) = prep {
+        send_overlay_state(
+            &wv,
+            "prompt",
+            Vec::new(),
+            0,
+            true,
+            initial,
+            title,
+            action,
+            true,
+            motion_mode,
+        );
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let st = state_rc.borrow();
+        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut dtos = Vec::new();
+        let mut actions = Vec::new();
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: if tab.pinned {
+                "Unpin Tab".to_string()
+            } else {
+                "Pin Tab".to_string()
+            },
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::PinSpecificTab(tab_id));
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "Duplicate Tab".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::DuplicateTab(tab_id));
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: if tab.is_muted {
+                "Unmute Tab".to_string()
+            } else {
+                "Mute Tab".to_string()
+            },
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::ToggleMuteTab(tab_id));
+
+        for ws in &st.workspaces {
+            if ws.id != tab.workspace_id {
+                dtos.push(OverlayItemDto {
+                    kind: "Move",
+                    title: format!("Move to {}", ws.name),
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::MoveTabToWorkspace(tab_id, ws.id));
+            }
+        }
+
+        dtos.push(OverlayItemDto {
+            kind: "Window",
+            title: "Move Tab to New Window".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::MoveTabToNewWindow(tab_id));
+
+        if tab.id != st.active_tab_id {
+            dtos.push(OverlayItemDto {
+                kind: "",
+                title: "Hibernate Tab".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::HibernateTab(tab_id));
+        }
+
+        let copy_url = if st.config.strip_tracking_params {
+            strip_tracking_params(&tab.url).unwrap_or_else(|| tab.url.clone())
+        } else {
+            tab.url.clone()
+        };
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "Copy URL".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::CopyText(copy_url));
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "Close Other Tabs".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::CloseOtherTabs(tab_id));
+
+        dtos.push(OverlayItemDto {
+            kind: "",
+            title: "Close Tabs to Right".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::CloseTabsToRight(tab_id));
+
+        if !tab.pinned {
+            dtos.push(OverlayItemDto {
+                kind: "Ctrl+W",
+                title: "Close Tab".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::CloseSpecificTab(tab_id));
+        }
+
+        (dtos, actions)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn show_workspace_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let mut st = state_rc.borrow_mut();
+        st.workspaces = st.storage.list_workspaces();
+        let mut dtos = Vec::new();
+        let mut actions = Vec::new();
+        for (idx, ws) in st.workspaces.iter().enumerate() {
+            let count = st.tabs.iter().filter(|t| t.workspace_id == ws.id).count();
+            let marker = if ws.id == st.active_workspace_id {
+                "● "
+            } else {
+                ""
+            };
+            let kind = if idx < 9 {
+                "Switch"
+            } else {
+                ""
+            };
+            dtos.push(OverlayItemDto {
+                kind,
+                title: format!("{marker}{} ({count})", ws.name),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SwitchWorkspace(ws.id));
+        }
+        dtos.push(OverlayItemDto {
+            kind: "+",
+            title: "New Workspace…".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::PromptNewWorkspace);
+
+        if let Some(cur) = st
+            .workspaces
+            .iter()
+            .find(|w| w.id == st.active_workspace_id)
+        {
+            dtos.push(OverlayItemDto {
+                kind: "",
+                title: format!("Rename \"{}\"…", cur.name),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::PromptRenameWorkspace);
+
+            if st.workspaces.len() > 1 {
+                dtos.push(OverlayItemDto {
+                    kind: "",
+                    title: format!("Delete \"{}\"", cur.name),
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::DeleteActiveWorkspace);
+            }
+        }
+        (dtos, actions)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn show_autofill_overlay(
+    state_rc: &Rc<RefCell<AppState>>,
+    tab_id: u64,
+    left_css: f32,
+    top_css: f32,
+    width_css: f32,
+    bottom_css: f32,
+    is_password: bool,
+) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        if st.is_private || tab_id != st.active_tab_id {
+            return;
+        }
+        if matches!(
+            st.overlay_mode,
+            OverlayMode::Palette | OverlayMode::Find | OverlayMode::SaveLogin | OverlayMode::Omnibox
+        ) {
+            return;
+        }
+        let Some((origin, zoom)) = st
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| normalize_origin(&t.url).map(|o| (o, t.zoom_factor as f32)))
+        else {
+            return;
+        };
+
+        let recs = st.storage.find_vault_credentials_for_site(&origin);
+        if recs.is_empty() && !is_password {
+            if st.overlay_mode == OverlayMode::Autofill {
+                st.overlay_mode = OverlayMode::Hidden;
+                st.overlay_items.clear();
+                st.overlay_selected = 0;
+                hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+            }
+            return;
+        }
+
+        let unlocked = st.vault.is_unlocked();
+        let mut dtos = Vec::new();
+        let mut actions = Vec::new();
+        for r in recs.into_iter().take(5) {
+            let host = r
+                .origin
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            dtos.push(OverlayItemDto {
+                kind: if unlocked { "Fill" } else { "Unlock" },
+                title: if r.username.is_empty() {
+                    "(saved login)".to_string()
+                } else {
+                    r.username
+                },
+                sub: if unlocked {
+                    format!("Autofill login · {host}")
+                } else {
+                    format!("Unlock with Windows Hello · {host}")
+                },
+            });
+            actions.push(OverlayAction::FillVaultCredential(r.id));
+        }
+
+        if is_password {
+            dtos.push(OverlayItemDto {
+                kind: "Gen",
+                title: "Generate strong password".to_string(),
+                sub: "20-char random · fills & copies to clipboard".to_string(),
+            });
+            actions.push(OverlayAction::GenerateAndFillPassword);
+        }
+
+        let animate_open = st.overlay_mode != OverlayMode::Autofill;
+        st.overlay_mode = OverlayMode::Autofill;
+        if animate_open {
+            st.overlay_opened_at = Instant::now();
+        }
+        st.overlay_query.clear();
+        st.overlay_selected = 0;
+        st.overlay_items = actions;
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let client_h = (rc.bottom - rc.top).max(300);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
+        let sidebar_w_dip = if st.sidebar_open {
+            SIDEBAR_WIDTH_DIP
+        } else {
+            0.0
+        };
+
+        let w_px = ((width_css * zoom).clamp(240.0, 380.0) * scale).round() as i32;
+        let h_px = ((dtos.len() as f32 * 44.0 + 10.0) * scale).round() as i32;
+        let x_local = ((sidebar_w_dip + left_css * zoom) * scale)
+            .round()
+            .clamp(8.0, (client_w - w_px - 8).max(8) as f32) as i32;
+        let y_below = ((CHROME_HEIGHT_DIP + bottom_css * zoom + 4.0) * scale).round() as i32;
+        let y_above = ((CHROME_HEIGHT_DIP + top_css * zoom) * scale).round() as i32
+            - h_px
+            - (4.0 * scale).round() as i32;
+        let y_local = if y_below + h_px <= client_h - 8 {
+            y_below
+        } else {
+            y_above.max(chrome_px + 4)
+        };
+
+        let mut pt = POINT {
+            x: x_local,
+            y: y_local,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            dtos,
+            animate_open,
+            st.config.motion_mode.as_str(),
+        )
+    };
+
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode) = prep {
+        send_overlay_state(
+            &wv,
+            "omnibox",
+            dtos,
+            0,
+            false,
+            "",
+            "",
+            "",
+            animate_open,
+            motion_mode,
+        );
+        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
+    }
+}
+
+fn execute_gesture_action(
+    state_rc: &Rc<RefCell<AppState>>,
+    action: GestureAction,
+    context: GestureContextPayload,
+) {
+    match action {
+        GestureAction::GoBack => handle_event(state_rc, AppEvent::GoBack),
+        GestureAction::GoForward => handle_event(state_rc, AppEvent::GoForward),
+        GestureAction::Reload => handle_event(state_rc, AppEvent::Reload),
+        GestureAction::Stop => handle_event(state_rc, AppEvent::Stop),
+        GestureAction::NewTab => handle_event(
+            state_rc,
+            AppEvent::NewTab {
+                url: NEWTAB_URL.to_string(),
+                activate: true,
+            },
+        ),
+        GestureAction::CloseTab => handle_event(state_rc, AppEvent::CloseTab(None)),
+        GestureAction::MinimizeWindow => handle_event(state_rc, AppEvent::WindowMinimize),
+        GestureAction::OpenLinkTab => {
+            if !context.url.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: context.url,
+                        activate: true,
+                    },
+                );
+            }
+        }
+        GestureAction::OpenLinkBgTab => {
+            if !context.url.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: context.url,
+                        activate: false,
+                    },
+                );
+            }
+        }
+        GestureAction::OpenLinkNewWindow => {
+            if !context.url.is_empty() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = Command::new(exe)
+                        .arg("--new-window")
+                        .arg(&context.url)
+                        .spawn();
+                }
+            }
+        }
+        GestureAction::SearchTextTab => {
+            if !context.text.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: google_search_url(&context.text),
+                        activate: true,
+                    },
+                );
+            }
+        }
+        GestureAction::SearchTextBgTab => {
+            if !context.text.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: google_search_url(&context.text),
+                        activate: false,
+                    },
+                );
+            }
+        }
+        GestureAction::OpenImageTab => {
+            if !context.url.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: context.url,
+                        activate: true,
+                    },
+                );
+            }
+        }
+        GestureAction::OpenImageBgTab => {
+            if !context.url.is_empty() {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: context.url,
+                        activate: false,
+                    },
+                );
+            }
+        }
+        GestureAction::ReopenClosedTab => handle_event(state_rc, AppEvent::ReopenClosedTab),
+        GestureAction::PrevTab => handle_event(state_rc, AppEvent::CycleTab(-1)),
+        GestureAction::NextTab => handle_event(state_rc, AppEvent::CycleTab(1)),
+        GestureAction::DuplicateTab => {
+            let cur_url = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .map(|t| t.url.clone())
+            };
+            if let Some(url) = cur_url {
+                handle_event(state_rc, AppEvent::NewTab { url, activate: true });
+            }
+        }
+        GestureAction::CopyLink => {
+            if !context.url.is_empty() {
+                let cleaned = if state_rc.borrow().config.strip_tracking_params {
+                    strip_tracking_params(&context.url).unwrap_or(context.url)
+                } else {
+                    context.url
+                };
+                handle_event(state_rc, AppEvent::CopyText(cleaned));
+            }
+        }
+        GestureAction::CopyText => {
+            if !context.text.is_empty() {
+                handle_event(state_rc, AppEvent::CopyText(context.text));
+            }
+        }
+        GestureAction::ClipToScratchpad => {
+            if context.text.trim().is_empty() {
+                handle_event(state_rc, AppEvent::ClipSelectionRequest);
+            } else {
+                handle_event(state_rc, AppEvent::ClipSelectionResult(context.text));
+            }
+        }
+    }
+}
+
+fn active_webview(state_rc: &Rc<RefCell<AppState>>) -> Option<ICoreWebView2> {
+    let st = state_rc.borrow();
+    st.tabs
+        .iter()
+        .find(|t| t.id == st.active_tab_id)
+        .and_then(|t| t.webview.clone())
+}
+
+fn record_tab_active(tab_mru: &mut Vec<u64>, tab_id: u64) {
+    tab_mru.retain(|&id| id != tab_id);
+    tab_mru.push(tab_id);
+}
+
+fn pick_next_active_tab(remaining_ids: &[u64], closed_idx: usize, tab_mru: &[u64]) -> Option<u64> {
+    if remaining_ids.is_empty() {
+        return None;
+    }
+    if let Some(&mru_id) = tab_mru.iter().rev().find(|id| remaining_ids.contains(id)) {
+        return Some(mru_id);
+    }
+    let fallback_idx = closed_idx.saturating_sub(1).min(remaining_ids.len() - 1);
+    Some(remaining_ids[fallback_idx])
+}
+
+static FAVICON_FETCHED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn spawn_favicon_fetch(host: String, url: String) {
+    let clean_host = host.trim().to_ascii_lowercase();
+    if clean_host.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        return;
+    }
+    if let Ok(mut guard) = FAVICON_FETCHED.lock() {
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if !set.insert(clean_host.clone()) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("curl.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "--max-time",
+                "6",
+                "-fsSL",
+                "--max-filesize",
+                "65536",
+                "-A",
+                "Mozilla/5.0",
+                &url,
+            ])
+            .output();
+        let Ok(out) = out else { return };
+        if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 65536 {
+            return;
+        }
+        let bytes = &out.stdout;
+        let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            "image/png"
+        } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+            "image/x-icon"
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else if bytes.starts_with(b"GIF8") {
+            "image/gif"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else if bytes.iter().take(64).any(|&b| b == b'<')
+            && String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
+                .to_ascii_lowercase()
+                .contains("<svg")
+        {
+            "image/svg+xml"
+        } else {
+            return;
+        };
+        let b64 = encode_base64(bytes);
+        let data_uri = format!("data:{mime};base64,{b64}");
+        enqueue_bg_event(BgEvent::FaviconCached {
+            host: clean_host,
+            data_uri,
+        });
+    });
+}
+
+fn copy_png_to_clipboard(png_bytes: &[u8], saved_path: Option<&std::path::Path>) {
+    let owned_bytes = if saved_path.is_some() {
+        None
+    } else {
+        Some(png_bytes.to_vec())
+    };
+    let saved = saved_path.map(|p| p.to_path_buf());
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (path, cleanup) = if let Some(p) = saved {
+            (p, false)
+        } else if let Some(bytes) = owned_bytes {
+            let p = std::env::temp_dir().join(format!(
+                "edgey-clip-{}.png",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            if std::fs::write(&p, &bytes).is_err() {
+                return;
+            }
+            (p, true)
+        } else {
+            return;
+        };
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $p = '{escaped}'; \
+             $bytes = [System.IO.File]::ReadAllBytes($p); \
+             $img = [System.Drawing.Image]::FromStream((New-Object System.IO.MemoryStream(,$bytes))); \
+             $data = New-Object System.Windows.Forms.DataObject; \
+             $data.SetImage($img); \
+             $data.SetData('PNG', (New-Object System.IO.MemoryStream(,$bytes))); \
+             [System.Windows.Forms.Clipboard]::SetDataObject($data, $true); \
+             $img.Dispose();"
+        );
+        let _ = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps,
+            ])
+            .status();
+        if cleanup {
+            let _ = std::fs::remove_file(&path);
+        }
+    });
+}
+
+fn copy_to_clipboard(text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn action_transitions_overlay(act: &OverlayAction) -> bool {
+    matches!(
+        act,
+        OverlayAction::PromptNewWorkspace
+            | OverlayAction::PromptRenameWorkspace
+            | OverlayAction::OpenFind
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_returns_to_most_recently_active_tab() {
+        let mut mru = Vec::new();
+        record_tab_active(&mut mru, 1);
+        record_tab_active(&mut mru, 3);
+        record_tab_active(&mut mru, 2);
+        assert_eq!(mru, vec![1, 3, 2]);
+
+        record_tab_active(&mut mru, 1);
+        assert_eq!(mru, vec![3, 2, 1]);
+
+        mru.retain(|&id| id != 1);
+        assert_eq!(pick_next_active_tab(&[2, 3], 0, &mru), Some(2));
+
+        mru.retain(|&id| id != 2);
+        assert_eq!(pick_next_active_tab(&[3], 0, &mru), Some(3));
+    }
+
+    #[test]
+    fn close_falls_back_to_neighbor_when_no_mru_matches() {
+        let mru: Vec<u64> = Vec::new();
+        assert_eq!(pick_next_active_tab(&[10, 11, 12], 2, &mru), Some(11));
+        assert_eq!(pick_next_active_tab(&[10, 11, 12], 0, &mru), Some(10));
+        assert_eq!(pick_next_active_tab(&[], 0, &mru), None);
+    }
+
+    #[test]
+    fn mru_ignores_stale_closed_ids() {
+        let mru = vec![1, 99, 3, 88];
+        assert_eq!(pick_next_active_tab(&[1, 2, 3], 1, &mru), Some(3));
+    }
+
+    #[test]
+    fn bg_event_delivers_from_worker_thread() {
+        // Ensure clean slate for this test
+        if let Ok(mut q) = BG_EVENTS.lock() {
+            q.clear();
+        }
+        std::thread::spawn(|| {
+            enqueue_bg_event(BgEvent::VaultAuthCompleted {
+                ok: true,
+                pending_action: PendingVaultAction::JustUnlock,
+            });
+        })
+        .join()
+        .unwrap();
+
+        let popped = BG_EVENTS.lock().unwrap().pop_front();
+        assert!(matches!(
+            popped,
+            Some(BgEvent::VaultAuthCompleted {
+                ok: true,
+                pending_action: PendingVaultAction::JustUnlock
+            })
+        ));
+    }
+
+    #[test]
+    fn overlay_action_keeps_overlay() {
+        assert!(action_transitions_overlay(&OverlayAction::PromptNewWorkspace));
+        assert!(action_transitions_overlay(&OverlayAction::PromptRenameWorkspace));
+        assert!(action_transitions_overlay(&OverlayAction::OpenFind));
+        assert!(!action_transitions_overlay(&OverlayAction::SwitchWorkspace(1)));
+        assert!(!action_transitions_overlay(&OverlayAction::NewTab));
+        assert!(!action_transitions_overlay(&OverlayAction::CopyText("x".into())));
+    }
+}

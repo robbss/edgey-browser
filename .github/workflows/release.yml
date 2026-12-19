@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer version without leading v (e.g. 1.0.1). Leave blank to use Cargo.toml.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Velopack CLI (vpk)
+        run: dotnet tool install -g vpk
+
+      - name: Resolve version and sync Cargo.toml
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
+            $version = "${{ inputs.version }}".Trim().TrimStart('v')
+          } elseif ("${{ github.ref_name }}" -match '^v(.+)$') {
+            $version = $Matches[1]
+          } else {
+            $cargo = Get-Content Cargo.toml -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw "Could not determine release version."
+            }
+          }
+          Write-Host "Release version: $version"
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+          $updated = (Get-Content Cargo.toml -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`""
+          Set-Content -Path Cargo.toml -Value $updated -NoNewline
+
+      - name: Run tests (release)
+        run: cargo test --release
+
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage publish directory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "publish_output" | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\edgey.exe" -Destination "publish_output\edgey.exe" -Force
+
+      - name: Download previous release for delta generation
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path "Releases" | Out-Null
+          vpk download github `
+            --repoUrl "https://github.com/${{ github.repository }}" `
+            --token "${{ secrets.GITHUB_TOKEN }}" `
+            --outputDir "Releases"
+
+      - name: Pack Velopack installer and update packages
+        shell: pwsh
+        run: |
+          vpk pack `
+            --packId "Edgey" `
+            --packVersion "$env:VERSION" `
+            --packDir "publish_output" `
+            --mainExe "edgey.exe" `
+            --packTitle "Edgey" `
+            --packAuthors "robbss" `
+            --icon "assets\edgey.ico" `
+            --outputDir "Releases"
+
+      - name: Upload and publish GitHub Release
+        shell: pwsh
+        run: |
+          vpk upload github `
+            --repoUrl "https://github.com/${{ github.repository }}" `
+            --token "${{ secrets.GITHUB_TOKEN }}" `
+            --outputDir "Releases" `
+            --publish `
+            --tag "v$env:VERSION" `
+            --releaseName "Edgey v$env:VERSION"

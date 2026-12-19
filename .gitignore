@@ -1,0 +1,7 @@
+/target
+/Releases
+/publish_output
+assets/edgey.ico
+*.pdb
+.DS_Store
+Thumbs.db

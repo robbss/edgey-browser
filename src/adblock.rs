@@ -1,0 +1,504 @@
+use crate::app::{enqueue_bg_event, BgEvent};
+use adblock::engine::Engine;
+use adblock::lists::{FilterSet, ParseOptions};
+use adblock::request::Request;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::RwLock;
+use std::time::UNIX_EPOCH;
+
+const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
+const CACHE_ENGINE_FILE: &str = "engine.dat";
+const CACHE_STAMP_FILE: &str = "engine.stamp";
+
+pub struct AdblockService {
+    engine: RwLock<Engine>,
+    filters_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    paused_hosts: RwLock<HashSet<String>>,
+    loaded_from_cache: RwLock<bool>,
+}
+
+impl AdblockService {
+    pub fn new(filters_dir: Option<&Path>) -> Self {
+        let cache_dir = filters_dir.and_then(|d| d.parent().map(|p| p.to_path_buf()));
+        let (engine, from_cache) = load_or_build_engine(filters_dir, cache_dir.as_deref());
+        Self {
+            engine: RwLock::new(engine),
+            filters_dir: filters_dir.map(|p| p.to_path_buf()),
+            cache_dir,
+            paused_hosts: RwLock::new(HashSet::new()),
+            loaded_from_cache: RwLock::new(from_cache),
+        }
+    }
+
+    pub fn loaded_from_cache(&self) -> bool {
+        self.loaded_from_cache.read().map(|b| *b).unwrap_or(false)
+    }
+
+    /// Rebuilds the engine from disk filters and updates `engine.dat`. Returns count of `.txt` files loaded.
+    pub fn reload(&self) -> usize {
+        let (engine, count) = build_engine_from_disk(self.filters_dir.as_deref());
+        if let Some(ref cdir) = self.cache_dir {
+            let stamp = compute_filters_stamp(self.filters_dir.as_deref());
+            save_engine_cache(&engine, cdir, &stamp);
+        }
+        if let Ok(mut guard) = self.engine.write() {
+            *guard = engine;
+        }
+        if let Ok(mut flag) = self.loaded_from_cache.write() {
+            *flag = false;
+        }
+        count
+    }
+
+    pub fn list_filter_files(&self) -> Vec<(String, u64)> {
+        let Some(ref dir) = self.filters_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if !name.is_empty() {
+                        out.push((name, size));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn paused_hosts(&self) -> Vec<String> {
+        let mut list: Vec<String> = self
+            .paused_hosts
+            .read()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        list.sort();
+        list
+    }
+
+    pub fn is_host_enabled(&self, host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        if h.is_empty() {
+            return true;
+        }
+        self.paused_hosts
+            .read()
+            .map(|set| !set.contains(&h))
+            .unwrap_or(true)
+    }
+
+    /// Toggles ad-blocking for `host` and returns the new enabled state (`true` = active).
+    pub fn toggle_host(&self, host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        if h.is_empty() {
+            return true;
+        }
+        if let Ok(mut set) = self.paused_hosts.write() {
+            if !set.insert(h.clone()) {
+                set.remove(&h);
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn should_block(
+        &self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        page_host: &str,
+    ) -> bool {
+        if !self.is_host_enabled(page_host) {
+            return false;
+        }
+        if request_url.starts_with("edgey://")
+            || request_url.starts_with("data:")
+            || request_url.starts_with("blob:")
+            || request_url.starts_with("about:")
+        {
+            return false;
+        }
+
+        let src = if source_url.starts_with("http://") || source_url.starts_with("https://") {
+            source_url
+        } else {
+            request_url
+        };
+
+        let Ok(req) = Request::new(request_url, src, resource_type, "GET") else {
+            return false;
+        };
+
+        self.engine
+            .read()
+            .map(|e| e.check_network_request(&req).should_block())
+            .unwrap_or(false)
+    }
+
+    /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
+    pub fn cosmetic_hide_css(&self, page_url: &str, page_host: &str) -> Option<String> {
+        if !self.is_host_enabled(page_host) {
+            return None;
+        }
+        if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+            return None;
+        }
+
+        let resources = self.engine.read().ok()?.url_cosmetic_resources(page_url);
+        if resources.hide_selectors.is_empty() {
+            return None;
+        }
+
+        let mut selectors: Vec<&str> = resources.hide_selectors.iter().map(|s| s.as_str()).collect();
+        selectors.sort_unstable();
+        Some(format!(
+            "{} {{ display: none !important; }}",
+            selectors.join(", ")
+        ))
+    }
+
+    fn zapper_path(&self) -> Option<PathBuf> {
+        self.filters_dir
+            .as_ref()
+            .map(|d| d.join("custom_zapper.txt"))
+    }
+
+    pub fn list_zapper_rules(&self) -> Vec<String> {
+        let Some(path) = self.zapper_path() else {
+            return Vec::new();
+        };
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with('!'))
+            .collect()
+    }
+
+    pub fn add_zapper_rule(&self, host: &str, selector: &str) -> Option<String> {
+        let h = host.trim().to_ascii_lowercase();
+        let sel = selector.trim();
+        if h.is_empty() || sel.is_empty() {
+            return None;
+        }
+        let rule = format!("{h}##{sel}");
+        let path = self.zapper_path()?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut rules = self.list_zapper_rules();
+        if !rules.iter().any(|r| r == &rule) {
+            rules.push(rule.clone());
+            let _ = fs::write(&path, rules.join("\n") + "\n");
+            let _ = self.reload();
+        }
+        Some(rule)
+    }
+
+    pub fn remove_zapper_rule(&self, rule: &str) -> bool {
+        let Some(path) = self.zapper_path() else {
+            return false;
+        };
+        let target = rule.trim();
+        let rules: Vec<String> = self
+            .list_zapper_rules()
+            .into_iter()
+            .filter(|r| r != target)
+            .collect();
+        let _ = fs::write(
+            &path,
+            if rules.is_empty() {
+                String::new()
+            } else {
+                rules.join("\n") + "\n"
+            },
+        );
+        let _ = self.reload();
+        true
+    }
+}
+
+fn load_or_build_engine(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Engine, bool) {
+    let stamp = compute_filters_stamp(filters_dir);
+
+    if let Some(cdir) = cache_dir {
+        let dat_path = cdir.join(CACHE_ENGINE_FILE);
+        let stamp_path = cdir.join(CACHE_STAMP_FILE);
+        if let (Ok(saved_stamp), Ok(bytes)) = (fs::read_to_string(&stamp_path), fs::read(&dat_path))
+        {
+            if saved_stamp == stamp {
+                let mut engine = Engine::default();
+                if engine.deserialize(&bytes).is_ok() {
+                    return (engine, true);
+                }
+            }
+        }
+    }
+
+    let (engine, _) = build_engine_from_disk(filters_dir);
+    if let Some(cdir) = cache_dir {
+        save_engine_cache(&engine, cdir, &stamp);
+    }
+    (engine, false)
+}
+
+fn build_engine_from_disk(filters_dir: Option<&Path>) -> (Engine, usize) {
+    let mut filter_set = FilterSet::new(false);
+    let opts = ParseOptions::default();
+    filter_set.add_filter_list(DEFAULT_FILTERS.to_string(), opts);
+
+    let mut file_count = 0usize;
+    if let Some(dir) = filters_dir {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+                {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        filter_set.add_filter_list(content, opts);
+                        file_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    (Engine::new_with_filter_set(filter_set), file_count)
+}
+
+fn save_engine_cache(engine: &Engine, cache_dir: &Path, stamp: &str) {
+    let _ = fs::create_dir_all(cache_dir);
+    let bytes = engine.serialize();
+    let _ = fs::write(cache_dir.join(CACHE_ENGINE_FILE), bytes);
+    let _ = fs::write(cache_dir.join(CACHE_STAMP_FILE), stamp);
+}
+
+fn compute_filters_stamp(filters_dir: Option<&Path>) -> String {
+    let mut parts = vec![format!("v1:default={}", DEFAULT_FILTERS.len())];
+    if let Some(dir) = filters_dir {
+        let mut files = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+                {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let meta = fs::metadata(&path).ok();
+                    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    files.push(format!("{name}:{len}:{mtime}"));
+                }
+            }
+        }
+        files.sort();
+        parts.extend(files);
+    }
+    parts.join("|")
+}
+
+/// Downloads EasyList + EasyPrivacy into `filters_dir` in the background using Windows `curl.exe`.
+pub fn download_easylist_async(filters_dir: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = fs::create_dir_all(&filters_dir);
+        let lists = [
+            ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+            (
+                "easyprivacy.txt",
+                "https://easylist.to/easylist/easyprivacy.txt",
+            ),
+        ];
+
+        let mut downloaded = 0usize;
+        let mut errors = Vec::new();
+        for (name, url) in lists {
+            let dest = filters_dir.join(name);
+            let tmp = filters_dir.join(format!("{name}.tmp"));
+            let status = Command::new("curl.exe")
+                .args(["-fsSL", "--max-time", "45", "-o"])
+                .arg(&tmp)
+                .arg(url)
+                .status();
+
+            match status {
+                Ok(s) if s.success() => {
+                    let _ = fs::rename(&tmp, &dest);
+                    downloaded += 1;
+                }
+                Ok(s) => {
+                    let _ = fs::remove_file(&tmp);
+                    errors.push(format!("{name} (exit {s})"));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    errors.push(format!("{name} ({e})"));
+                }
+            }
+        }
+
+        let (ok, message) = if downloaded == lists.len() {
+            (true, "Updated EasyList & EasyPrivacy".to_string())
+        } else if downloaded > 0 {
+            (
+                true,
+                format!("Updated {downloaded}/{} lists (failed: {})", lists.len(), errors.join(", ")),
+            )
+        } else {
+            (false, format!("Download failed: {}", errors.join(", ")))
+        };
+        enqueue_bg_event(BgEvent::AdblockListsDownloaded { ok, message });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_known_ads_and_trackers() {
+        let svc = AdblockService::new(None);
+        assert!(svc.should_block(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://example.com/",
+            "script",
+            "example.com"
+        ));
+        assert!(svc.should_block(
+            "https://www.google-analytics.com/analytics.js",
+            "https://example.com/",
+            "script",
+            "example.com"
+        ));
+        assert!(svc.should_block(
+            "https://doubleclick.net/pixel.gif",
+            "https://example.com/",
+            "image",
+            "example.com"
+        ));
+    }
+
+    #[test]
+    fn allows_normal_requests() {
+        let svc = AdblockService::new(None);
+        assert!(!svc.should_block(
+            "https://github.com/brave/adblock-rust",
+            "https://github.com/",
+            "document",
+            "github.com"
+        ));
+        assert!(!svc.should_block(
+            "https://www.google.com/search?q=rust",
+            "https://www.google.com/",
+            "document",
+            "www.google.com"
+        ));
+    }
+
+    #[test]
+    fn host_pause_toggle_works() {
+        let svc = AdblockService::new(None);
+        assert!(svc.is_host_enabled("example.com"));
+        assert!(!svc.toggle_host("example.com"));
+        assert!(!svc.is_host_enabled("example.com"));
+        assert_eq!(svc.paused_hosts(), vec!["example.com".to_string()]);
+        assert!(!svc.should_block(
+            "https://doubleclick.net/ad.js",
+            "https://example.com/",
+            "script",
+            "example.com"
+        ));
+        assert!(svc
+            .cosmetic_hide_css("https://example.com/", "example.com")
+            .is_none());
+        assert!(svc.toggle_host("example.com"));
+        assert!(svc.is_host_enabled("example.com"));
+        assert!(svc.paused_hosts().is_empty());
+    }
+
+    #[test]
+    fn cosmetic_css_generated() {
+        let svc = AdblockService::new(None);
+        let css = svc
+            .cosmetic_hide_css("https://example.com/article", "example.com")
+            .expect("should return generic hide CSS");
+        assert!(css.contains(".adsbygoogle"));
+        assert!(css.contains("display: none !important;"));
+    }
+
+    #[test]
+    fn binary_cache_serialize_deserialize() {
+        let (engine, _) = build_engine_from_disk(None);
+        let bytes = engine.serialize();
+        assert!(!bytes.is_empty());
+
+        let mut restored = Engine::default();
+        restored
+            .deserialize(&bytes)
+            .expect("serialized engine should deserialize cleanly");
+
+        let ad_req = Request::new(
+            "https://doubleclick.net/ad.js",
+            "https://example.com/",
+            "script",
+            "GET",
+        )
+        .unwrap();
+        let ok_req = Request::new(
+            "https://github.com/rust-lang/rust",
+            "https://github.com/",
+            "document",
+            "GET",
+        )
+        .unwrap();
+        assert!(restored.check_network_request(&ad_req).should_block());
+        assert!(!restored.check_network_request(&ok_req).should_block());
+    }
+
+    #[test]
+    fn zapper_rule_add_list_remove() {
+        let tmp = std::env::temp_dir().join(format!("edgey_zapper_test_{}", std::process::id()));
+        let filters_dir = tmp.join("filters");
+        let _ = fs::create_dir_all(&filters_dir);
+        let svc = AdblockService::new(Some(&filters_dir));
+        let rule = svc
+            .add_zapper_rule("Example.com", ".cookie-banner")
+            .expect("rule should be added");
+        assert_eq!(rule, "example.com##.cookie-banner");
+        assert_eq!(svc.list_zapper_rules(), vec![rule.clone()]);
+        assert!(svc.remove_zapper_rule(&rule));
+        assert!(svc.list_zapper_rules().is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

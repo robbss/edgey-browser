@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Edgey Overlay</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 100ms;
+      --dur-med: 140ms;
+    }
+    html.motion-reduced {
+      --dur-fast: 60ms;
+      --dur-med: 85ms;
+    }
+    html.motion-off *,
+    html.motion-off *::before,
+    html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0ms !important;
+        animation-duration: 0ms !important;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      color-scheme: dark;
+      background: #14171e;
+      color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    .panel {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: #14171e;
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 8px;
+      overflow: hidden;
+      transform-origin: top center;
+    }
+    .panel.panel-enter {
+      animation: panelIn var(--dur-med) var(--ease-out);
+    }
+    @keyframes panelIn {
+      from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+      to { opacity: 1; transform: none; }
+    }
+    .palette-head {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      height: 44px;
+      padding: 0 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+      flex-shrink: 0;
+    }
+    .panel.palette .palette-head {
+      display: flex;
+    }
+    .palette-input {
+      flex: 1;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 14px;
+      user-select: text;
+    }
+    .palette-input::placeholder {
+      color: #7c8596;
+    }
+    .esc-hint {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.07);
+      color: #9aa3b2;
+      flex-shrink: 0;
+    }
+    .list {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 4px 0;
+    }
+    .sel-pill {
+      position: absolute;
+      left: 5px;
+      right: 5px;
+      top: 0;
+      height: 40px;
+      border-radius: 5px;
+      background: rgba(203, 213, 225, 0.13);
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0;
+      transform: translateY(0);
+      transition: transform 110ms var(--ease-out), opacity 90ms ease;
+    }
+    .list::-webkit-scrollbar { width: 7px; }
+    .list::-webkit-scrollbar-track { background: transparent; }
+    .list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+
+    .row {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      height: 44px;
+      padding: 0 14px;
+      border: 0;
+      background: transparent;
+      color: #e6e9ef;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .row-main {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .row-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: #f1f5f9;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .row-sub {
+      font-size: 11.5px;
+      color: #8f98a8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .row-kind {
+      flex-shrink: 0;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      color: #cbd5e1;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+    }
+    .row.selected .row-kind {
+      background: rgba(255, 255, 255, 0.11);
+      color: #f1f5f9;
+    }
+    .empty {
+      padding: 16px 14px;
+      font-size: 12.5px;
+      color: #7c8596;
+      text-align: center;
+    }
+    .palette-foot {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      height: 28px;
+      padding: 0 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11px;
+      color: #7c8596;
+      flex-shrink: 0;
+    }
+    .panel.palette .palette-foot {
+      display: flex;
+    }
+    .save-card {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px;
+      height: 100%;
+      justify-content: center;
+    }
+    .panel.save_login .save-card {
+      display: flex;
+    }
+    .panel.save_login .list,
+    .panel.save_login .palette-head,
+    .panel.save_login .palette-foot {
+      display: none;
+    }
+    .save-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .save-sub {
+      font-size: 12px;
+      color: #8f98a8;
+    }
+    .save-btns {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .save-btn {
+      height: 28px;
+      padding: 0 12px;
+      border-radius: 4px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .save-btn:active { transform: scale(0.95); }
+    .save-btn.primary {
+      border: 0;
+      background: #e2e8f0;
+      color: #090a0d;
+      font-weight: 600;
+    }
+    .save-btn.ghost {
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: transparent;
+      color: #cbd5e1;
+    }
+    .find-bar {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 100%;
+      padding: 0 10px;
+    }
+    .panel.find .find-bar { display: flex; }
+    .panel.find .list,
+    .panel.find .palette-head,
+    .panel.find .palette-foot,
+    .panel.find .save-card { display: none; }
+    .panel.menu .list { padding: 4px 0; }
+    .panel.menu .row { height: 34px; padding: 0 12px; }
+    .panel.menu .row-sub { display: none; }
+    .panel.menu .row-title { font-size: 12.5px; }
+    .panel.menu .sel-pill { height: 30px; left: 4px; right: 4px; }
+    .prompt-card {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px;
+      height: 100%;
+      justify-content: center;
+    }
+    .panel.prompt .prompt-card { display: flex; }
+    .panel.prompt .list,
+    .panel.prompt .palette-head,
+    .panel.prompt .palette-foot,
+    .panel.prompt .save-card,
+    .panel.prompt .find-bar { display: none; }
+    .prompt-title { font-size: 12.5px; font-weight: 600; color: #f8fafc; }
+    .prompt-input {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #0c0e13;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      user-select: text;
+    }
+    .prompt-input:focus { border-color: #cbd5e1; }
+    .find-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 13px;
+      user-select: text;
+    }
+    .find-btn {
+      width: 24px;
+      height: 24px;
+      border: 0;
+      border-radius: 3px;
+      background: transparent;
+      color: #cbd5e1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .find-btn:active { transform: scale(0.92); }
+    .find-btn:hover { background: rgba(255, 255, 255, 0.1); color: #f8fafc; }
+  </style>
+</head>
+<body>
+  <div class="panel" id="panel">
+    <div class="palette-head">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round">
+        <circle cx="11" cy="11" r="7"></circle>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input class="palette-input" id="paletteInput" type="text" spellcheck="false" autocomplete="off"
+             placeholder="Jump to tab, run command, search bookmarks or Google…" />
+      <span class="esc-hint">Esc</span>
+    </div>
+
+    <div class="list" id="list"></div>
+
+    <div class="palette-foot">
+      <span>↑↓ Navigate · Enter Select · Ctrl+Enter New Tab · Esc Close</span>
+      <span>Default search: Google</span>
+    </div>
+
+    <div class="save-card">
+      <div>
+        <div class="save-title" id="saveTitle">Save login?</div>
+        <div class="save-sub" id="saveSub">Encrypted locally with AES-256-GCM + DPAPI.</div>
+      </div>
+      <div class="save-btns">
+        <button class="save-btn ghost" id="saveCancelBtn" type="button">Not now</button>
+        <button class="save-btn primary" id="saveConfirmBtn" type="button">Save</button>
+      </div>
+    </div>
+
+    <div class="find-bar">
+      <input class="find-input" id="findInput" type="text" placeholder="Find in page…" spellcheck="false" autocomplete="off" />
+      <button class="find-btn" id="findPrev" type="button" title="Previous (Shift+Enter)">↑</button>
+      <button class="find-btn" id="findNext" type="button" title="Next (Enter)">↓</button>
+      <button class="find-btn" id="findClose" type="button" title="Close (Esc)">×</button>
+    </div>
+
+    <div class="prompt-card">
+      <div class="prompt-title" id="promptTitle">Name</div>
+      <input class="prompt-input" id="promptInput" type="text" spellcheck="false" autocomplete="off" />
+      <div class="save-btns">
+        <button class="save-btn ghost" id="promptCancelBtn" type="button">Cancel</button>
+        <button class="save-btn primary" id="promptConfirmBtn" type="button">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const panel = document.getElementById("panel");
+      const input = document.getElementById("paletteInput");
+      const list = document.getElementById("list");
+      let mode = "omnibox";
+      let items = [];
+      let selected = 0;
+      const selPill = document.createElement("div");
+      selPill.className = "sel-pill";
+
+      function applyMotionMode(m) {
+        document.documentElement.classList.toggle("motion-reduced", m === "reduced");
+        document.documentElement.classList.toggle("motion-off", m === "off");
+      }
+
+      function positionSelectionPill(instant) {
+        const rows = list.querySelectorAll(".row");
+        const activeEl = rows[selected];
+        if (!activeEl) {
+          selPill.style.opacity = "0";
+          return;
+        }
+        if (instant) {
+          selPill.style.transition = "none";
+        }
+        selPill.style.transform = `translateY(${activeEl.offsetTop + 2}px)`;
+        selPill.style.opacity = "1";
+        if (instant) {
+          selPill.offsetHeight;
+          selPill.style.transition = "";
+        }
+      }
+
+      function send(msg) {
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage(JSON.stringify(msg));
+          }
+        } catch (_) {}
+      }
+
+      function renderList(instantPill = false) {
+        list.innerHTML = "";
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "No matching results";
+          list.appendChild(empty);
+          return;
+        }
+        list.appendChild(selPill);
+        if (selected >= items.length) selected = 0;
+        if (selected < 0) selected = items.length - 1;
+
+        items.forEach((item, idx) => {
+          const btn = document.createElement("button");
+          btn.className = "row" + (idx === selected ? " selected" : "");
+          btn.type = "button";
+
+          const main = document.createElement("div");
+          main.className = "row-main";
+          const title = document.createElement("div");
+          title.className = "row-title";
+          title.textContent = item.title;
+          const sub = document.createElement("div");
+          sub.className = "row-sub";
+          sub.textContent = item.sub || "";
+          main.appendChild(title);
+          main.appendChild(sub);
+
+          const kind = document.createElement("span");
+          kind.className = "row-kind";
+          kind.textContent = item.kind || "";
+
+          btn.appendChild(main);
+          if (item.kind) {
+            btn.appendChild(kind);
+          }
+
+          btn.addEventListener("mouseenter", () => {
+            selected = idx;
+            list.querySelectorAll(".row").forEach((el, i) => el.classList.toggle("selected", i === selected));
+            positionSelectionPill(false);
+          });
+          btn.addEventListener("mousedown", (e) => {
+            if (e.button === 2) return;
+            e.preventDefault();
+            send({
+              type: "overlay_select",
+              index: idx,
+              newTab: !!(e.ctrlKey || e.button === 1),
+            });
+          });
+
+          list.appendChild(btn);
+        });
+
+        const activeEl = list.querySelectorAll(".row")[selected];
+        if (activeEl && activeEl.scrollIntoView) {
+          activeEl.scrollIntoView({ block: "nearest" });
+        }
+        positionSelectionPill(instantPill);
+      }
+
+      input.addEventListener("input", () => {
+        if (mode === "palette") {
+          send({ type: "palette_query", query: input.value });
+        }
+      });
+
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          send({ type: "hide_overlay" });
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (items.length) {
+            selected = (selected + 1) % items.length;
+            list.querySelectorAll(".row").forEach((el, i) => el.classList.toggle("selected", i === selected));
+            const activeEl = list.querySelectorAll(".row")[selected];
+            if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "nearest" });
+            positionSelectionPill(false);
+          }
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (items.length) {
+            selected = (selected - 1 + items.length) % items.length;
+            list.querySelectorAll(".row").forEach((el, i) => el.classList.toggle("selected", i === selected));
+            const activeEl = list.querySelectorAll(".row")[selected];
+            if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "nearest" });
+            positionSelectionPill(false);
+          }
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (items.length) {
+            send({ type: "overlay_select", index: selected, newTab: !!e.ctrlKey });
+          }
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (mode !== "menu") return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          send({ type: "hide_overlay" });
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          if (items.length) {
+            selected = (selected + 1) % items.length;
+            list.querySelectorAll(".row").forEach((el, i) => el.classList.toggle("selected", i === selected));
+            const activeEl = list.querySelectorAll(".row")[selected];
+            if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "nearest" });
+            positionSelectionPill(false);
+          }
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          if (items.length) {
+            selected = (selected - 1 + items.length) % items.length;
+            list.querySelectorAll(".row").forEach((el, i) => el.classList.toggle("selected", i === selected));
+            const activeEl = list.querySelectorAll(".row")[selected];
+            if (activeEl && activeEl.scrollIntoView) activeEl.scrollIntoView({ block: "nearest" });
+            positionSelectionPill(false);
+          }
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (items.length) {
+            send({ type: "overlay_select", index: selected, newTab: false });
+          }
+        }
+      });
+
+      document.getElementById("saveConfirmBtn").addEventListener("click", () => {
+        send({ type: "save_login_confirm" });
+      });
+      document.getElementById("saveCancelBtn").addEventListener("click", () => {
+        send({ type: "hide_overlay" });
+      });
+
+      const findInput = document.getElementById("findInput");
+      const promptInput = document.getElementById("promptInput");
+      let promptAction = "";
+      function submitPrompt() {
+        const val = promptInput.value.trim();
+        if (!val) return;
+        send({ type: "overlay_prompt_submit", action: promptAction, value: val });
+      }
+      promptInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          send({ type: "hide_overlay" });
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          submitPrompt();
+        }
+      });
+      document.getElementById("promptConfirmBtn").addEventListener("click", submitPrompt);
+      document.getElementById("promptCancelBtn").addEventListener("click", () => {
+        send({ type: "hide_overlay" });
+      });
+      findInput.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          send({ type: "hide_overlay" });
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          send({ type: "find_query", query: findInput.value, backwards: !!e.shiftKey });
+        }
+      });
+      document.getElementById("findNext").addEventListener("click", () => {
+        send({ type: "find_query", query: findInput.value, backwards: false });
+      });
+      document.getElementById("findPrev").addEventListener("click", () => {
+        send({ type: "find_query", query: findInput.value, backwards: true });
+      });
+      document.getElementById("findClose").addEventListener("click", () => {
+        send({ type: "hide_overlay" });
+      });
+
+      window.chrome?.webview?.addEventListener("message", (event) => {
+        try {
+          const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+          if (msg.type === "overlay_state") {
+            applyMotionMode(msg.motionMode || "full");
+            const wasPalette = mode === "palette";
+            const prevMode = mode;
+            mode = msg.mode || "omnibox";
+            items = Array.isArray(msg.items) ? msg.items : [];
+            selected = typeof msg.selected === "number" ? msg.selected : 0;
+            panel.classList.toggle("palette", mode === "palette");
+            panel.classList.toggle("save_login", mode === "save_login");
+            panel.classList.toggle("find", mode === "find");
+            panel.classList.toggle("menu", mode === "menu");
+            panel.classList.toggle("prompt", mode === "prompt");
+            if (msg.animateOpen) {
+              panel.classList.remove("panel-enter");
+              void panel.offsetWidth;
+              panel.classList.add("panel-enter");
+            }
+            if (mode === "save_login") {
+              document.getElementById("saveTitle").textContent = msg.title || "Save login?";
+              document.getElementById("saveSub").textContent = msg.sub || "Encrypted locally with AES-256-GCM + DPAPI.";
+              return;
+            }
+            if (mode === "prompt") {
+              promptAction = msg.sub || "";
+              document.getElementById("promptTitle").textContent = msg.title || "Enter name";
+              promptInput.value = msg.query || "";
+              promptInput.focus();
+              promptInput.select();
+              requestAnimationFrame(() => {
+                promptInput.focus();
+                promptInput.select();
+              });
+              return;
+            }
+            if (mode === "find") {
+              findInput.focus();
+              findInput.select();
+              return;
+            }
+            renderList(!!msg.animateOpen || prevMode !== mode);
+            if (mode === "palette" && msg.focusInput) {
+              input.value = msg.query || "";
+              input.focus();
+              input.select();
+            } else if (mode === "palette" && !wasPalette) {
+              input.focus();
+            }
+          }
+        } catch (_) {}
+      });
+
+      send({ type: "overlay_ready" });
+    })();
+  </script>
+</body>
+</html>

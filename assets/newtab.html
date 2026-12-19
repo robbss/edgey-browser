@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Speed Dial</title>
+  <style>
+    :root {
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --dur-fast: 110ms;
+      --dur-med: 165ms;
+    }
+    html.motion-reduced {
+      --dur-fast: 65ms;
+      --dur-med: 95ms;
+    }
+    html.motion-off *,
+    html.motion-off *::before,
+    html.motion-off *::after {
+      transition-duration: 0ms !important;
+      animation-duration: 0ms !important;
+      animation-delay: 0ms !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0ms !important;
+        animation-duration: 0ms !important;
+        animation-delay: 0ms !important;
+      }
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      color-scheme: dark;
+      background: #0c0e13;
+      color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .page {
+      min-height: 100%;
+      padding: 40px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 672px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+    .header {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .header h1 {
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+    }
+    .header p {
+      font-size: 12px;
+      color: #7c8596;
+    }
+    .search-form {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      height: 40px;
+      padding: 0 14px;
+      border-radius: 6px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      transition: border-color 120ms ease;
+    }
+    .search-form:focus-within {
+      border-color: #cbd5e1;
+    }
+    .search-form input {
+      flex: 1;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 14px;
+    }
+    .search-form input::placeholder {
+      color: #7c8596;
+    }
+    .engine-badge {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      color: #94a3b8;
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 560px) {
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .tile {
+      position: relative;
+      height: 96px;
+      border-radius: 6px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #e6e9ef;
+      cursor: pointer;
+      transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), transform var(--dur-med) var(--ease-out), box-shadow var(--dur-med) var(--ease-out);
+    }
+    .tile:hover,
+    .tile:focus-within {
+      border-color: #cbd5e1;
+      background: #1f2330;
+      transform: translateY(-2px);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+    }
+    .tile:active {
+      transform: translateY(0) scale(0.985);
+    }
+    .tile-stagger {
+      opacity: 0;
+      animation: tileIn var(--dur-med) var(--ease-out) forwards;
+      animation-delay: var(--delay, 0ms);
+    }
+    .tile-pop {
+      animation: tileIn var(--dur-med) var(--ease-out);
+    }
+    @keyframes tileIn {
+      from { opacity: 0; transform: translateY(7px) scale(0.985); }
+      to { opacity: 1; transform: none; }
+    }
+    .tile-link {
+      width: 100%;
+      height: 100%;
+      padding: 12px;
+      color: inherit;
+      text-decoration: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border-radius: 6px;
+    }
+    .tile-add {
+      background: transparent;
+      border-style: dashed;
+      border-color: rgba(255, 255, 255, 0.16);
+      color: #8f98a8;
+      font-family: inherit;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    .tile-add:hover {
+      color: #f8fafc;
+    }
+    .tile-actions {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      z-index: 2;
+      display: flex;
+      gap: 2px;
+      opacity: 0;
+      transform: translateY(-2px);
+      transition: opacity var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+    }
+    .tile:hover .tile-actions,
+    .tile:focus-within .tile-actions {
+      opacity: 1;
+      transform: none;
+    }
+    .tile-action {
+      width: 22px;
+      height: 22px;
+      border: 0;
+      border-radius: 4px;
+      background: rgba(12, 14, 19, 0.55);
+      color: #94a3b8;
+      font-size: 13px;
+      line-height: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 110ms ease, color 110ms ease;
+    }
+    .tile-action:hover {
+      background: rgba(255, 255, 255, 0.16);
+      color: #f8fafc;
+    }
+    .tile-badge {
+      width: 36px;
+      height: 36px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.07);
+      color: #e2e8f0;
+    }
+    .tile-fav {
+      width: 32px;
+      height: 32px;
+      border-radius: 4px;
+      object-fit: contain;
+      background: rgba(255, 255, 255, 0.04);
+      padding: 4px;
+    }
+    .tile.drag-over {
+      border-color: #f8fafc !important;
+      box-shadow: inset 0 0 0 1px #f8fafc;
+    }
+    .folder-mini-grid {
+      width: 40px;
+      height: 40px;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      grid-template-rows: repeat(2, 1fr);
+      gap: 3px;
+      padding: 3px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .folder-mini-cell {
+      border-radius: 2px;
+      background: rgba(255, 255, 255, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 8px;
+      color: #cbd5e1;
+      overflow: hidden;
+    }
+    .folder-mini-cell img { width: 12px; height: 12px; object-fit: contain; }
+    .folder-popover-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows var(--dur-med) var(--ease-out), opacity 130ms ease;
+    }
+    .folder-popover-wrap.open { grid-template-rows: 1fr; opacity: 1; }
+    .folder-popover-inner { overflow: hidden; }
+    .folder-popover {
+      padding: 14px;
+      border-radius: 6px;
+      background: #161922;
+      border: 1px solid rgba(203, 213, 225, 0.22);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .folder-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .folder-title { font-size: 13px; font-weight: 600; color: #f8fafc; }
+    .tile-label {
+      font-size: 12px;
+      font-weight: 500;
+      color: #e6e9ef;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .add-form-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows var(--dur-med) var(--ease-out), opacity 130ms ease;
+    }
+    .add-form-wrap.open {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+    .add-form-inner { overflow: hidden; }
+    .add-form {
+      padding: 12px;
+      border-radius: 6px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .form-heading {
+      font-size: 12px;
+      font-weight: 600;
+      color: #cbd5e1;
+    }
+    .form-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .add-form input {
+      flex: 1;
+      min-width: 140px;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      background: #0c0e13;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .add-form input:focus {
+      border-color: #cbd5e1;
+    }
+    .suggestions {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .suggestions.show {
+      display: flex;
+    }
+    .sug-heading {
+      font-size: 11px;
+      color: #7c8596;
+      margin-bottom: 2px;
+    }
+    .sug-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 184px;
+      overflow-y: auto;
+    }
+    .sug-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background-color 100ms ease;
+    }
+    .sug-item:hover {
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .sug-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.07);
+      color: #cbd5e1;
+    }
+    .sug-meta {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .sug-title {
+      font-size: 12px;
+      font-weight: 500;
+      color: #e6e9ef;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sug-url {
+      font-size: 11px;
+      color: #7c8596;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sug-add-btn {
+      height: 24px;
+      padding: 0 9px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 4px;
+      background: transparent;
+      color: #cbd5e1;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .sug-add-btn:hover {
+      background: #e2e8f0;
+      border-color: #e2e8f0;
+      color: #090a0d;
+    }
+    .btn {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 4px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn-primary {
+      border: 0;
+      background: #e2e8f0;
+      color: #090a0d;
+    }
+    .btn-ghost {
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: transparent;
+      color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <div class="wrap">
+      <div class="header">
+        <h1>Edgey</h1>
+        <p>Speed Dial · zero feeds, zero telemetry</p>
+      </div>
+
+      <form class="search-form" id="searchForm">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input id="searchInput" type="text" placeholder="Search Google or keyword (g, yt, w, gh)…" autocomplete="off" spellcheck="false" autofocus />
+        <span class="engine-badge">Google</span>
+      </form>
+
+      <div class="grid" id="grid"></div>
+
+      <div class="folder-popover-wrap" id="folderPopoverWrap">
+        <div class="folder-popover-inner">
+          <div class="folder-popover">
+            <div class="folder-head">
+              <span class="folder-title" id="folderPopoverTitle">Folder</span>
+              <button class="btn btn-ghost" type="button" id="folderCloseBtn" style="height:26px;padding:0 10px;font-size:11.5px;">Close</button>
+            </div>
+            <div class="grid" id="folderPopoverGrid"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="add-form-wrap" id="addFormWrap">
+        <div class="add-form-inner">
+          <form class="add-form" id="addForm">
+            <div class="form-heading" id="formHeading">Add Speed Dial Tile</div>
+            <div class="form-row">
+              <input id="addTitle" type="text" placeholder="Title (e.g. Docs)" autocomplete="off" />
+              <input id="addUrl" type="text" placeholder="URL (e.g. docs.rs)" autocomplete="off" required />
+              <input id="addFolder" type="text" list="folderSuggestions" placeholder="Folder (optional)" autocomplete="off" style="max-width:150px;" />
+              <datalist id="folderSuggestions"></datalist>
+              <button class="btn btn-primary" id="addSubmitBtn" type="submit">Add</button>
+              <button class="btn btn-ghost" type="button" id="addCancel">Cancel</button>
+            </div>
+            <div class="suggestions" id="suggestionsBox">
+              <div class="sug-heading">Recent pages</div>
+              <div class="sug-list" id="suggestionsList"></div>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const grid = document.getElementById("grid");
+      const addFormWrap = document.getElementById("addFormWrap");
+      const addForm = document.getElementById("addForm");
+      const formHeading = document.getElementById("formHeading");
+      const addTitle = document.getElementById("addTitle");
+      const addUrl = document.getElementById("addUrl");
+      const addFolder = document.getElementById("addFolder");
+      const folderSuggestions = document.getElementById("folderSuggestions");
+      const folderPopoverWrap = document.getElementById("folderPopoverWrap");
+      const folderPopoverTitle = document.getElementById("folderPopoverTitle");
+      const folderPopoverGrid = document.getElementById("folderPopoverGrid");
+      const addSubmitBtn = document.getElementById("addSubmitBtn");
+      const suggestionsBox = document.getElementById("suggestionsBox");
+      const suggestionsList = document.getElementById("suggestionsList");
+
+      let currentTiles = [];
+      let knownTileIds = new Set();
+      let hasAnimatedOnce = false;
+      let recentSuggestions = [];
+      let editingTileId = null;
+      let openFolderName = null;
+      let dragTileId = null;
+
+      function applyMotionMode(m) {
+        document.documentElement.classList.toggle("motion-reduced", m === "reduced");
+        document.documentElement.classList.toggle("motion-off", m === "off");
+      }
+
+      const defaultTiles = [
+        { id: -1, title: "Google", url: "https://www.google.com", badge: "G" },
+        { id: -2, title: "YouTube", url: "https://www.youtube.com", badge: "YT" },
+        { id: -3, title: "GitHub", url: "https://github.com", badge: "GH" },
+        { id: -4, title: "Reddit", url: "https://www.reddit.com", badge: "R" },
+        { id: -5, title: "Hacker News", url: "https://news.ycombinator.com", badge: "HN" },
+        { id: -6, title: "Wikipedia", url: "https://en.wikipedia.org", badge: "W" },
+        { id: -7, title: "crates.io", url: "https://crates.io", badge: "CR" },
+        { id: -8, title: "Rust Docs", url: "https://doc.rust-lang.org/std/", badge: "RS" },
+      ];
+
+      function send(msg) {
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage(JSON.stringify(msg));
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      function closeAndResetForm() {
+        editingTileId = null;
+        addTitle.value = "";
+        addUrl.value = "";
+        addFolder.value = "";
+        formHeading.textContent = "Add Speed Dial Tile";
+        addSubmitBtn.textContent = "Add";
+        suggestionsBox.classList.remove("show");
+        addFormWrap.classList.remove("open");
+      }
+
+      function openAddForm(defaultFolder = "") {
+        editingTileId = null;
+        addTitle.value = "";
+        addUrl.value = "";
+        addFolder.value = defaultFolder || "";
+        formHeading.textContent = "Add Speed Dial Tile";
+        addSubmitBtn.textContent = "Add";
+        addFormWrap.classList.add("open");
+        renderSuggestions();
+        addTitle.focus();
+        send({ type: "speed_dial_ready" });
+      }
+
+      function openEditForm(tile) {
+        editingTileId = tile.id;
+        addTitle.value = tile.title || "";
+        addUrl.value = tile.url || "";
+        addFolder.value = tile.folder_name || "";
+        formHeading.textContent = "Edit Speed Dial Tile";
+        addSubmitBtn.textContent = "Save";
+        suggestionsBox.classList.remove("show");
+        addFormWrap.classList.add("open");
+        addTitle.focus();
+        addTitle.select();
+      }
+
+      function displayUrl(url) {
+        return String(url || "").replace(/^https?:\/\//i, "").replace(/\/$/, "");
+      }
+
+      function renderSuggestions() {
+        if (editingTileId !== null || !addFormWrap.classList.contains("open")) {
+          suggestionsBox.classList.remove("show");
+          return;
+        }
+        const qt = addTitle.value.trim().toLowerCase();
+        const qu = addUrl.value.trim().toLowerCase();
+        const filter = qu || qt;
+        const matches = recentSuggestions.filter((s) => {
+          if (!filter) return true;
+          return (
+            String(s.title || "").toLowerCase().includes(filter) ||
+            String(s.url || "").toLowerCase().includes(filter)
+          );
+        });
+
+        suggestionsList.innerHTML = "";
+        if (!matches.length) {
+          suggestionsBox.classList.remove("show");
+          return;
+        }
+
+        matches.forEach((s) => {
+          const row = document.createElement("div");
+          row.className = "sug-item";
+          row.title = s.url;
+
+          const badge = document.createElement("span");
+          badge.className = "sug-badge";
+          badge.textContent = s.badge || "E";
+
+          const meta = document.createElement("div");
+          meta.className = "sug-meta";
+          const title = document.createElement("span");
+          title.className = "sug-title";
+          title.textContent = s.title || displayUrl(s.url);
+          const urlEl = document.createElement("span");
+          urlEl.className = "sug-url";
+          urlEl.textContent = displayUrl(s.url);
+          meta.appendChild(title);
+          meta.appendChild(urlEl);
+
+          const quickAdd = document.createElement("button");
+          quickAdd.className = "sug-add-btn";
+          quickAdd.type = "button";
+          quickAdd.textContent = "+ Add";
+          quickAdd.addEventListener("click", (e) => {
+            e.stopPropagation();
+            send({ type: "speed_dial_add", title: s.title || "", url: s.url });
+            closeAndResetForm();
+          });
+
+          row.addEventListener("click", () => {
+            addTitle.value = s.title || "";
+            addUrl.value = s.url || "";
+            addTitle.focus();
+          });
+
+          row.appendChild(badge);
+          row.appendChild(meta);
+          row.appendChild(quickAdd);
+          suggestionsList.appendChild(row);
+        });
+
+        suggestionsBox.classList.add("show");
+      }
+
+      function buildTileVisual(t) {
+        if (t.favicon_data && t.favicon_data.startsWith("data:image/")) {
+          const img = document.createElement("img");
+          img.className = "tile-fav";
+          img.src = t.favicon_data;
+          img.onerror = () => {
+            const b = document.createElement("span");
+            b.className = "tile-badge";
+            b.textContent = t.badge || "E";
+            img.replaceWith(b);
+          };
+          return img;
+        }
+        const badge = document.createElement("span");
+        badge.className = "tile-badge";
+        badge.textContent = t.badge || "E";
+        return badge;
+      }
+
+      function buildTileCard(t, isFirst, idx) {
+        const card = document.createElement("div");
+        card.className = "tile";
+        if (t.id > 0) {
+          card.draggable = true;
+          card.addEventListener("dragstart", (e) => {
+            dragTileId = t.id;
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+          });
+          card.addEventListener("dragover", (e) => {
+            if (dragTileId && dragTileId !== t.id) {
+              e.preventDefault();
+              card.classList.add("drag-over");
+            }
+          });
+          card.addEventListener("dragleave", () => card.classList.remove("drag-over"));
+          card.addEventListener("drop", (e) => {
+            e.preventDefault();
+            card.classList.remove("drag-over");
+            if (dragTileId && dragTileId !== t.id) {
+              send({ type: "speed_dial_reorder", fromId: dragTileId, toId: t.id });
+            }
+            dragTileId = null;
+          });
+          card.addEventListener("dragend", () => {
+            dragTileId = null;
+            document.querySelectorAll(".tile.drag-over").forEach((n) => n.classList.remove("drag-over"));
+          });
+        }
+        if (isFirst) {
+          card.classList.add("tile-stagger");
+          card.style.setProperty("--delay", `${Math.min(idx * 16, 130)}ms`);
+        } else if (!knownTileIds.has(t.id)) {
+          card.classList.add("tile-pop");
+        }
+
+        const link = document.createElement("a");
+        link.className = "tile-link";
+        link.href = t.url;
+
+        link.appendChild(buildTileVisual(t));
+
+        const label = document.createElement("span");
+        label.className = "tile-label";
+        label.textContent = t.title;
+        link.appendChild(label);
+        card.appendChild(link);
+
+        if (t.id > 0) {
+          const actions = document.createElement("div");
+          actions.className = "tile-actions";
+
+          const edit = document.createElement("button");
+          edit.className = "tile-action";
+          edit.type = "button";
+          edit.title = "Edit tile";
+          edit.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>`;
+          edit.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            openEditForm(t);
+          });
+
+          const rm = document.createElement("button");
+          rm.className = "tile-action";
+          rm.type = "button";
+          rm.title = "Remove tile";
+          rm.textContent = "×";
+          rm.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (editingTileId === t.id) closeAndResetForm();
+            send({ type: "speed_dial_remove", id: t.id });
+          });
+
+          actions.appendChild(edit);
+          actions.appendChild(rm);
+          card.appendChild(actions);
+        }
+        return card;
+      }
+
+      function renderFolderPopover(tiles) {
+        if (!openFolderName) {
+          folderPopoverWrap.classList.remove("open");
+          return;
+        }
+        const items = tiles.filter((t) => (t.folder_name || "") === openFolderName);
+        if (!items.length) {
+          openFolderName = null;
+          folderPopoverWrap.classList.remove("open");
+          return;
+        }
+        folderPopoverTitle.textContent = openFolderName;
+        folderPopoverGrid.innerHTML = "";
+        items.forEach((t, idx) => folderPopoverGrid.appendChild(buildTileCard(t, false, idx)));
+        folderPopoverWrap.classList.add("open");
+      }
+
+      function renderTiles(tiles) {
+        const isFirst = !hasAnimatedOnce;
+        grid.innerHTML = "";
+
+        const folders = new Map();
+        const rootEntries = [];
+        const folderNames = new Set();
+        tiles.forEach((t) => {
+          const fname = (t.folder_name || "").trim();
+          if (fname) {
+            folderNames.add(fname);
+            if (!folders.has(fname)) {
+              folders.set(fname, []);
+              rootEntries.push({ kind: "folder", name: fname });
+            }
+            folders.get(fname).push(t);
+          } else {
+            rootEntries.push({ kind: "tile", tile: t });
+          }
+        });
+
+        folderSuggestions.innerHTML = "";
+        Array.from(folderNames).sort().forEach((name) => {
+          const opt = document.createElement("option");
+          opt.value = name;
+          folderSuggestions.appendChild(opt);
+        });
+
+        rootEntries.forEach((entry, idx) => {
+          if (entry.kind === "tile") {
+            grid.appendChild(buildTileCard(entry.tile, isFirst, idx));
+          } else {
+            const items = folders.get(entry.name) || [];
+            const card = document.createElement("button");
+            card.type = "button";
+            card.className = "tile tile-link" + (isFirst ? " tile-stagger" : "");
+            if (isFirst) card.style.setProperty("--delay", `${Math.min(idx * 16, 130)}ms`);
+
+            const mini = document.createElement("div");
+            mini.className = "folder-mini-grid";
+            items.slice(0, 4).forEach((it) => {
+              const cell = document.createElement("div");
+              cell.className = "folder-mini-cell";
+              if (it.favicon_data && it.favicon_data.startsWith("data:image/")) {
+                const img = document.createElement("img");
+                img.src = it.favicon_data;
+                cell.appendChild(img);
+              } else {
+                cell.textContent = (it.badge || "E").slice(0, 2);
+              }
+              mini.appendChild(cell);
+            });
+            const lbl = document.createElement("span");
+            lbl.className = "tile-label";
+            lbl.textContent = entry.name;
+            card.appendChild(mini);
+            card.appendChild(lbl);
+            card.addEventListener("click", () => {
+              openFolderName = openFolderName === entry.name ? null : entry.name;
+              renderFolderPopover(currentTiles);
+            });
+            grid.appendChild(card);
+          }
+        });
+
+        const addBtn = document.createElement("button");
+        addBtn.className = "tile tile-add" + (isFirst ? " tile-stagger" : "");
+        if (isFirst) addBtn.style.setProperty("--delay", `${Math.min(rootEntries.length * 16, 130)}ms`);
+        addBtn.type = "button";
+        addBtn.innerHTML = `<span style="font-size:20px;line-height:1;">+</span><span class="tile-label" style="color:inherit;">Add Tile</span>`;
+        addBtn.addEventListener("click", () => openAddForm(openFolderName || ""));
+        grid.appendChild(addBtn);
+
+        renderFolderPopover(tiles);
+        hasAnimatedOnce = true;
+        knownTileIds = new Set(tiles.map((t) => t.id));
+      }
+
+      document.getElementById("searchForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const input = document.getElementById("searchInput").value.trim();
+        if (!input) return;
+        if (!send({ type: "navigate_input", input })) {
+          window.location.href = "https://www.google.com/search?q=" + encodeURIComponent(input);
+        }
+      });
+
+      addTitle.addEventListener("input", renderSuggestions);
+      addUrl.addEventListener("input", renderSuggestions);
+      [addTitle, addUrl, addFolder].forEach((inp) => {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            closeAndResetForm();
+          }
+        });
+      });
+
+      document.getElementById("folderCloseBtn").addEventListener("click", () => {
+        openFolderName = null;
+        folderPopoverWrap.classList.remove("open");
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && openFolderName && !addFormWrap.classList.contains("open")) {
+          openFolderName = null;
+          folderPopoverWrap.classList.remove("open");
+        }
+      });
+
+      addForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = addUrl.value.trim();
+        const title = addTitle.value.trim();
+        const folder = addFolder.value.trim();
+        if (!url) return;
+        if (editingTileId !== null) {
+          send({ type: "speed_dial_edit", id: editingTileId, title, url, folder });
+        } else {
+          send({ type: "speed_dial_add", title, url, folder });
+        }
+        closeAndResetForm();
+      });
+
+      document.getElementById("addCancel").addEventListener("click", closeAndResetForm);
+
+      window.chrome?.webview?.addEventListener("message", (event) => {
+        try {
+          const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+          if (msg.type === "speed_dial_tiles" && Array.isArray(msg.tiles)) {
+            applyMotionMode(msg.motionMode || "full");
+            currentTiles = msg.tiles;
+            recentSuggestions = Array.isArray(msg.recent) ? msg.recent : [];
+            renderTiles(currentTiles);
+            if (addFormWrap.classList.contains("open") && editingTileId === null) {
+              renderSuggestions();
+            }
+          }
+        } catch (_) {}
+      });
+
+      if (!(window.chrome && window.chrome.webview)) {
+        currentTiles = defaultTiles;
+        renderTiles(currentTiles);
+      }
+      send({ type: "speed_dial_ready" });
+    })();
+  </script>
+</body>
+</html>
