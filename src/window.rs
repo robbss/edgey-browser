@@ -10,7 +10,7 @@ use crate::gestures::{default_config_dir, default_gestures_path, GestureConfig};
 use crate::overlay::create_overlay_window;
 use crate::storage::{Storage, WindowPlacement};
 use crate::vault::VaultService;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -1006,7 +1006,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
 
         WM_CLOSE => {
-            with_app_state(|st| {
+            thread_local! {
+                static CLOSING_WINDOW: Cell<bool> = const { Cell::new(false) };
+            }
+            if CLOSING_WINDOW.with(|c| c.get()) {
+                return LRESULT(0);
+            }
+            CLOSING_WINDOW.with(|c| c.set(true));
+
+            let teardown = with_app_state(|st| {
                 let (is_private, save_enabled, preserve, window_id) = {
                     let s = st.borrow();
                     (
@@ -1016,45 +1024,51 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         s.window_id.clone(),
                     )
                 };
-                if !is_private {
-                    let wp_opt = if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
-                        st.borrow()
-                            .pre_fullscreen_state
-                            .as_ref()
-                            .and_then(|f| f.saved_wp)
+                if is_private {
+                    return None;
+                }
+                let wp_opt = if WINDOW_IS_FULLSCREEN.load(Ordering::Relaxed) {
+                    st.borrow()
+                        .pre_fullscreen_state
+                        .as_ref()
+                        .and_then(|f| f.saved_wp)
+                } else {
+                    capture_window_placement(hwnd)
+                };
+                if let Some(wp) = wp_opt {
+                    st.borrow().storage.save_window_placement(&wp);
+                }
+                if save_enabled && !window_id.is_empty() {
+                    if preserve || count_other_normal_edgey_windows(hwnd) == 0 {
+                        crate::app::save_session_now(st);
                     } else {
-                        capture_window_placement(hwnd)
-                    };
-                    if let Some(wp) = wp_opt {
-                        st.borrow().storage.save_window_placement(&wp);
-                    }
-                    if save_enabled && !window_id.is_empty() {
-                        if preserve || count_other_normal_edgey_windows(hwnd) == 0 {
-                            crate::app::save_session_now(st);
-                        } else {
-                            st.borrow().storage.delete_session_window(&window_id);
-                        }
-                    }
-                    let (chrome_wv, tab_ctrls) = {
-                        let mut s = st.borrow_mut();
-                        let cw = s.chrome_webview.clone();
-                        let ctrls: Vec<_> = s
-                            .tabs
-                            .iter_mut()
-                            .filter_map(|t| t.controller.take())
-                            .collect();
-                        (cw, ctrls)
-                    };
-                    if let Some(wv) = chrome_wv {
-                        crate::webview::snapshot_session_cookies_async(&wv);
-                    }
-                    for ctrl in tab_ctrls {
-                        unsafe {
-                            let _ = ctrl.Close();
-                        }
+                        st.borrow().storage.delete_session_window(&window_id);
                     }
                 }
-            });
+                let (chrome_wv, tab_ctrls) = {
+                    let mut s = st.borrow_mut();
+                    let cw = s.chrome_webview.clone();
+                    let ctrls: Vec<_> = s
+                        .tabs
+                        .iter_mut()
+                        .filter_map(|t| t.controller.take())
+                        .collect();
+                    (cw, ctrls)
+                };
+                Some((chrome_wv, tab_ctrls))
+            })
+            .flatten();
+
+            if let Some((chrome_wv, tab_ctrls)) = teardown {
+                if let Some(wv) = chrome_wv {
+                    crate::webview::snapshot_session_cookies_sync(&wv, 250);
+                }
+                for ctrl in tab_ctrls {
+                    unsafe {
+                        let _ = ctrl.Close();
+                    }
+                }
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 

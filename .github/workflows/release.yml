@@ -1,13 +1,14 @@
-name: Release
+name: CI & Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: 'SemVer version without leading v (e.g. 1.0.1). Leave blank to use Cargo.toml.'
+        description: 'SemVer version without leading v (e.g. 1.1.2). Leave blank to use Cargo.toml.'
         required: false
         type: string
 
@@ -15,12 +16,14 @@ permissions:
   contents: write
 
 jobs:
-  release-windows:
+  build-and-release:
     runs-on: windows-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -30,32 +33,11 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Install Velopack CLI (vpk)
-        run: dotnet tool install -g vpk
-
-      - name: Resolve version and sync Cargo.toml
+      - name: Sync Cargo.toml version (manual dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
         shell: pwsh
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.version }}" -ne "") {
-            $version = "${{ inputs.version }}".Trim().TrimStart('v')
-          } elseif ("${{ github.ref_name }}" -match '^v(.+)$') {
-            $version = $Matches[1]
-          } else {
-            $cargo = Get-Content Cargo.toml -Raw
-            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
-              $version = $Matches[1]
-            } else {
-              throw "Could not determine release version."
-            }
-          }
-          Write-Host "Release version: $version"
-          "VERSION=$version" >> $env:GITHUB_ENV
-
+          $version = "${{ inputs.version }}".Trim().TrimStart('v')
           $updated = (Get-Content Cargo.toml -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`""
           Set-Content -Path Cargo.toml -Value $updated -NoNewline
 
@@ -65,13 +47,60 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
+      - name: Check if this commit is a release
+        shell: pwsh
+        run: |
+          $isRelease = "false"
+          $version = ""
+
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $isRelease = "true"
+            if ("${{ inputs.version }}" -ne "") {
+              $version = "${{ inputs.version }}".Trim().TrimStart('v')
+            } else {
+              $cargo = Get-Content Cargo.toml -Raw
+              if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+                $version = $Matches[1]
+              } else {
+                throw "Could not determine release version from Cargo.toml."
+              }
+            }
+          } elseif ("${{ github.event_name }}" -eq "push") {
+            git fetch --tags --force
+            $tag = (git tag --points-at HEAD 'v*' | Sort-Object -Descending | Select-Object -First 1)
+            if ($tag -and ($tag -match '^v(.+)$')) {
+              $isRelease = "true"
+              $version = $Matches[1]
+              Write-Host "Release tag detected on HEAD: $tag -> $version"
+            } else {
+              Write-Host "No v* release tag on HEAD; skipping release packaging."
+            }
+          } else {
+            Write-Host "Pull request build; skipping release packaging."
+          }
+
+          "IS_RELEASE=$isRelease" >> $env:GITHUB_ENV
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Setup .NET 8 SDK
+        if: env.IS_RELEASE == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Velopack CLI (vpk)
+        if: env.IS_RELEASE == 'true'
+        run: dotnet tool install -g vpk
+
       - name: Stage publish directory
+        if: env.IS_RELEASE == 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "publish_output" | Out-Null
           Copy-Item "target\x86_64-pc-windows-msvc\release\edgey.exe" -Destination "publish_output\edgey.exe" -Force
 
       - name: Download previous release for delta generation
+        if: env.IS_RELEASE == 'true'
         shell: pwsh
         continue-on-error: true
         run: |
@@ -82,6 +111,7 @@ jobs:
             --outputDir "Releases"
 
       - name: Pack Velopack installer and update packages
+        if: env.IS_RELEASE == 'true'
         shell: pwsh
         run: |
           vpk pack `
@@ -95,6 +125,7 @@ jobs:
             --outputDir "Releases"
 
       - name: Upload and publish GitHub Release
+        if: env.IS_RELEASE == 'true'
         shell: pwsh
         run: |
           vpk upload github `

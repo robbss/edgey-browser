@@ -11,8 +11,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Controller2, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2Settings2, ICoreWebView2Settings3,
     ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_2, COREWEBVIEW2_COLOR,
-    COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_2, ICoreWebView2CookieList, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
@@ -41,6 +42,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU,
     VK_N, VK_NUMPAD0, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_R, VK_RIGHT, VK_S,
     VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
 };
 use windows_core::{Interface, HSTRING, PCWSTR};
 
@@ -1292,6 +1296,118 @@ pub fn session_cookies_path() -> std::path::PathBuf {
     crate::gestures::default_config_dir().join("session_cookies.bin")
 }
 
+static LAST_SAVED_COOKIE_JSON: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// WebView2 reports cookies with unspecified `SameSite` as `NONE (0)`, which Chromium rejects
+/// on restore when `is_secure` is false. Normalize those to `LAX (1)` to match browser defaults.
+pub fn normalize_cookie_same_site(same_site: i32, is_secure: bool) -> i32 {
+    if !is_secure && same_site == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0 {
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
+    } else {
+        same_site
+    }
+}
+
+fn should_skip_empty_cookie_write(saved_is_empty: bool, file_exists: bool) -> bool {
+    saved_is_empty && file_exists
+}
+
+fn write_session_cookies_file(saved: &[SavedSessionCookie]) {
+    let target = session_cookies_path();
+    let target_exists = target.exists();
+    if should_skip_empty_cookie_write(saved.is_empty(), target_exists) {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec(saved) else {
+        return;
+    };
+    if target_exists {
+        if let Ok(last) = LAST_SAVED_COOKIE_JSON.lock() {
+            if *last == json {
+                return;
+            }
+        }
+    }
+    let Ok(blob) = crate::vault::dpapi_protect(&json) else {
+        return;
+    };
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = target.with_file_name(format!("session_cookies.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, blob).is_err() {
+        return;
+    }
+    let mut renamed = false;
+    for attempt in 0..3 {
+        if std::fs::rename(&tmp, &target).is_ok() {
+            renamed = true;
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    if renamed {
+        if let Ok(mut last) = LAST_SAVED_COOKIE_JSON.lock() {
+            *last = json;
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn collect_session_cookies(list: &ICoreWebView2CookieList) -> Vec<SavedSessionCookie> {
+    let mut count = 0u32;
+    if unsafe { list.Count(&mut count) }.is_err() {
+        return Vec::new();
+    }
+    let mut saved: Vec<SavedSessionCookie> = Vec::new();
+    for i in 0..count {
+        let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else {
+            continue;
+        };
+        let mut is_sess = windows_core::BOOL(0);
+        if unsafe { cookie.IsSession(&mut is_sess) }.is_err() || !is_sess.as_bool() {
+            continue;
+        }
+        let mut name_pw = windows_core::PWSTR::null();
+        let mut val_pw = windows_core::PWSTR::null();
+        let mut dom_pw = windows_core::PWSTR::null();
+        let mut path_pw = windows_core::PWSTR::null();
+        let mut http_only = windows_core::BOOL(0);
+        let mut secure = windows_core::BOOL(0);
+        let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND(0);
+
+        unsafe {
+            if cookie.Name(&mut name_pw).is_err()
+                || cookie.Value(&mut val_pw).is_err()
+                || cookie.Domain(&mut dom_pw).is_err()
+                || cookie.Path(&mut path_pw).is_err()
+            {
+                continue;
+            }
+            let _ = cookie.IsHttpOnly(&mut http_only);
+            let _ = cookie.IsSecure(&mut secure);
+            let _ = cookie.SameSite(&mut same_site);
+        }
+        let name = take_pwstr(name_pw);
+        let value = take_pwstr(val_pw);
+        let domain = take_pwstr(dom_pw);
+        let path = take_pwstr(path_pw);
+        saved.push(SavedSessionCookie {
+            name,
+            value,
+            domain,
+            path,
+            is_http_only: http_only.as_bool(),
+            is_secure: secure.as_bool(),
+            same_site: same_site.0,
+        });
+    }
+    saved
+}
+
 /// Restores DPAPI-encrypted session cookies (such as YouTube's `wide=1` Theater mode cookie)
 /// before saved tabs start navigating.
 pub fn restore_session_cookies(webview: &ICoreWebView2) {
@@ -1321,9 +1437,10 @@ pub fn restore_session_cookies(webview: &ICoreWebView2) {
             let domain = HSTRING::from(c.domain);
             let path_h = HSTRING::from(if c.path.is_empty() { "/" } else { &c.path });
             if let Ok(cookie) = cm.CreateCookie(&name, &value, &domain, &path_h) {
+                let ss = normalize_cookie_same_site(c.same_site, c.is_secure);
                 let _ = cookie.SetIsHttpOnly(c.is_http_only);
                 let _ = cookie.SetIsSecure(c.is_secure);
-                let _ = cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND(c.same_site));
+                let _ = cookie.SetSameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND(ss));
                 let _ = cm.AddOrUpdateCookie(&cookie);
             }
         }
@@ -1346,72 +1463,63 @@ pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
         let Some(list) = list_opt else {
             return Ok(());
         };
-        let mut count = 0u32;
-        if unsafe { list.Count(&mut count) }.is_err() {
-            return Ok(());
-        }
-        let mut saved: Vec<SavedSessionCookie> = Vec::new();
-        for i in 0..count {
-            let Ok(cookie) = (unsafe { list.GetValueAtIndex(i) }) else {
-                continue;
-            };
-            let mut is_sess = windows_core::BOOL(0);
-            if unsafe { cookie.IsSession(&mut is_sess) }.is_err() || !is_sess.as_bool() {
-                continue;
-            }
-            let mut name_pw = windows_core::PWSTR::null();
-            let mut val_pw = windows_core::PWSTR::null();
-            let mut dom_pw = windows_core::PWSTR::null();
-            let mut path_pw = windows_core::PWSTR::null();
-            let mut http_only = windows_core::BOOL(0);
-            let mut secure = windows_core::BOOL(0);
-            let mut same_site = COREWEBVIEW2_COOKIE_SAME_SITE_KIND(0);
-
-            unsafe {
-                if cookie.Name(&mut name_pw).is_err()
-                    || cookie.Value(&mut val_pw).is_err()
-                    || cookie.Domain(&mut dom_pw).is_err()
-                    || cookie.Path(&mut path_pw).is_err()
-                {
-                    continue;
-                }
-                let _ = cookie.IsHttpOnly(&mut http_only);
-                let _ = cookie.IsSecure(&mut secure);
-                let _ = cookie.SameSite(&mut same_site);
-            }
-            let name = take_pwstr(name_pw);
-            let value = take_pwstr(val_pw);
-            let domain = take_pwstr(dom_pw);
-            let path = take_pwstr(path_pw);
-            saved.push(SavedSessionCookie {
-                name,
-                value,
-                domain,
-                path,
-                is_http_only: http_only.as_bool(),
-                is_secure: secure.as_bool(),
-                same_site: same_site.0,
-            });
-        }
-
+        let saved = collect_session_cookies(&list);
         std::thread::spawn(move || {
-            if let Ok(json) = serde_json::to_vec(&saved) {
-                if let Ok(blob) = crate::vault::dpapi_protect(&json) {
-                    let target = session_cookies_path();
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let tmp = target.with_extension("bin.tmp");
-                    if std::fs::write(&tmp, blob).is_ok() {
-                        let _ = std::fs::rename(&tmp, &target);
-                    }
-                }
-            }
+            write_session_cookies_file(&saved);
         });
         Ok(())
     }));
     unsafe {
         let _ = cm.GetCookies(PCWSTR::null(), &handler);
+    }
+}
+
+/// Snapshots and writes all current session cookies synchronously, pumping Win32 messages
+/// for up to `timeout_ms` so teardown (`WM_CLOSE`) flushes late changes like YouTube `wide=1`.
+pub fn snapshot_session_cookies_sync(webview: &ICoreWebView2, timeout_ms: u64) {
+    let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
+        return;
+    };
+    let Ok(cm) = (unsafe { wv2.CookieManager() }) else {
+        return;
+    };
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_cb = done.clone();
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+        if res.is_ok() {
+            if let Some(list) = list_opt {
+                let saved = collect_session_cookies(&list);
+                write_session_cookies_file(&saved);
+            }
+        }
+        done_cb.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }));
+    if unsafe { cm.GetCookies(PCWSTR::null(), &handler) }.is_err() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let mut msg = MSG::default();
+    while !done.load(std::sync::atomic::Ordering::Acquire) && started.elapsed() < timeout {
+        let mut pumped = false;
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                pumped = true;
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if done.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+            }
+        }
+        if !pumped {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 }
 
@@ -1475,7 +1583,52 @@ const VIDEO_RESUME_JS: &str = r#"(() => {
     v.addEventListener('ended', () => report(true));
   }
 
+  const isYouTube = /(^|\.)youtube\.com$/i.test(location.hostname);
+  function readWide() {
+    try {
+      const m = document.cookie.match(/(?:^|;\s*)wide=([^;]*)/);
+      return m ? m[1] : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  let lastWide = isYouTube ? readWide() : '';
+  let dirtyTimer = null;
+  function notifyCookiesDirty() {
+    if (dirtyTimer) clearTimeout(dirtyTimer);
+    dirtyTimer = setTimeout(() => {
+      dirtyTimer = null;
+      try {
+        if (window.chrome && window.chrome.webview) {
+          window.chrome.webview.postMessage(JSON.stringify({ type: 'session_cookies_dirty' }));
+        }
+      } catch (_) {}
+    }, 180);
+  }
+  if (isYouTube) {
+    document.addEventListener('click', (e) => {
+      const t = e.target;
+      if (t && t.closest && t.closest('.ytp-size-button')) {
+        notifyCookiesDirty();
+      }
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key !== 't' && e.key !== 'T') return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return;
+      notifyCookiesDirty();
+    }, true);
+  }
+
   setInterval(() => {
+    if (isYouTube) {
+      const w = readWide();
+      if (w !== lastWide) {
+        lastWide = w;
+        notifyCookiesDirty();
+      }
+    }
     const v = findMainVideo();
     if (v) {
       bindEvents(v);
@@ -1586,6 +1739,31 @@ mod tests {
         let enc = encode_base64(raw);
         assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
         assert!(decode_base64("abc").is_none());
+    }
+
+    #[test]
+    fn normalizes_insecure_none_samesite_to_lax() {
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, false),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
+        );
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, true),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0
+        );
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0, false),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
+        );
+        assert_eq!(normalize_cookie_same_site(2, false), 2);
+    }
+
+    #[test]
+    fn write_session_cookies_skips_empty_overwrite() {
+        assert!(should_skip_empty_cookie_write(true, true));
+        assert!(!should_skip_empty_cookie_write(true, false));
+        assert!(!should_skip_empty_cookie_write(false, true));
+        assert!(!should_skip_empty_cookie_write(false, false));
     }
 }
 

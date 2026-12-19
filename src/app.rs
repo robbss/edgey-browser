@@ -645,6 +645,7 @@ pub enum AppEvent {
         duration_secs: i64,
         ended: bool,
     },
+    SessionCookiesDirty,
 }
 
 pub struct Tab {
@@ -2145,6 +2146,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 });
             }
         }
+        "session_cookies_dirty" => enqueue_event(AppEvent::SessionCookiesDirty),
         "speed_dial_add" => {
             if let Some(url) = msg.url {
                 enqueue_event(AppEvent::SpeedDialAdd {
@@ -4103,7 +4105,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- Maintenance ---
         AppEvent::MaintenanceTick => {
-            let (vault_locked_now, any_tab_changed, run_update_check) = {
+            let (vault_locked_now, any_tab_changed, run_update_check, is_primary) = {
                 let mut st = state_rc.borrow_mut();
                 let auto_lock = st.config.vault_auto_lock_minutes;
                 let locked_now = st.vault.check_auto_lock(auto_lock);
@@ -4143,8 +4145,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         }
                     }
                 }
-                let do_update = !st.is_private
-                    && crate::window::is_primary_normal_edgey_window(st.hwnd)
+                let is_primary = !st.is_private
+                    && crate::window::is_primary_normal_edgey_window(st.hwnd);
+                let do_update = is_primary
                     && crate::updater::should_run_periodic_check(
                         &st.update_status,
                         st.last_update_check.elapsed().as_secs(),
@@ -4152,12 +4155,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if do_update {
                     st.last_update_check = Instant::now();
                 }
-                (locked_now, changed, do_update)
+                (locked_now, changed, do_update, is_primary)
             };
             if run_update_check {
                 crate::updater::check_for_updates_async(false, 0);
             }
-            maybe_snapshot_session_cookies(state_rc, 25);
+            if is_primary {
+                maybe_snapshot_session_cookies(state_rc, 25);
+            }
             if vault_locked_now {
                 push_sidebar_state(state_rc);
             }
@@ -5555,6 +5560,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             }
             sync_fullscreen_state(state_rc);
+        }
+
+        AppEvent::SessionCookiesDirty => {
+            maybe_snapshot_session_cookies(state_rc, 1);
         }
 
         AppEvent::VideoProgress {
