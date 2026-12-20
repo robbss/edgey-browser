@@ -41,7 +41,7 @@ use webview2_com::{
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_F, VK_F11, VK_F5, VK_H, VK_J, VK_K, VK_L,
-    VK_LEFT, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_LEFT, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_R, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -238,8 +238,8 @@ pub fn create_tab_webview(
             configure_content_settings(&webview);
             register_accelerators(&controller);
 
-            let focus_handler = FocusChangedEventHandler::create(Box::new(|_, _| {
-                enqueue_event(AppEvent::ContentFocused);
+            let focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                enqueue_event(AppEvent::ContentFocused(tab_id));
                 Ok(())
             }));
             unsafe {
@@ -452,9 +452,11 @@ pub fn create_tab_webview(
                                 *g = Some(std::time::Instant::now());
                             }
                         }
+                        let open_in_bg = crate::app::consume_bg_open_hint(1200)
+                            || unsafe { (GetKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0 };
                         enqueue_event(AppEvent::NewTab {
                             url: uri,
-                            activate: true,
+                            activate: !open_in_bg,
                         });
                     }
                 }
@@ -978,6 +980,14 @@ fn register_accelerators(controller: &ICoreWebView2Controller) {
                     full_page: false,
                     save_to_file: false,
                 });
+                true
+            }
+            (true, true, false, v) if v == VK_M.0 => {
+                enqueue_event(AppEvent::ToggleDeviceEmulation);
+                true
+            }
+            (true, false, true, v) if v == VK_S.0 => {
+                enqueue_event(AppEvent::ToggleSplitView);
                 true
             }
             _ => false,
@@ -1943,6 +1953,33 @@ pub fn stop_recorder(webview: &ICoreWebView2) {
 pub fn set_popup_shield_paused(webview: &ICoreWebView2, paused: bool) {
     let script = format!("window.__edgeyShieldPaused = {paused};");
     let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn extract_page_text_for_index(webview: &ICoreWebView2) {
+    let js = r#"(function(){
+        setTimeout(function(){
+            try {
+                if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+                if (document.querySelector('input[type="password"]')) return;
+                var raw = (document.body && document.body.innerText) || '';
+                var text = raw.replace(/\s+/g, ' ').trim();
+                if (text.length < 40) return;
+                if (text.length > 12000) text = text.slice(0, 12000);
+                if (window.chrome && window.chrome.webview) {
+                    window.chrome.webview.postMessage(JSON.stringify({
+                        type: 'index_page_text',
+                        url: location.href,
+                        title: document.title || '',
+                        text: text
+                    }));
+                }
+            } catch (_) {}
+        }, 600);
+    })();"#;
+    let h = HSTRING::from(js);
     unsafe {
         let _ = webview.ExecuteScript(&h, None);
     }

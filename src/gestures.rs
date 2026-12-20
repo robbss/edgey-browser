@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Supported gesture actions. Default bindings match the latest official Opera browser.
+/// Supported mouse gesture actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GestureAction {
@@ -53,14 +53,14 @@ impl Default for GestureConfig {
         page.insert("L".into(), GestureAction::GoBack);
         page.insert("R".into(), GestureAction::GoForward);
         page.insert("D".into(), GestureAction::NewTab);
-        page.insert("UD".into(), GestureAction::Reload); // Up, then Down = Reload (latest Opera)
+        page.insert("UD".into(), GestureAction::Reload); // Up, then Down = Reload
         page.insert("DR".into(), GestureAction::CloseTab);
         page.insert("U".into(), GestureAction::Stop);
         page.insert("DL".into(), GestureAction::MinimizeWindow);
 
         let mut link = BTreeMap::new();
-        link.insert("D".into(), GestureAction::OpenLinkTab); // New foreground tab (latest Opera)
-        link.insert("DU".into(), GestureAction::OpenLinkBgTab); // New background tab (latest Opera)
+        link.insert("D".into(), GestureAction::OpenLinkTab); // New foreground tab
+        link.insert("DU".into(), GestureAction::OpenLinkBgTab); // New background tab
         link.insert("Shift+D".into(), GestureAction::OpenLinkNewWindow); // Shift+Down = new window
 
         let mut text = BTreeMap::new();
@@ -81,7 +81,7 @@ impl Default for GestureConfig {
 }
 
 pub const DEFAULT_GESTURES_TOML: &str = r#"# Edgey Mouse Gesture Configuration
-# Default mappings strictly match the latest official Opera browser.
+# Default mouse gesture mappings.
 # Right-click and drag in the given direction(s): U=Up, D=Down, L=Left, R=Right.
 # Prefix with "Shift+" for Shift+right-drag gestures.
 # Gestures are completely invisible (no trails or popups drawn over pages).
@@ -148,7 +148,7 @@ impl GestureConfig {
         self.page.get(&normalized_stroke).copied()
     }
 
-    /// Loads `gestures.toml` from `path`, writing the default Opera config if missing.
+    /// Loads `gestures.toml` from `path`, writing the default config if missing.
     pub fn load_or_create(path: &Path) -> Self {
         if !path.exists() {
             if let Some(parent) = path.parent() {
@@ -200,7 +200,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_opera_page_gestures() {
+    fn default_page_gestures() {
         let cfg = GestureConfig::default();
         assert_eq!(cfg.resolve("page", "L", false), Some(GestureAction::GoBack));
         assert_eq!(cfg.resolve("page", "R", false), Some(GestureAction::GoForward));
@@ -212,12 +212,12 @@ mod tests {
             cfg.resolve("page", "DL", false),
             Some(GestureAction::MinimizeWindow)
         );
-        // DU on empty page is not a default Opera reload
+        // DU on empty page is not a default reload
         assert_eq!(cfg.resolve("page", "DU", false), None);
     }
 
     #[test]
-    fn default_opera_link_text_image_gestures() {
+    fn default_link_text_image_gestures() {
         let cfg = GestureConfig::default();
         assert_eq!(
             cfg.resolve("link", "D", false),

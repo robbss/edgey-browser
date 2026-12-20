@@ -198,12 +198,12 @@
       <div class="nav-indicator" id="navIndicator"></div>
       <div class="brand">Edgey Settings</div>
       <button class="nav-item active" data-sec="privacy">Privacy &amp; Network</button>
-      <button class="nav-item" data-sec="gestures">Opera Gestures</button>
+      <button class="nav-item" data-sec="gestures">Gestures</button>
       <button class="nav-item" data-sec="keywords">Search Keywords</button>
       <button class="nav-item" data-sec="hibernation">Hibernation &amp; Vault</button>
       <button class="nav-item" data-sec="adblock">Adblock &amp; Filters</button>
       <button class="nav-item" data-sec="sites">Sites &amp; CSS</button>
-      <button class="nav-item" data-sec="import">Import Data</button>
+      <button class="nav-item" data-sec="import">Backup &amp; Import</button>
       <button class="nav-item" data-sec="agents">AI Agents</button>
       <button class="nav-item" data-sec="automation">Automation &amp; Dev</button>
       <button class="nav-item" data-sec="updates">Updates</button>
@@ -270,9 +270,9 @@
         </div>
       </section>
 
-      <!-- Opera Mouse Gestures -->
+      <!-- Mouse Gestures -->
       <section class="section" id="sec-gestures">
-        <h2>Opera Mouse Gestures</h2>
+        <h2>Gestures</h2>
         <p class="sub">Right-click drag gestures. Changes apply immediately.</p>
         <div class="card">
           <div class="row">
@@ -282,7 +282,7 @@
               <button class="ctx-tab" data-ctx="text">Selected Text</button>
               <button class="ctx-tab" data-ctx="image">Image</button>
             </div>
-            <button class="btn btn-ghost btn-sm" id="resetGesturesBtn">Reset to Opera Defaults</button>
+            <button class="btn btn-ghost btn-sm" id="resetGesturesBtn">Reset to Defaults</button>
           </div>
 
           <table>
@@ -392,10 +392,24 @@
         </div>
       </section>
 
-      <!-- Import Data -->
+      <!-- Backup & Import -->
       <section class="section" id="sec-import">
-        <h2>Import Data</h2>
-        <p class="sub">Bring over bookmarks and passwords from Opera, Chrome, or Edge.</p>
+        <h2>Backup &amp; Import</h2>
+        <p class="sub">Export or restore your browser setup, or import bookmarks and passwords from other browsers.</p>
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Full Setup Backup</div>
+              <div class="hint">Exports settings, gestures, macros, bookmarks, Speed Dial, keywords, workspaces, site prefs, zapper rules, and recorded flows as JSON to Downloads (passwords excluded).</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-shrink:0;">
+              <button class="btn btn-primary btn-sm" id="exportBackupBtn">Export Setup</button>
+              <button class="btn btn-ghost btn-sm" id="importBackupBtn">Import Setup</button>
+              <input type="file" id="backupFileInput" accept=".json,application/json" style="display:none;" />
+            </div>
+          </div>
+          <div class="status-msg" id="backupStatus"></div>
+        </div>
         <div class="card">
           <div class="label">Import Bookmarks</div>
           <div class="hint">Auto-detected installed browsers on this PC:</div>
@@ -1049,6 +1063,25 @@
         setStatus("privacyStatus", "Motion updated.");
       });
 
+      document.getElementById("exportBackupBtn").addEventListener("click", () => {
+        setStatus("backupStatus", "Exporting backup…");
+        send({ type: "settings_export_backup" });
+      });
+      document.getElementById("importBackupBtn").addEventListener("click", () => {
+        document.getElementById("backupFileInput").click();
+      });
+      document.getElementById("backupFileInput").addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          setStatus("backupStatus", "Importing backup…");
+          send({ type: "settings_import_backup", backupJson: String(reader.result || "") });
+          e.target.value = "";
+        };
+        reader.readAsText(file);
+      });
+
       document.getElementById("savePrivacyBtn").addEventListener("click", () => {
         send(saveConfigPayload());
         setStatus("privacyStatus", "Saved.");
@@ -1071,7 +1104,7 @@
 
       document.getElementById("resetGesturesBtn").addEventListener("click", () => {
         send({ type: "settings_reset_gestures" });
-        document.getElementById("gesturesStatus").textContent = "Reset to Opera defaults.";
+        document.getElementById("gesturesStatus").textContent = "Reset to defaults.";
       });
 
       document.getElementById("addKwBtn").addEventListener("click", () => {

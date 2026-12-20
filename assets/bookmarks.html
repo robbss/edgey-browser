@@ -352,8 +352,11 @@
           const row = document.createElement("div");
           row.className = "table-row";
           row.addEventListener("click", (ev) => send({ type: "bookmarks_open", url: e.url, newTab: !!(ev.ctrlKey || ev.metaKey) }));
+          row.addEventListener("mousedown", (ev) => {
+            if (ev.button === 1) ev.preventDefault();
+          });
           row.addEventListener("auxclick", (ev) => {
-            if (ev.button === 1) { ev.preventDefault(); send({ type: "bookmarks_open", url: e.url, newTab: true }); }
+            if (ev.button === 1) { ev.preventDefault(); send({ type: "bookmarks_open", url: e.url, newTab: true, background: true }); }
           });
 
           const nameCell = document.createElement("div");

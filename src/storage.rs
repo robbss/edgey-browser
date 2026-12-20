@@ -6,6 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CLOSED_TABS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageTextHit {
+    pub url: String,
+    pub title: String,
+    pub snippet: String,
+    pub indexed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
@@ -203,6 +211,34 @@ impl Storage {
             CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
                 INSERT INTO history_fts(history_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
                 INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TABLE IF NOT EXISTS history_pages (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                body_text TEXT NOT NULL,
+                indexed_at INTEGER NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_pages_fts USING fts5(
+                url,
+                title,
+                body_text,
+                content='history_pages',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS history_pages_ai AFTER INSERT ON history_pages BEGIN
+                INSERT INTO history_pages_fts(rowid, url, title, body_text) VALUES (new.id, new.url, new.title, new.body_text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_pages_ad AFTER DELETE ON history_pages BEGIN
+                INSERT INTO history_pages_fts(history_pages_fts, rowid, url, title, body_text) VALUES('delete', old.id, old.url, old.title, old.body_text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_pages_au AFTER UPDATE ON history_pages BEGIN
+                INSERT INTO history_pages_fts(history_pages_fts, rowid, url, title, body_text) VALUES('delete', old.id, old.url, old.title, old.body_text);
+                INSERT INTO history_pages_fts(rowid, url, title, body_text) VALUES (new.id, new.url, new.title, new.body_text);
             END;
 
             CREATE TABLE IF NOT EXISTS bookmarks (
@@ -692,12 +728,81 @@ impl Storage {
 
     pub fn clear_history(&self) {
         let _ = self.conn.execute("DELETE FROM history", []);
+        let _ = self.conn.execute("DELETE FROM history_pages", []);
     }
 
     pub fn delete_history_url(&self, url: &str) {
+        let clean = url.trim();
         let _ = self
             .conn
-            .execute("DELETE FROM history WHERE url = ?1", params![url.trim()]);
+            .execute("DELETE FROM history WHERE url = ?1", params![clean]);
+        let _ = self
+            .conn
+            .execute("DELETE FROM history_pages WHERE url = ?1", params![clean]);
+    }
+
+    pub fn upsert_page_text(&self, url: &str, title: &str, body_text: &str) {
+        let clean_url = url.trim();
+        if !is_trackable_url(clean_url) {
+            return;
+        }
+        let collapsed: String = body_text
+            .split_whitespace()
+            .collect::<Vec<&str>>()
+            .join(" ");
+        if collapsed.chars().count() < 40 {
+            return;
+        }
+        let clipped: String = collapsed.chars().take(12_000).collect();
+        let clean_title = if title.trim().is_empty() {
+            clean_url
+        } else {
+            title.trim()
+        };
+        let now = unix_now();
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO history_pages (url, title, body_text, indexed_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(url) DO UPDATE SET
+                title = excluded.title,
+                body_text = excluded.body_text,
+                indexed_at = excluded.indexed_at
+            "#,
+            params![clean_url, clean_title, clipped, now],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM history_pages WHERE id NOT IN (SELECT id FROM history_pages ORDER BY indexed_at DESC LIMIT 3000)",
+            [],
+        );
+    }
+
+    pub fn search_page_text(&self, query: &str, limit: usize) -> Vec<PageTextHit> {
+        let q = query.trim();
+        let Some(fts_q) = build_fts_query(q) else {
+            return Vec::new();
+        };
+        let sql = r#"
+            SELECT p.url, p.title, snippet(history_pages_fts, 2, '', '', '…', 14), p.indexed_at
+            FROM history_pages_fts f
+            JOIN history_pages p ON p.id = f.rowid
+            WHERE history_pages_fts MATCH ?1
+            ORDER BY bm25(history_pages_fts), p.indexed_at DESC
+            LIMIT ?2
+        "#;
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![fts_q, limit as i64], |r| {
+            Ok(PageTextHit {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                snippet: r.get(2)?,
+                indexed_at: r.get(3)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     pub fn autocomplete_url_candidates(&self, query: &str, limit: usize) -> Vec<String> {
@@ -831,6 +936,10 @@ impl Storage {
         }
     }
 
+    pub fn list_bookmarks_all(&self) -> Vec<BookmarkEntry> {
+        self.search_bookmarks("", 10_000)
+    }
+
     pub fn delete_bookmark_url(&self, url: &str) {
         let _ = self
             .conn
@@ -923,6 +1032,56 @@ impl Storage {
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
+    }
+
+    pub fn import_speed_dial_tile(&self, tile: &SpeedDialTile) -> bool {
+        let clean_url = tile.url.trim();
+        if clean_url.is_empty() {
+            return false;
+        }
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM speed_dial WHERE url = ?1)",
+                params![clean_url],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if exists {
+            return false;
+        }
+        let final_title = if tile.title.trim().is_empty() {
+            clean_url
+        } else {
+            tile.title.trim()
+        };
+        let badge = if tile.badge.trim().is_empty() {
+            derive_badge(final_title, clean_url)
+        } else {
+            tile.badge.trim().to_string()
+        };
+        let next_pos: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM speed_dial",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO speed_dial (title, url, badge, position, favicon_data, folder_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    final_title,
+                    clean_url,
+                    badge,
+                    next_pos,
+                    tile.favicon_data,
+                    tile.folder_name.trim()
+                ],
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -1126,6 +1285,31 @@ impl Storage {
             ON CONFLICT(host) DO UPDATE SET disable_js = excluded.disable_js
             "#,
             params![h, if disabled { 1i64 } else { 0i64 }],
+        );
+    }
+
+    pub fn upsert_site_pref(&self, pref: &SitePref) {
+        let h = pref.host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            r#"
+            INSERT INTO site_prefs (host, zoom_factor, custom_css, auto_dark, disable_js)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(host) DO UPDATE SET
+                zoom_factor = excluded.zoom_factor,
+                custom_css = excluded.custom_css,
+                auto_dark = excluded.auto_dark,
+                disable_js = excluded.disable_js
+            "#,
+            params![
+                h,
+                pref.zoom_factor.clamp(0.5, 3.0),
+                pref.custom_css,
+                if pref.auto_dark { 1i64 } else { 0i64 },
+                if pref.disable_js { 1i64 } else { 0i64 }
+            ],
         );
     }
 
@@ -1724,6 +1908,30 @@ impl Storage {
         }
     }
 
+    pub fn upsert_workspace_by_name(&self, name: &str, isolated: bool) -> bool {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM workspaces WHERE lower(name) = lower(?1) LIMIT 1",
+                params![clean],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = existing {
+            self.set_workspace_isolated(id, isolated);
+            return false;
+        }
+        let ws = self.create_workspace(clean);
+        if isolated {
+            self.set_workspace_isolated(ws.id, true);
+        }
+        true
+    }
+
     pub fn set_workspace_isolated(&self, id: i64, isolated: bool) {
         let _ = self.conn.execute(
             "UPDATE workspaces SET isolated = ?1 WHERE id = ?2",
@@ -1803,6 +2011,14 @@ impl Storage {
                 },
             )
             .ok()
+    }
+
+    pub fn upsert_recorded_flow(&self, name: &str, start_url: &str, steps_json: &str) -> bool {
+        if self.find_recorded_flow_by_name(name).is_some() {
+            return false;
+        }
+        self.save_recorded_flow(name, start_url, steps_json);
+        true
     }
 
     pub fn save_recorded_flow(&self, name: &str, start_url: &str, steps_json: &str) -> RecordedFlow {
@@ -2587,5 +2803,33 @@ mod tests {
         db.delete_recorded_flow(saved.id);
         assert!(db.list_recorded_flows().is_empty());
         assert!(db.get_recorded_flow(saved.id).is_none());
+    }
+
+    #[test]
+    fn page_text_fts5_indexes_searches_and_clears() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_page_text(
+            "https://example.com/rust-guide",
+            "Rust Guide",
+            "Ownership and borrowing prevent data races at compile time without a garbage collector.",
+        );
+        // Short text skipped
+        db.upsert_page_text("https://example.com/tiny", "Tiny", "too short");
+        let hits = db.search_page_text("borrowing", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.com/rust-guide");
+        assert!(hits[0].snippet.to_lowercase().contains("borrowing"));
+
+        db.delete_history_url("https://example.com/rust-guide");
+        assert!(db.search_page_text("borrowing", 10).is_empty());
+
+        db.upsert_page_text(
+            "https://example.com/sqlite",
+            "SQLite FTS5",
+            "Full text search inside SQLite allows fast local phrase queries over indexed web pages.",
+        );
+        assert_eq!(db.search_page_text("indexed", 10).len(), 1);
+        db.clear_history();
+        assert!(db.search_page_text("indexed", 10).is_empty());
     }
 }

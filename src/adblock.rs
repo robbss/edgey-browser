@@ -294,6 +294,31 @@ impl AdblockService {
         let _ = self.reload();
         true
     }
+
+    pub fn replace_zapper_rules(&self, rules: &[String]) {
+        let Some(path) = self.zapper_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut clean: Vec<String> = Vec::new();
+        for r in rules {
+            let t = r.trim();
+            if !t.is_empty() && !clean.iter().any(|x| x == t) {
+                clean.push(t.to_string());
+            }
+        }
+        let _ = fs::write(
+            &path,
+            if clean.is_empty() {
+                String::new()
+            } else {
+                clean.join("\n") + "\n"
+            },
+        );
+        let _ = self.reload();
+    }
 }
 
 fn load_or_build_engine(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Engine, bool) {

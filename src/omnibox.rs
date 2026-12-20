@@ -889,6 +889,9 @@ mod tests {
 
         // Ignores whitespace/keyword queries and exact matches
         assert_eq!(find_inline_autocomplete("g foo", &cands), None);
+        assert_eq!(find_inline_autocomplete("g ", &cands), None);
+        assert_eq!(find_inline_autocomplete(" g", &cands), None);
+        assert_eq!(find_inline_autocomplete("git ", &cands), None);
         assert_eq!(find_inline_autocomplete("rust lang", &cands), None);
         assert_eq!(find_inline_autocomplete("github.com", &cands), None);
         assert_eq!(find_inline_autocomplete("", &cands), None);

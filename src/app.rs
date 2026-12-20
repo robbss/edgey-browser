@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -53,7 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_DISPATCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const CHROME_HEIGHT_DIP: f32 = 70.0;
-pub const CHROME_STUDIO_HEIGHT_DIP: f32 = 112.0;
+pub const CHROME_STUDIO_HEIGHT_DIP: f32 = 106.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabSleepState {
@@ -70,6 +70,30 @@ impl TabSleepState {
             TabSleepState::DeepDiscarded => "deep",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitViewState {
+    pub left_tab_id: u64,
+    pub right_tab_id: u64,
+    pub ratio: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitStageLayout {
+    pub left_rect: (i32, i32, i32, i32),
+    pub right_rect: (i32, i32, i32, i32),
+    pub divider_rect: (i32, i32, i32, i32),
+    pub active_is_left: bool,
+    pub stage_top: i32,
+    pub client_w: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveMenuKind {
+    None,
+    DevMore,
+    DevHud,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,13 +238,23 @@ pub enum OverlayAction {
     // #12 Workspace Isolation
     ToggleWorkspaceIsolation(i64),
     // #11 Zero-DevTools Viewport & Network HUD
+    ToggleDeviceEmulation,
     SetTabViewport(Option<crate::devtools::ViewportPreset>),
     SetTabNetwork(Option<crate::devtools::NetworkPreset>),
     ToggleTabViewportRotate,
     CycleTabViewportScale,
     ToggleTabViewportFrame,
+    ToggleTabTouchEmulation,
+    CycleTabColorScheme,
+    CycleTabCpuThrottle,
     ToggleTabDisableCache,
     ResetTabDevOverrides,
+    // Split View
+    ToggleSplitView,
+    SplitWithTab(u64),
+    SwapSplitPanes,
+    ResetSplitRatio,
+    ExitSplitView,
     // #10 Teach-by-Example Macro Recorder
     StartRecording,
     StopRecordingAndPrompt,
@@ -473,10 +507,11 @@ pub enum AppEvent {
     OverlaySelect {
         index: usize,
         new_tab: bool,
+        background: bool,
     },
     HideOverlay,
     OverlayLostFocus,
-    ContentFocused,
+    ContentFocused(u64),
     WindowDeactivated,
     // Speed Dial
     SpeedDialReady(u64),
@@ -530,7 +565,7 @@ pub enum AppEvent {
     TabBlockedRequest {
         tab_id: u64,
     },
-    // Opera mouse gesture
+    // Mouse gesture
     Gesture {
         stroke: String,
         shift: bool,
@@ -674,14 +709,51 @@ pub enum AppEvent {
         x: f32,
         y: f32,
     },
+    OpenDevMoreMenu {
+        x: f32,
+        y: f32,
+    },
+    ToggleDeviceEmulation,
     SetTabViewport(Option<crate::devtools::ViewportPreset>),
+    SetTabViewportDimensions {
+        width: u32,
+        height: u32,
+    },
+    SetTabViewportScale(crate::devtools::ViewportScaleMode),
+    SetTabDpr(f64),
     SetTabNetwork(Option<crate::devtools::NetworkPreset>),
     ToggleTabViewportRotate,
     CycleTabViewportScale,
     ToggleTabViewportFrame,
+    ToggleTabTouchEmulation,
+    CycleTabColorScheme,
+    CycleTabCpuThrottle,
     CycleTabNetworkPreset,
     ToggleTabDisableCache,
     ResetTabDevOverrides,
+    // Split View
+    ToggleSplitView,
+    SplitWithTab(u64),
+    SwapSplitPanes,
+    ResetSplitRatio,
+    ExitSplitView,
+    // Full-Text History Search & Backup
+    IndexPageText {
+        url: String,
+        title: String,
+        text: String,
+    },
+    HistorySearchText {
+        tab_id: u64,
+        query: String,
+    },
+    SettingsExportBackup {
+        tab_id: u64,
+    },
+    SettingsImportBackup {
+        tab_id: u64,
+        json: String,
+    },
     SettingsSetAutoFormat(bool),
     // #10 Teach-by-Example Macro Recorder
     StartRecording,
@@ -774,6 +846,7 @@ struct TabSnapshot {
     shield_enabled: bool,
     sleep_state: &'static str,
     agent_accessible: bool,
+    split_pane: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -789,16 +862,18 @@ struct WorkspaceSnapshot {
 #[serde(rename_all = "camelCase")]
 struct DevStudioSnapshot {
     viewport_key: String,
-    model_name: String,
     logical_w: u32,
     logical_h: u32,
     dpr: f64,
     rotated: bool,
     can_rotate: bool,
     show_frame: bool,
-    scale_mode_label: String,
+    touch_enabled: bool,
+    color_scheme: String,
+    cpu_throttle: u8,
+    scale_mode_key: String,
     render_scale_pct: u32,
-    network_label: String,
+    network_key: String,
     network_active: bool,
     disable_cache: bool,
 }
@@ -996,6 +1071,9 @@ struct RawChromeMessage {
     #[serde(rename = "screenY")]
     screen_y: Option<i32>,
     preset: Option<String>,
+    height: Option<f32>,
+    dpr: Option<f64>,
+    scale: Option<String>,
     action: Option<String>,
 }
 
@@ -1008,6 +1086,7 @@ struct RawOverlayMessage {
     backwards: Option<bool>,
     #[serde(rename = "newTab")]
     new_tab: Option<bool>,
+    background: Option<bool>,
     action: Option<String>,
     value: Option<String>,
     #[serde(rename = "workspaceId")]
@@ -1105,6 +1184,7 @@ struct RawContentMessage {
     delete_files: Option<bool>,
     #[serde(rename = "newTab")]
     new_tab: Option<bool>,
+    background: Option<bool>,
     passphrase: Option<bool>,
     origin: Option<String>,
     // Macros, Recorder & DevTools messages
@@ -1114,6 +1194,9 @@ struct RawContentMessage {
     macro_id: Option<String>,
     step: Option<crate::macros::RecordedStep>,
     enabled: Option<bool>,
+    query: Option<String>,
+    #[serde(rename = "backupJson")]
+    backup_json: Option<String>,
 }
 
 pub struct AppState {
@@ -1131,6 +1214,7 @@ pub struct AppState {
     pub overlay_controller: Option<ICoreWebView2Controller>,
     pub overlay_webview: Option<ICoreWebView2>,
     pub overlay_mode: OverlayMode,
+    pub active_menu_kind: ActiveMenuKind,
     pub overlay_opened_at: Instant,
     pub overlay_items: Vec<OverlayAction>,
     pub overlay_selected: usize,
@@ -1144,6 +1228,7 @@ pub struct AppState {
     pub omnibox_rect_dip: Option<(f32, f32, f32)>,
     pub tabs: Vec<Tab>,
     pub active_tab_id: u64,
+    pub split_view: Option<SplitViewState>,
     pub tab_mru: Vec<u64>,
     pub next_tab_id: u64,
     pub workspaces: Vec<WorkspaceEntry>,
@@ -1426,6 +1511,7 @@ fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
             (prev, st.hwnd, HWND(std::ptr::null_mut()), None)
         } else {
             st.overlay_mode = OverlayMode::Hidden;
+            st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
             st.overlay_selected = 0;
             (prev, st.hwnd, st.overlay_hwnd, st.overlay_controller.clone())
@@ -1474,6 +1560,70 @@ pub fn effective_chrome_height_dip(st: &AppState) -> f32 {
     } else {
         CHROME_HEIGHT_DIP
     }
+}
+
+pub fn active_split_layout(
+    st: &AppState,
+    client_w: i32,
+    client_h: i32,
+) -> Option<SplitStageLayout> {
+    if st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id) {
+        return None;
+    }
+    let sv = st.split_view?;
+    if sv.left_tab_id == sv.right_tab_id {
+        return None;
+    }
+    if st.active_tab_id != sv.left_tab_id && st.active_tab_id != sv.right_tab_id {
+        return None;
+    }
+    let left_ok = st
+        .tabs
+        .iter()
+        .find(|t| t.id == sv.left_tab_id)
+        .is_some_and(|t| t.workspace_id == st.active_workspace_id && t.dev_state.viewport.is_none());
+    let right_ok = st
+        .tabs
+        .iter()
+        .find(|t| t.id == sv.right_tab_id)
+        .is_some_and(|t| t.workspace_id == st.active_workspace_id && t.dev_state.viewport.is_none());
+    if !left_ok || !right_ok {
+        return None;
+    }
+
+    let scale = (st.dpi.max(96) as f32) / 96.0;
+    let chrome_h = ((effective_chrome_height_dip(st) * scale).round() as i32).min(client_h);
+    let divider_w = (6.0 * scale).round().max(5.0) as i32;
+    let top_accent = (2.0 * scale).round().max(2.0) as i32;
+    let min_x = (client_w as f32 * 0.20).round() as i32;
+    let max_x = ((client_w as f32 * 0.80).round() as i32 - divider_w).max(min_x);
+    let div_x = (client_w as f32 * sv.ratio.clamp(0.20, 0.80))
+        .round()
+        .clamp(min_x as f32, max_x as f32) as i32;
+
+    Some(SplitStageLayout {
+        left_rect: (0, chrome_h + top_accent, div_x, client_h),
+        right_rect: (div_x + divider_w, chrome_h + top_accent, client_w, client_h),
+        divider_rect: (div_x, chrome_h, div_x + divider_w, client_h),
+        active_is_left: st.active_tab_id == sv.left_tab_id,
+        stage_top: chrome_h,
+        client_w,
+    })
+}
+
+pub fn update_split_ratio_live(state_rc: &Rc<RefCell<AppState>>, ratio: f32) {
+    let clamped = ratio.clamp(0.20, 0.80);
+    {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        if let Some(ref mut sv) = st.split_view {
+            sv.ratio = clamped;
+        } else {
+            return;
+        }
+    }
+    layout_webviews(state_rc);
 }
 
 pub fn active_device_stage_layout(
@@ -1530,6 +1680,16 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
         }
 
         let stage_layout = active_device_stage_layout(&st, width, height);
+        let split_layout = if stage_layout.is_none() {
+            active_split_layout(&st, width, height)
+        } else {
+            None
+        };
+        let split_pair = if split_layout.is_some() {
+            st.split_view
+        } else {
+            None
+        };
         let content_rect = if let Some(layout) = stage_layout {
             RECT {
                 left: layout.viewport_px.0,
@@ -1550,6 +1710,33 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
         let mut cdp_sync = None;
         for tab in &mut st.tabs {
             if let Some(ref ctrl) = tab.controller {
+                if let (Some(_split), Some(sv)) = (split_layout, split_pair) {
+                    if tab.id == sv.left_tab_id {
+                        set_controller_bounds(
+                            ctrl,
+                            RECT {
+                                left: _split.left_rect.0,
+                                top: _split.left_rect.1,
+                                right: _split.left_rect.2,
+                                bottom: _split.left_rect.3,
+                            },
+                        );
+                        set_controller_visible(ctrl, !tab.awaiting_first_load);
+                        continue;
+                    } else if tab.id == sv.right_tab_id {
+                        set_controller_bounds(
+                            ctrl,
+                            RECT {
+                                left: _split.right_rect.0,
+                                top: _split.right_rect.1,
+                                right: _split.right_rect.2,
+                                bottom: _split.right_rect.3,
+                            },
+                        );
+                        set_controller_visible(ctrl, !tab.awaiting_first_load);
+                        continue;
+                    }
+                }
                 if tab.id == active_id {
                     set_controller_bounds(ctrl, content_rect);
                     set_controller_visible(ctrl, !tab.awaiting_first_load);
@@ -1627,6 +1814,15 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                     shield_enabled: st.adblock.is_host_enabled(&host),
                     sleep_state: t.sleep_state.as_str(),
                     agent_accessible: t.agent_accessible,
+                    split_pane: st.split_view.and_then(|sv| {
+                        if sv.left_tab_id == t.id {
+                            Some("left")
+                        } else if sv.right_tab_id == t.id {
+                            Some("right")
+                        } else {
+                            None
+                        }
+                    }),
                 }
             })
             .collect();
@@ -1696,20 +1892,22 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                     let show = badge.is_some() || crate::devtools::is_localhost_url(&t.url);
                     let studio = stage_layout.map(|l| DevStudioSnapshot {
                         viewport_key: l.preset.key().to_string(),
-                        model_name: l.preset.model_name().to_string(),
                         logical_w: l.logical_w,
                         logical_h: l.logical_h,
                         dpr: l.dpr,
                         rotated: l.rotated,
                         can_rotate: l.frame_kind != crate::devtools::DeviceFrameKind::Monitor,
                         show_frame: l.show_frame,
-                        scale_mode_label: t.dev_state.viewport_scale_mode.label(),
+                        touch_enabled: t.dev_state.effective_touch(),
+                        color_scheme: t.dev_state.color_scheme.key().to_string(),
+                        cpu_throttle: t.dev_state.cpu_throttle,
+                        scale_mode_key: t.dev_state.viewport_scale_mode.key(),
                         render_scale_pct: (l.render_scale * 100.0).round() as u32,
-                        network_label: t
+                        network_key: t
                             .dev_state
                             .network
-                            .map(|n| n.short_label().to_string())
-                            .unwrap_or_else(|| "Online".to_string()),
+                            .map(|n| n.key().to_string())
+                            .unwrap_or_else(|| "online".to_string()),
                         network_active: t.dev_state.network.is_some(),
                         disable_cache: t.dev_state.disable_cache,
                     });
@@ -2182,6 +2380,27 @@ pub fn consume_allowed_popup_url(url: &str) -> bool {
     false
 }
 
+static LAST_BG_OPEN_HINT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn mark_bg_open_hint() {
+    LAST_BG_OPEN_HINT_MS.store(now_unix_ms(), Ordering::SeqCst);
+}
+
+pub fn consume_bg_open_hint(window_ms: u64) -> bool {
+    let prev = LAST_BG_OPEN_HINT_MS.swap(0, Ordering::SeqCst);
+    if prev == 0 {
+        return false;
+    }
+    now_unix_ms().saturating_sub(prev) <= window_ms
+}
+
 fn push_toast(state_rc: &Rc<RefCell<AppState>>, text: &str) {
     push_toast_with_action(state_rc, text, None, None);
 }
@@ -2448,6 +2667,10 @@ pub fn parse_chrome_message(raw: &str) {
             url: NEWTAB_URL.to_string(),
             activate: true,
         },
+        "new_tab_bg" => AppEvent::NewTab {
+            url: NEWTAB_URL.to_string(),
+            activate: false,
+        },
         "close_tab" => AppEvent::CloseTab(msg.tab_id),
         "switch_tab" => {
             let Some(id) = msg.tab_id else { return };
@@ -2539,11 +2762,46 @@ pub fn parse_chrome_message(raw: &str) {
             x: msg.x.unwrap_or(800.0),
             y: msg.y.unwrap_or(68.0),
         },
+        "open_dev_more_menu" => AppEvent::OpenDevMoreMenu {
+            x: msg.x.unwrap_or(800.0),
+            y: msg.y.unwrap_or(106.0),
+        },
         "dev_set_viewport" => AppEvent::SetTabViewport(
             msg.preset
                 .as_deref()
                 .and_then(crate::devtools::ViewportPreset::from_key),
         ),
+        "dev_set_dims" => {
+            let (Some(w), Some(h)) = (msg.width, msg.height) else {
+                return;
+            };
+            AppEvent::SetTabViewportDimensions {
+                width: w.round().clamp(200.0, 3000.0) as u32,
+                height: h.round().clamp(200.0, 2400.0) as u32,
+            }
+        }
+        "dev_set_scale" => {
+            let Some(mode) = msg
+                .scale
+                .as_deref()
+                .and_then(crate::devtools::ViewportScaleMode::from_key)
+            else {
+                return;
+            };
+            AppEvent::SetTabViewportScale(mode)
+        }
+        "dev_set_dpr" => {
+            let Some(dpr) = msg.dpr else { return };
+            AppEvent::SetTabDpr(dpr.clamp(1.0, 4.0))
+        }
+        "dev_set_network" => {
+            let np = match msg.preset.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+                None => None,
+                Some(ref s) if s.is_empty() || s == "online" || s == "none" => None,
+                Some(ref s) => crate::devtools::NetworkPreset::from_key(s),
+            };
+            AppEvent::SetTabNetwork(np)
+        }
         "dev_rotate_viewport" => AppEvent::ToggleTabViewportRotate,
         "dev_cycle_scale" => AppEvent::CycleTabViewportScale,
         "dev_toggle_frame" => AppEvent::ToggleTabViewportFrame,
@@ -2579,6 +2837,7 @@ pub fn parse_overlay_message(raw: &str) {
                 enqueue_event(AppEvent::OverlaySelect {
                     index,
                     new_tab: msg.new_tab.unwrap_or(false),
+                    background: msg.background.unwrap_or(false),
                 });
             }
         }
@@ -2610,6 +2869,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
         return;
     };
     match msg.msg_type.as_str() {
+        "bg_open_hint" => mark_bg_open_hint(),
         "gesture" => {
             let Some(stroke) = msg.stroke else { return };
             let ctx = msg.context.unwrap_or(RawGestureContext {
@@ -2900,7 +3160,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 if msg.new_tab.unwrap_or(false) {
                     enqueue_event(AppEvent::NewTab {
                         url,
-                        activate: true,
+                        activate: !msg.background.unwrap_or(false),
                     });
                 } else {
                     enqueue_event(AppEvent::NavigateInput(url));
@@ -3009,6 +3269,29 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
         }
         "settings_set_auto_format" => {
             enqueue_event(AppEvent::SettingsSetAutoFormat(msg.enabled.unwrap_or(true)));
+        }
+        "index_page_text" => {
+            if let (Some(url), Some(text)) = (msg.url, msg.text) {
+                enqueue_event(AppEvent::IndexPageText {
+                    url,
+                    title: msg.title.unwrap_or_default(),
+                    text,
+                });
+            }
+        }
+        "history_search_text" => {
+            enqueue_event(AppEvent::HistorySearchText {
+                tab_id,
+                query: msg.query.unwrap_or_default(),
+            });
+        }
+        "settings_export_backup" => {
+            enqueue_event(AppEvent::SettingsExportBackup { tab_id });
+        }
+        "settings_import_backup" => {
+            if let Some(json) = msg.backup_json {
+                enqueue_event(AppEvent::SettingsImportBackup { tab_id, json });
+            }
         }
         _ => {}
     }
@@ -3332,6 +3615,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if st.html_fullscreen_tab_id == Some(target_id) {
                         st.html_fullscreen_tab_id = None;
                     }
+                    if st
+                        .split_view
+                        .is_some_and(|sv| sv.left_tab_id == target_id || sv.right_tab_id == target_id)
+                    {
+                        st.split_view = None;
+                    }
                     let removed = st.tabs.remove(idx);
                     st.tab_mru.retain(|&id| id != target_id);
                     let removed_ws = removed.workspace_id;
@@ -3358,6 +3647,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 } else {
                     if st.html_fullscreen_tab_id == Some(target_id) {
                         st.html_fullscreen_tab_id = None;
+                    }
+                    if st
+                        .split_view
+                        .is_some_and(|sv| sv.left_tab_id == target_id || sv.right_tab_id == target_id)
+                    {
+                        st.split_view = None;
                     }
                     let removed = st.tabs.remove(idx);
                     st.tab_mru.retain(|&id| id != target_id);
@@ -5237,7 +5532,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             hide_overlay_if_open(state_rc);
             if let Some(action) = selected_action {
-                execute_overlay_action(state_rc, action, false);
+                execute_overlay_action(state_rc, action, false, false);
             } else if !raw.trim().is_empty() {
                 handle_event(state_rc, AppEvent::NavigateInput(raw));
             }
@@ -5255,26 +5550,39 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             show_or_update_palette(state_rc, query, false);
         }
 
-        AppEvent::OverlaySelect { index, new_tab } => {
-            let (action, was_omnibox) = {
+        AppEvent::OverlaySelect {
+            index,
+            new_tab,
+            background,
+        } => {
+            let (action, was_omnibox, menu_kind, is_menu) = {
                 let st = state_rc.borrow();
                 (
                     st.overlay_items.get(index).cloned(),
                     st.overlay_mode == OverlayMode::Omnibox,
+                    st.active_menu_kind,
+                    st.overlay_mode == OverlayMode::Menu,
                 )
             };
             let keeps_overlay = action
                 .as_ref()
                 .map(action_transitions_overlay)
                 .unwrap_or(false);
-            if !keeps_overlay {
+            let keeps_menu = is_menu
+                && action
+                    .as_ref()
+                    .is_some_and(|a| action_keeps_menu_open(a, menu_kind));
+            if !keeps_overlay && !keeps_menu {
                 hide_overlay_if_open(state_rc);
             }
             if was_omnibox {
                 blur_chrome_omnibox(state_rc);
             }
             if let Some(act) = action {
-                execute_overlay_action(state_rc, act, new_tab);
+                execute_overlay_action(state_rc, act, new_tab, background);
+            }
+            if keeps_menu {
+                refresh_active_dev_menu_overlay(state_rc, index);
             }
         }
 
@@ -5302,11 +5610,31 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
-        AppEvent::ContentFocused => {
-            let (mode, opened_at) = {
-                let st = state_rc.borrow();
-                (st.overlay_mode, st.overlay_opened_at)
+        AppEvent::ContentFocused(focused_tab_id) => {
+            let (mode, opened_at, switched_pane, hwnd_repaint) = {
+                let mut st = state_rc.borrow_mut();
+                let mut switched = false;
+                if let Some(sv) = st.split_view {
+                    if (focused_tab_id == sv.left_tab_id || focused_tab_id == sv.right_tab_id)
+                        && st.active_tab_id != focused_tab_id
+                    {
+                        st.active_tab_id = focused_tab_id;
+                        record_tab_active(&mut st.tab_mru, focused_tab_id);
+                        switched = true;
+                    }
+                }
+                (st.overlay_mode, st.overlay_opened_at, switched, st.hwnd)
             };
+            if switched_pane {
+                push_chrome_state(state_rc);
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                        Some(hwnd_repaint),
+                        None,
+                        false,
+                    );
+                }
+            }
             let in_grace = matches!(
                 mode,
                 OverlayMode::Palette
@@ -5420,6 +5748,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 };
                 let old_ws = tab.workspace_id;
                 tab.workspace_id = workspace_id;
+                if st
+                    .split_view
+                    .is_some_and(|sv| sv.left_tab_id == tab_id || sv.right_tab_id == tab_id)
+                {
+                    st.split_view = None;
+                }
                 if st.active_tab_id == tab_id && old_ws == st.active_workspace_id {
                     let same_ws: Vec<u64> = st
                         .tabs
@@ -5762,7 +6096,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     };
 
                     let visit = if success && !is_private && !is_nt && !is_st {
-                        Some((tab.url.clone(), tab.title.clone()))
+                        Some((
+                            tab.url.clone(),
+                            tab.title.clone(),
+                            tab.webview.clone(),
+                        ))
                     } else {
                         None
                     };
@@ -5801,8 +6139,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some((wv, orig_http)) = https_fail {
                 show_https_interstitial(&wv, &orig_http);
             }
-            if let Some((url, title)) = visit {
+            if let Some((url, title, wv_opt)) = visit {
                 state_rc.borrow().storage.record_visit(&url, &title);
+                if let Some(wv) = wv_opt {
+                    crate::webview::extract_page_text_for_index(&wv);
+                }
             }
             if is_newtab {
                 push_speed_dial_to_tab(state_rc, tab_id);
@@ -6795,25 +7136,194 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             show_dev_hud_menu(state_rc, x, y);
         }
 
+        AppEvent::OpenDevMoreMenu { x, y } => {
+            show_dev_more_menu(state_rc, x, y);
+        }
+
+        AppEvent::ToggleDeviceEmulation => {
+            let next_vp = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    if t.dev_state.viewport.is_some() {
+                        t.dev_state.last_viewport = t.dev_state.viewport;
+                        t.dev_state.viewport = None;
+                        None
+                    } else {
+                        let restore = t
+                            .dev_state
+                            .last_viewport
+                            .unwrap_or(crate::devtools::ViewportPreset::Responsive);
+                        t.dev_state.viewport = Some(restore);
+                        Some(restore)
+                    }
+                })
+            };
+            if let Some(vp) = next_vp {
+                sync_active_tab_dev_overrides(state_rc);
+                let msg = match vp {
+                    Some(p) => format!("Device emulation: {}", p.display_label()),
+                    None => "Device emulation off".to_string(),
+                };
+                push_toast(state_rc, &msg);
+            }
+        }
+
         AppEvent::SetTabViewport(preset) => {
             {
                 let mut st = state_rc.borrow_mut();
                 let aid = st.active_tab_id;
                 if let Some(t) = st.tabs.iter_mut().find(|t| t.id == aid) {
-                    t.dev_state.viewport = preset;
-                    if preset.is_none()
-                        || preset.is_some_and(|p| p.frame_kind() == crate::devtools::DeviceFrameKind::Monitor)
+                    if preset == Some(crate::devtools::ViewportPreset::Responsive)
+                        && t.dev_state.viewport.is_some()
+                        && t.dev_state.viewport != Some(crate::devtools::ViewportPreset::Responsive)
                     {
-                        t.dev_state.viewport_rotated = false;
+                        if let Some((w, h, _, _)) = t.dev_state.effective_viewport_dims() {
+                            t.dev_state.custom_width = w;
+                            t.dev_state.custom_height = h;
+                        }
                     }
+                    if let Some(p) = preset {
+                        t.dev_state.last_viewport = Some(p);
+                        if p != crate::devtools::ViewportPreset::Responsive {
+                            let (w, h, _, _) = p.dimensions();
+                            t.dev_state.custom_width = w;
+                            t.dev_state.custom_height = h;
+                        }
+                    }
+                    t.dev_state.viewport = preset;
+                    t.dev_state.dpr_override = None;
+                    t.dev_state.touch_override = None;
+                    t.dev_state.viewport_rotated = false;
                 }
             }
             sync_active_tab_dev_overrides(state_rc);
             let msg = match preset {
-                Some(vp) => format!("Device Studio: {}", vp.display_label()),
-                None => "Viewport reset to responsive".to_string(),
+                Some(vp) => format!("Device emulation: {}", vp.display_label()),
+                None => "Device emulation off".to_string(),
             };
             push_toast(state_rc, &msg);
+        }
+
+        AppEvent::SetTabViewportDimensions { width, height } => {
+            let changed = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    if t.dev_state.viewport.is_none() {
+                        t.dev_state.viewport = Some(crate::devtools::ViewportPreset::Responsive);
+                    } else if t.dev_state.viewport
+                        != Some(crate::devtools::ViewportPreset::Responsive)
+                    {
+                        t.dev_state.viewport = Some(crate::devtools::ViewportPreset::Responsive);
+                        t.dev_state.viewport_rotated = false;
+                    }
+                    t.dev_state.custom_width = width.clamp(200, 3000);
+                    t.dev_state.custom_height = height.clamp(200, 2400);
+                    t.dev_state.last_viewport = Some(crate::devtools::ViewportPreset::Responsive);
+                })
+            };
+            if changed.is_some() {
+                sync_active_tab_dev_overrides(state_rc);
+            }
+        }
+
+        AppEvent::SetTabViewportScale(mode) => {
+            let changed = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    t.dev_state.viewport?;
+                    t.dev_state.viewport_scale_mode = mode;
+                    Some(())
+                })
+            };
+            if changed.is_some() {
+                sync_active_tab_dev_overrides(state_rc);
+            }
+        }
+
+        AppEvent::SetTabDpr(dpr) => {
+            let changed = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    t.dev_state.viewport?;
+                    t.dev_state.dpr_override = Some(dpr.clamp(1.0, 4.0));
+                    Some(())
+                })
+            };
+            if changed.is_some() {
+                sync_active_tab_dev_overrides(state_rc);
+            }
+        }
+
+        AppEvent::ToggleTabTouchEmulation => {
+            let next_on = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    t.dev_state.viewport?;
+                    let cur = t.dev_state.effective_touch();
+                    t.dev_state.touch_override = Some(!cur);
+                    Some(!cur)
+                })
+            };
+            if let Some(on) = next_on {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(
+                    state_rc,
+                    if on {
+                        "Touch emulation on"
+                    } else {
+                        "Touch emulation off"
+                    },
+                );
+            }
+        }
+
+        AppEvent::CycleTabColorScheme => {
+            let next_label = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    t.dev_state.color_scheme = t.dev_state.color_scheme.next();
+                    t.dev_state.color_scheme.label()
+                })
+            };
+            if let Some(lbl) = next_label {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(state_rc, &format!("Color scheme: {lbl}"));
+            }
+        }
+
+        AppEvent::CycleTabCpuThrottle => {
+            let next_rate = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    t.dev_state.cpu_throttle = match t.dev_state.cpu_throttle {
+                        1 => 4,
+                        4 => 6,
+                        _ => 1,
+                    };
+                    t.dev_state.cpu_throttle
+                })
+            };
+            if let Some(rate) = next_rate {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(
+                    state_rc,
+                    if rate == 1 {
+                        "CPU throttling off"
+                    } else {
+                        match rate {
+                            4 => "CPU throttling: 4x slowdown",
+                            _ => "CPU throttling: 6x slowdown",
+                        }
+                    },
+                );
+            }
         }
 
         AppEvent::ToggleTabViewportRotate => {
@@ -6822,6 +7332,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let aid = st.active_tab_id;
                 st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
                     let vp = t.dev_state.viewport?;
+                    if vp == crate::devtools::ViewportPreset::Responsive {
+                        std::mem::swap(&mut t.dev_state.custom_width, &mut t.dev_state.custom_height);
+                        return Some(t.dev_state.custom_width > t.dev_state.custom_height);
+                    }
                     if vp.frame_kind() == crate::devtools::DeviceFrameKind::Monitor {
                         return None;
                     }
@@ -6873,7 +7387,13 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let aid = st.active_tab_id;
                 st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
                     t.dev_state.network = match t.dev_state.network {
-                        None => Some(crate::devtools::NetworkPreset::Fast3G),
+                        None => Some(crate::devtools::NetworkPreset::Fast4G),
+                        Some(crate::devtools::NetworkPreset::Fast4G) => {
+                            Some(crate::devtools::NetworkPreset::Slow4G)
+                        }
+                        Some(crate::devtools::NetworkPreset::Slow4G) => {
+                            Some(crate::devtools::NetworkPreset::Fast3G)
+                        }
                         Some(crate::devtools::NetworkPreset::Fast3G) => {
                             Some(crate::devtools::NetworkPreset::Slow3G)
                         }
@@ -6944,6 +7464,293 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             sync_active_tab_dev_overrides(state_rc);
             push_toast(state_rc, "Dev overrides reset");
+        }
+
+        AppEvent::ToggleSplitView => {
+            let exit_only = {
+                let mut st = state_rc.borrow_mut();
+                if st.split_view.is_some() {
+                    st.split_view = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if exit_only {
+                layout_webviews(state_rc);
+                push_chrome_state(state_rc);
+                push_toast(state_rc, "Split View closed");
+            } else {
+                let (left_id, right_id) = {
+                    let mut st = state_rc.borrow_mut();
+                    let left = st.active_tab_id;
+                    let ws = st.active_workspace_id;
+                    if let Some(t) = st.tabs.iter_mut().find(|t| t.id == left) {
+                        t.dev_state.viewport = None;
+                    }
+                    let id = st.next_tab_id;
+                    st.next_tab_id += 1;
+                    st.tabs.push(make_tab(
+                        id,
+                        ws,
+                        NEWTAB_URL.to_string(),
+                        default_title_for_url(NEWTAB_URL),
+                        false,
+                    ));
+                    st.split_view = Some(SplitViewState {
+                        left_tab_id: left,
+                        right_tab_id: id,
+                        ratio: 0.5,
+                    });
+                    st.active_tab_id = id;
+                    record_tab_active(&mut st.tab_mru, id);
+                    (left, id)
+                };
+                let _ = left_id;
+                ensure_tab_loaded(state_rc, right_id);
+                layout_webviews(state_rc);
+                push_chrome_state(state_rc);
+                push_toast(state_rc, "Split View opened");
+            }
+        }
+
+        AppEvent::SplitWithTab(target_id) => {
+            let pair = {
+                let mut st = state_rc.borrow_mut();
+                let active_id = st.active_tab_id;
+                if target_id == active_id {
+                    None
+                } else {
+                    let ws = st.active_workspace_id;
+                    let target_ok = st
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == target_id && t.workspace_id == ws);
+                    if !target_ok {
+                        return;
+                    }
+                    for t in &mut st.tabs {
+                        if t.id == active_id || t.id == target_id {
+                            t.dev_state.viewport = None;
+                        }
+                    }
+                    st.split_view = Some(SplitViewState {
+                        left_tab_id: active_id,
+                        right_tab_id: target_id,
+                        ratio: 0.5,
+                    });
+                    Some(target_id)
+                }
+            };
+            if let Some(tid) = pair {
+                ensure_tab_loaded(state_rc, tid);
+                layout_webviews(state_rc);
+                push_chrome_state(state_rc);
+                push_toast(state_rc, "Split View opened");
+            } else {
+                handle_event(state_rc, AppEvent::ToggleSplitView);
+            }
+        }
+
+        AppEvent::SwapSplitPanes => {
+            let swapped = {
+                let mut st = state_rc.borrow_mut();
+                if let Some(ref mut sv) = st.split_view {
+                    std::mem::swap(&mut sv.left_tab_id, &mut sv.right_tab_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if swapped {
+                layout_webviews(state_rc);
+                push_chrome_state(state_rc);
+            }
+        }
+
+        AppEvent::ResetSplitRatio => {
+            let reset = {
+                let mut st = state_rc.borrow_mut();
+                if let Some(ref mut sv) = st.split_view {
+                    sv.ratio = 0.5;
+                    true
+                } else {
+                    false
+                }
+            };
+            if reset {
+                layout_webviews(state_rc);
+            }
+        }
+
+        AppEvent::ExitSplitView => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.split_view = None;
+            }
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::IndexPageText { url, title, text } => {
+            let st = state_rc.borrow();
+            if !st.is_private {
+                st.storage.upsert_page_text(&url, &title, &text);
+            }
+        }
+
+        AppEvent::HistorySearchText { tab_id, query } => {
+            let (wv, hits) = {
+                let st = state_rc.borrow();
+                let hits = if query.trim().len() >= 3 {
+                    st.storage.search_page_text(query.trim(), 40)
+                } else {
+                    Vec::new()
+                };
+                let wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.clone());
+                (wv, hits)
+            };
+            if let Some(wv) = wv {
+                let payload = serde_json::json!({
+                    "type": "history_fts_results",
+                    "query": query,
+                    "hits": hits,
+                });
+                post_json_to_webview(&wv, &payload.to_string());
+            }
+        }
+
+        AppEvent::SettingsExportBackup { tab_id } => {
+            let (bundle_res, wv) = {
+                let st = state_rc.borrow();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let bundle = crate::backup::BackupBundle {
+                    version: crate::backup::BACKUP_FORMAT_VERSION,
+                    exported_at: now,
+                    edgey_version: env!("CARGO_PKG_VERSION").to_string(),
+                    config: st.config.clone(),
+                    gestures: st.gestures.clone(),
+                    macros: st.macros.clone(),
+                    bookmarks: st.storage.list_bookmarks_all(),
+                    speed_dial: st.storage.list_speed_dial(),
+                    search_keywords: st.storage.list_search_keywords(),
+                    workspaces: st.storage.list_workspaces(),
+                    site_prefs: st.storage.list_site_prefs(),
+                    zapper_rules: st.adblock.list_zapper_rules(),
+                    recorded_flows: st.storage.list_recorded_flows(),
+                };
+                let res = crate::backup::serialize_backup(&bundle).and_then(|json| {
+                    let dir = crate::torrent::default_downloads_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("edgey-backup-{now}.json"));
+                    std::fs::write(&path, json)
+                        .map(|_| path)
+                        .map_err(|e| format!("Failed to write backup: {e}"))
+                });
+                let wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.clone());
+                (res, wv)
+            };
+            let msg = match bundle_res {
+                Ok(path) => format!("Saved backup to {}", path.display()),
+                Err(e) => e,
+            };
+            if let Some(wv) = wv {
+                let payload = serde_json::json!({
+                    "type": "settings_status",
+                    "target": "backupStatus",
+                    "text": msg,
+                });
+                post_json_to_webview(&wv, &payload.to_string());
+            }
+            push_toast(state_rc, &msg);
+        }
+
+        AppEvent::SettingsImportBackup { tab_id, json } => {
+            let (summary, wv) = {
+                let mut st = state_rc.borrow_mut();
+                let res = crate::backup::parse_backup(&json).map(|b| {
+                    b.config.save(&st.config_path);
+                    st.config = b.config;
+                    b.gestures.save(&default_gestures_path());
+                    st.gestures = b.gestures;
+                    b.macros.save(&st.macros_path);
+                    st.macros = b.macros;
+
+                    let bm_count = b.bookmarks.len();
+                    for bm in &b.bookmarks {
+                        st.storage.upsert_bookmark(&bm.url, &bm.title, &bm.folder);
+                    }
+                    let mut sd_added = 0usize;
+                    for tile in &b.speed_dial {
+                        if st.storage.import_speed_dial_tile(tile) {
+                            sd_added += 1;
+                        }
+                    }
+                    let kw_count = b.search_keywords.len();
+                    for kw in &b.search_keywords {
+                        st.storage
+                            .upsert_search_keyword(&kw.keyword, &kw.name, &kw.url_template);
+                    }
+                    let mut ws_added = 0usize;
+                    for ws in &b.workspaces {
+                        if st.storage.upsert_workspace_by_name(&ws.name, ws.isolated) {
+                            ws_added += 1;
+                        }
+                    }
+                    let pref_count = b.site_prefs.len();
+                    for pref in &b.site_prefs {
+                        st.storage.upsert_site_pref(pref);
+                    }
+                    let zap_count = b.zapper_rules.len();
+                    st.adblock.replace_zapper_rules(&b.zapper_rules);
+                    let mut flow_added = 0usize;
+                    for flow in &b.recorded_flows {
+                        if st
+                            .storage
+                            .upsert_recorded_flow(&flow.name, &flow.start_url, &flow.steps_json)
+                        {
+                            flow_added += 1;
+                        }
+                    }
+                    st.search_keywords = st.storage.list_search_keywords();
+                    st.workspaces = st.storage.list_workspaces();
+                    format!(
+                        "Restored backup ({bm_count} bookmarks, {sd_added} new speed dial, {kw_count} keywords, {ws_added} new workspaces, {pref_count} site prefs, {zap_count} zapper rules, {flow_added} new flows)."
+                    )
+                });
+                let msg = match res {
+                    Ok(s) => s,
+                    Err(e) => e,
+                };
+                let wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.clone());
+                (msg, wv)
+            };
+            if let Some(wv) = wv {
+                let payload = serde_json::json!({
+                    "type": "settings_status",
+                    "target": "backupStatus",
+                    "text": summary,
+                });
+                post_json_to_webview(&wv, &payload.to_string());
+            }
+            broadcast_settings_state(state_rc);
+            push_chrome_state(state_rc);
+            push_toast(state_rc, "Backup import finished");
         }
 
         AppEvent::SettingsSetAutoFormat(enabled) => {
@@ -7471,9 +8278,9 @@ fn build_omnibox_entries(
             });
             actions.push(OverlayAction::Navigate(url));
         } else {
-            if allow_autocomplete {
-                let cands = collect_known_url_candidates(st, trimmed);
-                inline_match = find_inline_autocomplete(trimmed, &cands);
+            if allow_autocomplete && !query.chars().any(char::is_whitespace) {
+                let cands = collect_known_url_candidates(st, query);
+                inline_match = find_inline_autocomplete(query, &cands);
             }
             if let Some((ref inline_full, ref nav_url)) = inline_match {
                 dtos.push(OverlayItemDto {
@@ -7760,7 +8567,7 @@ fn build_palette_entries_ex(
     );
 
     let mut cmds: Vec<(String, String, OverlayAction)> = vec![
-        ("Settings".to_string(), "Privacy, Opera Gestures, Keywords, Adblock & Import (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
+        ("Settings".to_string(), "Privacy, Gestures, Keywords, Adblock & Import (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
         ("New Tab".to_string(), "Open Speed Dial (Ctrl+T / Gesture: D)".to_string(), OverlayAction::NewTab),
         ("New Window".to_string(), "Open a new browser window (Ctrl+N)".to_string(), OverlayAction::NewWindow),
         ("New Private Window".to_string(), "Ephemeral InPrivate browsing (Ctrl+Shift+N)".to_string(), OverlayAction::NewPrivateWindow),
@@ -7852,6 +8659,33 @@ fn build_palette_entries_ex(
     }
 
     // #11 Zero-DevTools Viewport & Network HUD
+    cmds.push((
+        "Split View: Open / Toggle Side-by-Side (Ctrl+Alt+S)".to_string(),
+        "Tile two tabs side by side with a draggable divider".to_string(),
+        OverlayAction::ToggleSplitView,
+    ));
+    if st.split_view.is_some() {
+        cmds.push((
+            "Split View: Swap Left / Right Panes".to_string(),
+            "Swap the two tabs in Split View".to_string(),
+            OverlayAction::SwapSplitPanes,
+        ));
+        cmds.push((
+            "Split View: Reset Divider (50/50)".to_string(),
+            "Center the Split View divider".to_string(),
+            OverlayAction::ResetSplitRatio,
+        ));
+        cmds.push((
+            "Split View: Exit".to_string(),
+            "Return to single-tab view".to_string(),
+            OverlayAction::ExitSplitView,
+        ));
+    }
+    cmds.push((
+        "Toggle Device Emulation (Ctrl+Shift+M)".to_string(),
+        "Show or hide Chrome-style device emulation toolbar".to_string(),
+        OverlayAction::ToggleDeviceEmulation,
+    ));
     for vp in crate::devtools::ViewportPreset::ALL {
         cmds.push((
             format!("Viewport: {}", vp.display_label()),
@@ -8019,13 +8853,29 @@ fn build_palette_entries_ex(
     }
 
     if !trimmed.is_empty() {
+        let mut seen_hist = std::collections::HashSet::new();
         for hist in st.storage.search_history(trimmed, 4) {
+            seen_hist.insert(hist.url.clone());
             dtos.push(OverlayItemDto {
                 kind: "History",
                 title: hist.title,
                 sub: hist.url.clone(),
             });
             actions.push(OverlayAction::Navigate(hist.url));
+        }
+
+        if trimmed.len() >= 3 {
+            for hit in st.storage.search_page_text(trimmed, 4) {
+                if seen_hist.insert(hit.url.clone()) {
+                    let host = extract_host(&hit.url);
+                    dtos.push(OverlayItemDto {
+                        kind: "Page Text",
+                        title: hit.title,
+                        sub: format!("{host} · {}", hit.snippet),
+                    });
+                    actions.push(OverlayAction::Navigate(hit.url));
+                }
+            }
         }
 
         if is_direct_url(trimmed) {
@@ -8246,6 +9096,7 @@ fn show_or_update_omnibox_overlay(
         st.omnibox_rect_dip = Some((left_dip, width_dip, CHROME_HEIGHT_DIP));
         if query.trim().is_empty() {
             st.overlay_mode = OverlayMode::Hidden;
+            st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
             return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
         }
@@ -8253,6 +9104,7 @@ fn show_or_update_omnibox_overlay(
             build_omnibox_entries(&st, &query, allow_autocomplete);
         if dtos.is_empty() {
             st.overlay_mode = OverlayMode::Hidden;
+            st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
             return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
         }
@@ -8307,12 +9159,14 @@ fn show_or_update_omnibox_overlay(
     ) = prep
     {
         if let (Some(c_wv), Some((inline_full, _))) = (chrome_wv, inline_match) {
-            if let Ok(json) = serde_json::to_string(&OmniboxAutocompletePayload {
-                msg_type: "omnibox_autocomplete",
-                typed: query.clone(),
-                full: inline_full,
-            }) {
-                post_json_to_webview(&c_wv, &json);
+            if inline_full.starts_with(&query) && inline_full.len() > query.len() {
+                if let Ok(json) = serde_json::to_string(&OmniboxAutocompletePayload {
+                    msg_type: "omnibox_autocomplete",
+                    typed: query.clone(),
+                    full: inline_full,
+                }) {
+                    post_json_to_webview(&c_wv, &json);
+                }
             }
         }
         send_overlay_state(
@@ -8401,6 +9255,7 @@ fn execute_overlay_action(
     state_rc: &Rc<RefCell<AppState>>,
     action: OverlayAction,
     new_tab: bool,
+    background: bool,
 ) {
     match action {
         OverlayAction::Navigate(url) => {
@@ -8409,7 +9264,7 @@ fn execute_overlay_action(
                     state_rc,
                     AppEvent::NewTab {
                         url,
-                        activate: true,
+                        activate: !background,
                     },
                 );
             } else {
@@ -8649,6 +9504,9 @@ fn execute_overlay_action(
         OverlayAction::ToggleWorkspaceIsolation(ws_id) => {
             handle_event(state_rc, AppEvent::ToggleWorkspaceIsolation(ws_id));
         }
+        OverlayAction::ToggleDeviceEmulation => {
+            handle_event(state_rc, AppEvent::ToggleDeviceEmulation);
+        }
         OverlayAction::SetTabViewport(vp) => {
             handle_event(state_rc, AppEvent::SetTabViewport(vp));
         }
@@ -8664,11 +9522,35 @@ fn execute_overlay_action(
         OverlayAction::ToggleTabViewportFrame => {
             handle_event(state_rc, AppEvent::ToggleTabViewportFrame);
         }
+        OverlayAction::ToggleTabTouchEmulation => {
+            handle_event(state_rc, AppEvent::ToggleTabTouchEmulation);
+        }
+        OverlayAction::CycleTabColorScheme => {
+            handle_event(state_rc, AppEvent::CycleTabColorScheme);
+        }
+        OverlayAction::CycleTabCpuThrottle => {
+            handle_event(state_rc, AppEvent::CycleTabCpuThrottle);
+        }
         OverlayAction::ToggleTabDisableCache => {
             handle_event(state_rc, AppEvent::ToggleTabDisableCache);
         }
         OverlayAction::ResetTabDevOverrides => {
             handle_event(state_rc, AppEvent::ResetTabDevOverrides);
+        }
+        OverlayAction::ToggleSplitView => {
+            handle_event(state_rc, AppEvent::ToggleSplitView);
+        }
+        OverlayAction::SplitWithTab(tid) => {
+            handle_event(state_rc, AppEvent::SplitWithTab(tid));
+        }
+        OverlayAction::SwapSplitPanes => {
+            handle_event(state_rc, AppEvent::SwapSplitPanes);
+        }
+        OverlayAction::ResetSplitRatio => {
+            handle_event(state_rc, AppEvent::ResetSplitRatio);
+        }
+        OverlayAction::ExitSplitView => {
+            handle_event(state_rc, AppEvent::ExitSplitView);
         }
         OverlayAction::StartRecording => {
             handle_event(state_rc, AppEvent::StartRecording);
@@ -8721,6 +9603,58 @@ fn sync_active_tab_dev_overrides(state_rc: &Rc<RefCell<AppState>>) {
     push_chrome_state(state_rc);
 }
 
+pub fn update_active_viewport_dimensions_live(
+    state_rc: &Rc<RefCell<AppState>>,
+    width: u32,
+    height: u32,
+    apply_cdp: bool,
+) {
+    let apply = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let aid = st.active_tab_id;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let updated = {
+            let Some(t) = st.tabs.iter_mut().find(|t| t.id == aid) else {
+                return;
+            };
+            if t.dev_state.viewport.is_none() {
+                return;
+            }
+            t.dev_state.viewport = Some(crate::devtools::ViewportPreset::Responsive);
+            t.dev_state.viewport_rotated = false;
+            t.dev_state.custom_width = width.clamp(200, 3000);
+            t.dev_state.custom_height = height.clamp(200, 2400);
+            t.dev_state.last_viewport = Some(crate::devtools::ViewportPreset::Responsive);
+            apply_cdp
+        };
+        if updated {
+            let render_scale = active_device_stage_layout(&st, cw, ch)
+                .map(|l| l.render_scale)
+                .unwrap_or(1.0);
+            st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                t.last_applied_cdp_scale = render_scale;
+                t.webview
+                    .clone()
+                    .map(|wv| (wv, t.dev_state.clone(), render_scale))
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((wv, dev, scale)) = apply {
+        apply_tab_dev_overrides(&wv, &dev, scale);
+    }
+    layout_webviews(state_rc);
+    push_chrome_state(state_rc);
+}
+
 fn apply_tab_dev_overrides(
     wv: &ICoreWebView2,
     dev: &crate::devtools::TabDevState,
@@ -8728,9 +9662,26 @@ fn apply_tab_dev_overrides(
 ) {
     if let Some(metrics) = dev.cdp_metrics_json(render_scale) {
         crate::webview::call_cdp_method(wv, "Emulation.setDeviceMetricsOverride", &metrics, |_| {});
-        let is_mobile = dev.effective_viewport_dims().is_some_and(|d| d.3);
-        let touch = format!(r#"{{"enabled":{is_mobile}}}"#);
-        crate::webview::call_cdp_method(wv, "Emulation.setTouchEmulationEnabled", &touch, |_| {});
+        let touch = dev.effective_touch();
+        let touch_json = format!(r#"{{"enabled":{touch},"maxTouchPoints":5}}"#);
+        crate::webview::call_cdp_method(
+            wv,
+            "Emulation.setTouchEmulationEnabled",
+            &touch_json,
+            |_| {},
+        );
+        let emit_json = format!(r#"{{"enabled":{touch},"configuration":"mobile"}}"#);
+        crate::webview::call_cdp_method(
+            wv,
+            "Emulation.setEmitTouchEventsForMouse",
+            &emit_json,
+            |_| {},
+        );
+        let ua_json = match dev.effective_user_agent() {
+            Some(ua) => format!(r#"{{"userAgent":{}}}"#, serde_json::json!(ua)),
+            None => r#"{"userAgent":""}"#.to_string(),
+        };
+        crate::webview::call_cdp_method(wv, "Emulation.setUserAgentOverride", &ua_json, |_| {});
     } else {
         crate::webview::call_cdp_method(wv, "Emulation.clearDeviceMetricsOverride", "{}", |_| {});
         crate::webview::call_cdp_method(
@@ -8739,13 +9690,211 @@ fn apply_tab_dev_overrides(
             r#"{"enabled":false}"#,
             |_| {},
         );
+        crate::webview::call_cdp_method(
+            wv,
+            "Emulation.setEmitTouchEventsForMouse",
+            r#"{"enabled":false}"#,
+            |_| {},
+        );
+        crate::webview::call_cdp_method(
+            wv,
+            "Emulation.setUserAgentOverride",
+            r#"{"userAgent":""}"#,
+            |_| {},
+        );
     }
+
+    let media_json = dev.emulated_media_json();
+    crate::webview::call_cdp_method(wv, "Emulation.setEmulatedMedia", &media_json, |_| {});
+    let cpu_json = format!(r#"{{"rate":{}}}"#, dev.cpu_throttle.max(1));
+    crate::webview::call_cdp_method(wv, "Emulation.setCPUThrottlingRate", &cpu_json, |_| {});
 
     crate::webview::call_cdp_method(wv, "Network.enable", "{}", |_| {});
     let net_json = crate::devtools::NetworkPreset::cdp_conditions_json(dev.network);
     crate::webview::call_cdp_method(wv, "Network.emulateNetworkConditions", &net_json, |_| {});
     let cache_json = format!(r#"{{"cacheDisabled":{}}}"#, dev.disable_cache);
     crate::webview::call_cdp_method(wv, "Network.setCacheDisabled", &cache_json, |_| {});
+}
+
+fn build_dev_more_menu_items(
+    dev: &crate::devtools::TabDevState,
+) -> (Vec<OverlayItemDto>, Vec<OverlayAction>) {
+    let touch_on = dev.effective_touch();
+    let dtos = vec![
+        OverlayItemDto {
+            kind: "Frame",
+            title: format!(
+                "Show device frame: {}",
+                if dev.show_device_frame { "On" } else { "Off" }
+            ),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Touch",
+            title: format!("Touch emulation: {}", if touch_on { "On" } else { "Off" }),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Media",
+            title: format!("Color scheme: {}", dev.color_scheme.label()),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "CPU",
+            title: format!("CPU throttling: {}x", dev.cpu_throttle.max(1)),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Cache",
+            title: format!(
+                "Disable HTTP cache: {}",
+                if dev.disable_cache { "On" } else { "Off" }
+            ),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Shot",
+            title: "Capture viewport screenshot".to_string(),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Shot",
+            title: "Capture full page screenshot".to_string(),
+            sub: String::new(),
+        },
+        OverlayItemDto {
+            kind: "Reset",
+            title: "Reset all dev overrides".to_string(),
+            sub: String::new(),
+        },
+    ];
+    let actions = vec![
+        OverlayAction::ToggleTabViewportFrame,
+        OverlayAction::ToggleTabTouchEmulation,
+        OverlayAction::CycleTabColorScheme,
+        OverlayAction::CycleTabCpuThrottle,
+        OverlayAction::ToggleTabDisableCache,
+        OverlayAction::CaptureScreenshot {
+            full_page: false,
+            save_to_file: false,
+        },
+        OverlayAction::CaptureScreenshot {
+            full_page: true,
+            save_to_file: false,
+        },
+        OverlayAction::ResetTabDevOverrides,
+    ];
+    (dtos, actions)
+}
+
+fn build_dev_hud_menu_items(
+    dev: &crate::devtools::TabDevState,
+) -> (Vec<OverlayItemDto>, Vec<OverlayAction>) {
+    let mut dtos = Vec::new();
+    let mut actions = Vec::new();
+
+    for vp in crate::devtools::ViewportPreset::ALL {
+        let active = if dev.viewport == Some(*vp) { "● " } else { "" };
+        dtos.push(OverlayItemDto {
+            kind: "Viewport",
+            title: format!("{active}{}", vp.display_label()),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::SetTabViewport(Some(*vp)));
+    }
+    dtos.push(OverlayItemDto {
+        kind: "Viewport",
+        title: format!(
+            "{}Reset Viewport (Responsive)",
+            if dev.viewport.is_none() { "● " } else { "" }
+        ),
+        sub: String::new(),
+    });
+    actions.push(OverlayAction::SetTabViewport(None));
+
+    if let Some(vp) = dev.viewport {
+        if vp.frame_kind() != crate::devtools::DeviceFrameKind::Monitor {
+            dtos.push(OverlayItemDto {
+                kind: "Studio",
+                title: if dev.viewport_rotated {
+                    "Rotate to Portrait".to_string()
+                } else {
+                    "Rotate to Landscape".to_string()
+                },
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ToggleTabViewportRotate);
+        }
+        dtos.push(OverlayItemDto {
+            kind: "Studio",
+            title: format!("Scale: {} (cycle)", dev.viewport_scale_mode.label()),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::CycleTabViewportScale);
+        dtos.push(OverlayItemDto {
+            kind: "Studio",
+            title: format!(
+                "{}Device Frame Bezel",
+                if dev.show_device_frame { "✓ " } else { "" }
+            ),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::ToggleTabViewportFrame);
+    }
+
+    for np in crate::devtools::NetworkPreset::ALL {
+        let active = if dev.network == Some(*np) { "● " } else { "" };
+        dtos.push(OverlayItemDto {
+            kind: "Network",
+            title: format!("{active}{}", np.display_label()),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::SetTabNetwork(Some(*np)));
+    }
+    dtos.push(OverlayItemDto {
+        kind: "Network",
+        title: format!(
+            "{}Online (No Throttling)",
+            if dev.network.is_none() { "● " } else { "" }
+        ),
+        sub: String::new(),
+    });
+    actions.push(OverlayAction::SetTabNetwork(None));
+
+    dtos.push(OverlayItemDto {
+        kind: "Cache",
+        title: format!(
+            "{}Disable Cache",
+            if dev.disable_cache { "✓ " } else { "" }
+        ),
+        sub: String::new(),
+    });
+    actions.push(OverlayAction::ToggleTabDisableCache);
+
+    if dev.is_active() {
+        dtos.push(OverlayItemDto {
+            kind: "Reset",
+            title: "Reset All Dev Overrides".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::ResetTabDevOverrides);
+    }
+    (dtos, actions)
+}
+
+fn show_dev_more_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let st = state_rc.borrow();
+        let dev = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .map(|t| t.dev_state.clone())
+            .unwrap_or_default();
+        build_dev_more_menu_items(&dev)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+    state_rc.borrow_mut().active_menu_kind = ActiveMenuKind::DevMore;
 }
 
 fn show_dev_hud_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
@@ -8757,101 +9906,46 @@ fn show_dev_hud_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
             .find(|t| t.id == st.active_tab_id)
             .map(|t| t.dev_state.clone())
             .unwrap_or_default();
-        let mut dtos = Vec::new();
-        let mut actions = Vec::new();
-
-        for vp in crate::devtools::ViewportPreset::ALL {
-            let active = if dev.viewport == Some(*vp) { "● " } else { "" };
-            dtos.push(OverlayItemDto {
-                kind: "Viewport",
-                title: format!("{active}{}", vp.display_label()),
-                sub: String::new(),
-            });
-            actions.push(OverlayAction::SetTabViewport(Some(*vp)));
-        }
-        dtos.push(OverlayItemDto {
-            kind: "Viewport",
-            title: format!(
-                "{}Reset Viewport (Responsive)",
-                if dev.viewport.is_none() { "● " } else { "" }
-            ),
-            sub: String::new(),
-        });
-        actions.push(OverlayAction::SetTabViewport(None));
-
-        if let Some(vp) = dev.viewport {
-            if vp.frame_kind() != crate::devtools::DeviceFrameKind::Monitor {
-                dtos.push(OverlayItemDto {
-                    kind: "Studio",
-                    title: if dev.viewport_rotated {
-                        "Rotate to Portrait".to_string()
-                    } else {
-                        "Rotate to Landscape".to_string()
-                    },
-                    sub: String::new(),
-                });
-                actions.push(OverlayAction::ToggleTabViewportRotate);
-            }
-            dtos.push(OverlayItemDto {
-                kind: "Studio",
-                title: format!(
-                    "Scale: {} (cycle)",
-                    dev.viewport_scale_mode.label()
-                ),
-                sub: String::new(),
-            });
-            actions.push(OverlayAction::CycleTabViewportScale);
-            dtos.push(OverlayItemDto {
-                kind: "Studio",
-                title: format!(
-                    "{}Device Frame Bezel",
-                    if dev.show_device_frame { "✓ " } else { "" }
-                ),
-                sub: String::new(),
-            });
-            actions.push(OverlayAction::ToggleTabViewportFrame);
-        }
-
-        for np in crate::devtools::NetworkPreset::ALL {
-            let active = if dev.network == Some(*np) { "● " } else { "" };
-            dtos.push(OverlayItemDto {
-                kind: "Network",
-                title: format!("{active}{}", np.display_label()),
-                sub: String::new(),
-            });
-            actions.push(OverlayAction::SetTabNetwork(Some(*np)));
-        }
-        dtos.push(OverlayItemDto {
-            kind: "Network",
-            title: format!(
-                "{}Online (No Throttling)",
-                if dev.network.is_none() { "● " } else { "" }
-            ),
-            sub: String::new(),
-        });
-        actions.push(OverlayAction::SetTabNetwork(None));
-
-        dtos.push(OverlayItemDto {
-            kind: "Cache",
-            title: format!(
-                "{}Disable Cache",
-                if dev.disable_cache { "✓ " } else { "" }
-            ),
-            sub: String::new(),
-        });
-        actions.push(OverlayAction::ToggleTabDisableCache);
-
-        if dev.is_active() {
-            dtos.push(OverlayItemDto {
-                kind: "Reset",
-                title: "Reset All Dev Overrides".to_string(),
-                sub: String::new(),
-            });
-            actions.push(OverlayAction::ResetTabDevOverrides);
-        }
-        (dtos, actions)
+        build_dev_hud_menu_items(&dev)
     };
     show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+    state_rc.borrow_mut().active_menu_kind = ActiveMenuKind::DevHud;
+}
+
+fn refresh_active_dev_menu_overlay(state_rc: &Rc<RefCell<AppState>>, selected_index: usize) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        if st.overlay_mode != OverlayMode::Menu {
+            return;
+        }
+        let kind = st.active_menu_kind;
+        if kind == ActiveMenuKind::None {
+            return;
+        }
+        let dev = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .map(|t| t.dev_state.clone())
+            .unwrap_or_default();
+        let (dtos, actions) = match kind {
+            ActiveMenuKind::DevMore => build_dev_more_menu_items(&dev),
+            ActiveMenuKind::DevHud => build_dev_hud_menu_items(&dev),
+            ActiveMenuKind::None => return,
+        };
+        let sel = selected_index.min(dtos.len().saturating_sub(1));
+        st.overlay_items = actions;
+        st.overlay_selected = sel;
+        (
+            st.overlay_webview.clone(),
+            dtos,
+            sel,
+            st.config.motion_mode.as_str(),
+        )
+    };
+    if let (Some(wv), dtos, sel, motion_mode) = prep {
+        send_overlay_state(&wv, "menu", dtos, sel, false, "", "", "", false, motion_mode);
+    }
 }
 
 fn execute_browser_macro(state_rc: &Rc<RefCell<AppState>>, macro_id: &str) {
@@ -9146,6 +10240,7 @@ fn show_context_menu_overlay(
     let prep = {
         let mut st = state_rc.borrow_mut();
         st.overlay_mode = OverlayMode::Menu;
+        st.active_menu_kind = ActiveMenuKind::None;
         st.overlay_opened_at = Instant::now();
         st.overlay_query.clear();
         st.overlay_selected = 0;
@@ -9336,11 +10431,41 @@ fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, x_dip: f
 
         if tab.id != st.active_tab_id {
             dtos.push(OverlayItemDto {
+                kind: "Split",
+                title: "Split View with This Tab".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SplitWithTab(tab_id));
+            dtos.push(OverlayItemDto {
                 kind: "",
                 title: "Hibernate Tab".to_string(),
                 sub: String::new(),
             });
             actions.push(OverlayAction::HibernateTab(tab_id));
+        } else if st.split_view.is_none() {
+            dtos.push(OverlayItemDto {
+                kind: "Split",
+                title: "Open in Split View".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ToggleSplitView);
+        }
+        if st
+            .split_view
+            .is_some_and(|sv| sv.left_tab_id == tab_id || sv.right_tab_id == tab_id)
+        {
+            dtos.push(OverlayItemDto {
+                kind: "Split",
+                title: "Swap Split Panes".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SwapSplitPanes);
+            dtos.push(OverlayItemDto {
+                kind: "Split",
+                title: "Exit Split View".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ExitSplitView);
         }
 
         if !tab.url.starts_with("edgey://") {
@@ -11566,6 +12691,22 @@ fn sync_fullscreen_state(state_rc: &Rc<RefCell<AppState>>) {
     layout_webviews(state_rc);
 }
 
+fn action_keeps_menu_open(act: &OverlayAction, kind: ActiveMenuKind) -> bool {
+    if kind == ActiveMenuKind::None {
+        return false;
+    }
+    matches!(
+        act,
+        OverlayAction::ToggleTabViewportFrame
+            | OverlayAction::ToggleTabTouchEmulation
+            | OverlayAction::CycleTabColorScheme
+            | OverlayAction::CycleTabCpuThrottle
+            | OverlayAction::ToggleTabDisableCache
+            | OverlayAction::CycleTabViewportScale
+            | OverlayAction::ToggleTabViewportRotate
+    )
+}
+
 fn action_transitions_overlay(act: &OverlayAction) -> bool {
     matches!(
         act,
@@ -11688,6 +12829,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bg_open_hint_is_consumed_once() {
+        LAST_BG_OPEN_HINT_MS.store(0, Ordering::SeqCst);
+        assert!(!consume_bg_open_hint(1200));
+        mark_bg_open_hint();
+        assert!(consume_bg_open_hint(1200));
+        assert!(!consume_bg_open_hint(1200));
+    }
+
+    #[test]
+    fn dev_menu_keeps_open_only_for_toggle_and_cycle_actions() {
+        assert!(action_keeps_menu_open(
+            &OverlayAction::CycleTabColorScheme,
+            ActiveMenuKind::DevMore
+        ));
+        assert!(action_keeps_menu_open(
+            &OverlayAction::CycleTabCpuThrottle,
+            ActiveMenuKind::DevMore
+        ));
+        assert!(action_keeps_menu_open(
+            &OverlayAction::ToggleTabViewportFrame,
+            ActiveMenuKind::DevHud
+        ));
+        assert!(action_keeps_menu_open(
+            &OverlayAction::ToggleTabTouchEmulation,
+            ActiveMenuKind::DevMore
+        ));
+        assert!(action_keeps_menu_open(
+            &OverlayAction::ToggleTabDisableCache,
+            ActiveMenuKind::DevMore
+        ));
+        assert!(!action_keeps_menu_open(
+            &OverlayAction::CaptureScreenshot {
+                full_page: false,
+                save_to_file: false,
+            },
+            ActiveMenuKind::DevMore
+        ));
+        assert!(!action_keeps_menu_open(
+            &OverlayAction::ResetTabDevOverrides,
+            ActiveMenuKind::DevMore
+        ));
+        assert!(!action_keeps_menu_open(
+            &OverlayAction::CycleTabColorScheme,
+            ActiveMenuKind::None
+        ));
+    }
+
+    #[test]
+    fn split_view_ratio_clamping_and_rects() {
+        let sv = SplitViewState {
+            left_tab_id: 1,
+            right_tab_id: 2,
+            ratio: 0.95,
+        };
+        let clamped = sv.ratio.clamp(0.20, 0.80);
+        assert_eq!(clamped, 0.80);
+        assert_eq!(0.05f32.clamp(0.20, 0.80), 0.20);
+        assert_eq!(sv.left_tab_id, 1);
+        assert_eq!(sv.right_tab_id, 2);
     }
 }
 

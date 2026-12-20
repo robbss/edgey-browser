@@ -3,6 +3,7 @@
 mod adblock;
 mod agent;
 mod app;
+mod backup;
 mod config;
 mod converter;
 mod default_browser;

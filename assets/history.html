@@ -135,6 +135,7 @@
     .name-meta { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
     .title-txt { font-size: 12.5px; font-weight: 500; color: #f1f5f9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .url-txt { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .snippet-txt { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
     .num-cell { text-align: right; font-size: 11.5px; color: #8f98a8; white-space: nowrap; }
     .actions-cell { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 
@@ -216,7 +217,7 @@
         trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
       };
 
-      let state = { filter: "all", search: "", entries: [] };
+      let state = { filter: "all", search: "", entries: [], ftsHits: [], ftsQuery: "" };
       let clearConfirm = false;
       let clearTimer = null;
       let toastTimer = null;
@@ -354,7 +355,15 @@
 
       function renderRows() {
         const q = state.search.trim().toLowerCase();
-        const filtered = state.entries.filter(e => {
+        const ftsMap = new Map();
+        const activeFts = q.length >= 3 && state.ftsQuery.toLowerCase() === q ? state.ftsHits : [];
+        activeFts.forEach(h => ftsMap.set(h.url, h));
+        const seenUrls = new Set(state.entries.map(e => e.url));
+        const extraRows = activeFts
+          .filter(h => !seenUrls.has(h.url))
+          .map(h => ({ url: h.url, title: h.title, visit_count: 1, last_visited: h.indexed_at, snippet: h.snippet }));
+        const combined = state.entries.concat(extraRows);
+        const filtered = combined.filter(e => {
           if (state.filter !== "all") {
             const k = bucketOf(e);
             if (state.filter === "week") {
@@ -364,7 +373,9 @@
             }
           }
           if (!q) return true;
-          return String(e.title || "").toLowerCase().includes(q) || String(e.url || "").toLowerCase().includes(q);
+          return String(e.title || "").toLowerCase().includes(q)
+            || String(e.url || "").toLowerCase().includes(q)
+            || ftsMap.has(e.url);
         });
 
         totalLabel.textContent = `${filtered.length} ${filtered.length === 1 ? "entry" : "entries"}`;
@@ -395,8 +406,11 @@
             const row = document.createElement("div");
             row.className = "table-row";
             row.addEventListener("click", (ev) => send({ type: "history_open", url: e.url, newTab: !!(ev.ctrlKey || ev.metaKey) }));
+            row.addEventListener("mousedown", (ev) => {
+              if (ev.button === 1) ev.preventDefault();
+            });
             row.addEventListener("auxclick", (ev) => {
-              if (ev.button === 1) { ev.preventDefault(); send({ type: "history_open", url: e.url, newTab: true }); }
+              if (ev.button === 1) { ev.preventDefault(); send({ type: "history_open", url: e.url, newTab: true, background: true }); }
             });
 
             const nameCell = document.createElement("div");
@@ -413,6 +427,14 @@
             u.className = "url-txt";
             u.textContent = e.url;
             meta.appendChild(t); meta.appendChild(u);
+            const ftsHit = ftsMap.get(e.url);
+            const snip = e.snippet || (ftsHit && ftsHit.snippet) || "";
+            if (snip) {
+              const sEl = document.createElement("div");
+              sEl.className = "snippet-txt";
+              sEl.textContent = snip;
+              meta.appendChild(sEl);
+            }
             nameCell.appendChild(badge); nameCell.appendChild(meta);
             row.appendChild(nameCell);
 
@@ -444,9 +466,20 @@
         renderRows();
       }
 
+      let ftsTimer = null;
       searchInput.addEventListener("input", () => {
         state.search = searchInput.value;
         renderRows();
+        if (ftsTimer) clearTimeout(ftsTimer);
+        const q = state.search.trim();
+        if (q.length < 3) {
+          state.ftsHits = [];
+          state.ftsQuery = "";
+          return;
+        }
+        ftsTimer = setTimeout(() => {
+          send({ type: "history_search_text", query: q });
+        }, 180);
       });
 
       clearAllBtn.addEventListener("click", () => {
@@ -487,6 +520,10 @@
             applyMotionMode(msg.motionMode);
             state.entries = Array.isArray(msg.entries) ? msg.entries : [];
             render();
+          } else if (msg.type === "history_fts_results") {
+            state.ftsQuery = String(msg.query || "").trim();
+            state.ftsHits = Array.isArray(msg.hits) ? msg.hits : [];
+            renderRows();
           }
         });
       }

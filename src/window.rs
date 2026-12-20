@@ -1,9 +1,9 @@
 use crate::adblock::AdblockService;
 use crate::app::{
-    active_device_stage_layout, drain_events, enqueue_event, focus_active_webview,
-    hide_overlay_without_focus, install_app_state, is_active_tab_pdf, layout_webviews,
-    push_chrome_state, start_webview_init, with_app_state, AppEvent, AppState,
-    GestureContextPayload, OverlayMode, WM_APP_DISPATCH,
+    active_device_stage_layout, active_split_layout, drain_events, enqueue_event,
+    focus_active_webview, hide_overlay_without_focus, install_app_state, is_active_tab_pdf,
+    layout_webviews, push_chrome_state, start_webview_init, with_app_state, ActiveMenuKind,
+    AppEvent, AppState, GestureContextPayload, OverlayMode, WM_APP_DISPATCH,
 };
 use crate::config::{default_config_path, Config};
 use crate::gestures::{default_config_dir, default_gestures_path, GestureConfig};
@@ -24,11 +24,11 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetMonitorInfoW, GetStockObject, LineTo, MonitorFromRect, MonitorFromWindow, MoveToEx,
-    Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, LineTo, MonitorFromRect, MonitorFromWindow,
+    MoveToEx, Rectangle, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -38,23 +38,26 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CW_USEDEFAULT,
-    GWL_STYLE, HHOOK, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, MINMAXINFO,
-    MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    WH_MOUSE_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_MOVE,
+    EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPlacement,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    CW_USEDEFAULT, GWL_STYLE, HHOOK, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, MSG, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS,
+    SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WH_MOUSE_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZE,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{w, BOOL, PCWSTR};
 
@@ -486,6 +489,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         overlay_controller: None,
         overlay_webview: None,
         overlay_mode: OverlayMode::Hidden,
+        active_menu_kind: ActiveMenuKind::None,
         overlay_opened_at: std::time::Instant::now(),
         overlay_items: Vec::new(),
         overlay_selected: 0,
@@ -499,6 +503,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         omnibox_rect_dip: None,
         tabs: Vec::new(),
         active_tab_id: 0,
+        split_view: None,
         tab_mru: Vec::new(),
         next_tab_id: 1,
         workspaces,
@@ -949,6 +954,229 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
         WM_ERASEBKGND => LRESULT(1),
 
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let is_split_hover = SPLIT_DRAG_ACTIVE.with(|c| c.get()) || {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    unsafe {
+                        GetCursorPos(&mut pt).is_ok()
+                            && ScreenToClient(hwnd, &mut pt).as_bool()
+                            && GetClientRect(hwnd, &mut rc).is_ok()
+                            && {
+                                let w = (rc.right - rc.left).max(1);
+                                let h = (rc.bottom - rc.top).max(1);
+                                with_app_state(|st| {
+                                    st.try_borrow().ok().is_some_and(|s| {
+                                        active_device_stage_layout(&s, w, h).is_none()
+                                            && active_split_layout(&s, w, h).is_some_and(|sp| {
+                                                let d = sp.divider_rect;
+                                                pt.x >= d.0 && pt.x <= d.2 && pt.y >= d.1 && pt.y <= d.3
+                                            })
+                                    })
+                                })
+                                .unwrap_or(false)
+                            }
+                    }
+                };
+                if is_split_hover {
+                    unsafe {
+                        if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(cur));
+                        }
+                    }
+                    return LRESULT(1);
+                }
+                let axis = STAGE_DRAG_STATE.with(|c| c.borrow().as_ref().map(|d| d.axis)).or_else(|| {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    unsafe {
+                        if GetCursorPos(&mut pt).is_ok()
+                            && ScreenToClient(hwnd, &mut pt).as_bool()
+                            && GetClientRect(hwnd, &mut rc).is_ok()
+                        {
+                            let w = (rc.right - rc.left).max(1);
+                            let h = (rc.bottom - rc.top).max(1);
+                            return with_app_state(|st| {
+                                st.try_borrow()
+                                    .ok()
+                                    .and_then(|s| active_device_stage_layout(&s, w, h))
+                                    .and_then(|l| l.hit_test_handle(pt.x, pt.y))
+                            })
+                            .flatten();
+                        }
+                    }
+                    None
+                });
+                if let Some(a) = axis {
+                    let cursor_id = match a {
+                        crate::devtools::DragHandleAxis::Right => IDC_SIZEWE,
+                        crate::devtools::DragHandleAxis::Bottom => IDC_SIZENS,
+                        crate::devtools::DragHandleAxis::Corner => IDC_SIZENWSE,
+                    };
+                    unsafe {
+                        if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                            SetCursor(Some(cur));
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let hit = unsafe { GetClientRect(hwnd, &mut rc).is_ok() }
+                .then(|| {
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    with_app_state(|st| {
+                        st.try_borrow().ok().and_then(|s| {
+                            let layout = active_device_stage_layout(&s, w, h)?;
+                            let axis = layout.hit_test_handle(x, y)?;
+                            let dpi_scale = s.dpi.max(96) as f32 / 96.0;
+                            Some(StageDragState {
+                                axis,
+                                start_x: x,
+                                start_y: y,
+                                start_w: layout.logical_w,
+                                start_h: layout.logical_h,
+                                render_scale: layout.render_scale,
+                                dpi_scale,
+                                last_w: layout.logical_w,
+                                last_h: layout.logical_h,
+                                last_cdp_at: std::time::Instant::now(),
+                            })
+                        })
+                    })
+                    .flatten()
+                })
+                .flatten();
+            if let Some(drag) = hit {
+                STAGE_DRAG_STATE.with(|c| *c.borrow_mut() = Some(drag));
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            let split_hit = unsafe { GetClientRect(hwnd, &mut rc).is_ok() }
+                .then(|| {
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    with_app_state(|st| {
+                        st.try_borrow().ok().is_some_and(|s| {
+                            active_device_stage_layout(&s, w, h).is_none()
+                                && active_split_layout(&s, w, h).is_some_and(|sp| {
+                                    let d = sp.divider_rect;
+                                    x >= d.0 && x <= d.2 && y >= d.1 && y <= d.3
+                                })
+                        })
+                    })
+                    .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if split_hit {
+                SPLIT_DRAG_ACTIVE.with(|c| c.set(true));
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if SPLIT_DRAG_ACTIVE.with(|c| c.get()) {
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
+                    let w = (rc.right - rc.left).max(1) as f32;
+                    let ratio = (x as f32 / w).clamp(0.20, 0.80);
+                    with_app_state(|st| {
+                        crate::app::update_split_ratio_live(st, ratio);
+                    });
+                }
+                return LRESULT(0);
+            }
+            let update = STAGE_DRAG_STATE.with(|c| {
+                let mut slot = c.borrow_mut();
+                let d = slot.as_mut()?;
+                let denom = (d.render_scale * d.dpi_scale as f64).max(0.1);
+                let dx = (x - d.start_x) as f64 / denom;
+                let dy = (y - d.start_y) as f64 / denom;
+                let mut nw = d.last_w;
+                let mut nh = d.last_h;
+                if matches!(
+                    d.axis,
+                    crate::devtools::DragHandleAxis::Right | crate::devtools::DragHandleAxis::Corner
+                ) {
+                    nw = (d.start_w as f64 + dx * 2.0).round().clamp(200.0, 3000.0) as u32;
+                }
+                if matches!(
+                    d.axis,
+                    crate::devtools::DragHandleAxis::Bottom | crate::devtools::DragHandleAxis::Corner
+                ) {
+                    nh = (d.start_h as f64 + dy).round().clamp(200.0, 2400.0) as u32;
+                }
+                if nw == d.last_w && nh == d.last_h {
+                    return None;
+                }
+                d.last_w = nw;
+                d.last_h = nh;
+                let send_cdp = d.last_cdp_at.elapsed() >= std::time::Duration::from_millis(40);
+                if send_cdp {
+                    d.last_cdp_at = std::time::Instant::now();
+                }
+                Some((nw, nh, send_cdp))
+            });
+            if let Some((nw, nh, send_cdp)) = update {
+                with_app_state(|st| {
+                    crate::app::update_active_viewport_dimensions_live(st, nw, nh, send_cdp);
+                });
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            if SPLIT_DRAG_ACTIVE.with(|c| c.replace(false)) {
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            let ended = STAGE_DRAG_STATE.with(|c| c.borrow_mut().take());
+            if let Some(d) = ended {
+                if msg == WM_LBUTTONUP {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                with_app_state(|st| {
+                    crate::app::update_active_viewport_dimensions_live(st, d.last_w, d.last_h, true);
+                });
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_PAINT => {
             paint_window_stage(hwnd);
             LRESULT(0)
@@ -1129,14 +1357,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+struct StageDragState {
+    axis: crate::devtools::DragHandleAxis,
+    start_x: i32,
+    start_y: i32,
+    start_w: u32,
+    start_h: u32,
+    render_scale: f64,
+    dpi_scale: f32,
+    last_w: u32,
+    last_h: u32,
+    last_cdp_at: std::time::Instant,
 }
 
-fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> COLORREF {
-    let k = t.clamp(0.0, 1.0);
-    let ch = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * k).round() as u8 };
-    rgb(ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+thread_local! {
+    static STAGE_DRAG_STATE: RefCell<Option<StageDragState>> = const { RefCell::new(None) };
+    static SPLIT_DRAG_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
 fn paint_window_stage(hwnd: HWND) {
@@ -1156,21 +1396,29 @@ fn paint_window_stage(hwnd: HWND) {
 
         let stage_info = with_app_state(|st| {
             st.try_borrow().ok().map(|s| {
-                (
-                    s.dpi.max(96) as f32 / 96.0,
-                    active_device_stage_layout(&s, width, height),
-                )
+                let scale = s.dpi.max(96) as f32 / 96.0;
+                let dev = active_device_stage_layout(&s, width, height);
+                let split = if dev.is_none() {
+                    active_split_layout(&s, width, height)
+                } else {
+                    None
+                };
+                (scale, dev, split)
             })
         })
         .flatten();
+        let active_drag = STAGE_DRAG_STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|d| (d.axis, d.last_w, d.last_h))
+        });
 
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
         let old_bmp = SelectObject(mem_dc, mem_bmp.into());
 
-        if let Some((scale, Some(layout))) = stage_info {
+        if let Some((scale, Some(layout), _)) = stage_info {
             let stage_top = layout.stage_px.1;
-            // Top bar fallback fill
             if stage_top > 0 {
                 let top_br = CreateSolidBrush(rgb(16, 18, 23));
                 let top_rc = RECT {
@@ -1183,9 +1431,8 @@ fn paint_window_stage(hwnd: HWND) {
                 let _ = DeleteObject(top_br.into());
             }
 
-            // Deep obsidian studio backdrop
-            let bg_rgb = (9u8, 11u8, 16u8);
-            let bg_br = CreateSolidBrush(rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2));
+            // Solid flat matte backdrop (#111318)
+            let bg_br = CreateSolidBrush(rgb(17, 19, 24));
             let stage_rc = RECT {
                 left: 0,
                 top: stage_top,
@@ -1197,92 +1444,12 @@ fn paint_window_stage(hwnd: HWND) {
 
             let (bl, bt, br, bb) = layout.bezel_px;
             let (vl, vt, vr, vb) = layout.viewport_px;
-
-            // Dot-grid matrix across the studio stage (skip inside device bezel)
-            let dot_step = (24.0 * scale).round().max(16.0) as i32;
-            let dot_sz = (1.5 * scale).round().max(1.0) as i32;
-            let dot_br = CreateSolidBrush(rgb(28, 35, 51));
-            let mut y = stage_top + dot_step / 2;
-            while y < height {
-                let mut x = dot_step / 2;
-                while x < width {
-                    let inside_bezel = x >= bl && x <= br && y >= bt && y <= bb;
-                    if !inside_bezel {
-                        let drc = RECT {
-                            left: x,
-                            top: y,
-                            right: x + dot_sz,
-                            bottom: y + dot_sz,
-                        };
-                        FillRect(mem_dc, &drc, dot_br);
-                    }
-                    x += dot_step;
-                }
-                y += dot_step;
-            }
-            let _ = DeleteObject(dot_br.into());
-
-            // Accent color per device class
-            let accent_rgb: (u8, u8, u8) = match layout.frame_kind {
-                crate::devtools::DeviceFrameKind::PhoneIPhone
-                | crate::devtools::DeviceFrameKind::PhonePixel => (16, 185, 129), // emerald
-                crate::devtools::DeviceFrameKind::Tablet => (56, 189, 248),       // sky
-                crate::devtools::DeviceFrameKind::Monitor => (129, 140, 248),     // indigo
-            };
-
-            // Subtle alignment guide hairlines aligned with viewport edges
-            let guide_pen = CreatePen(PS_SOLID, 1, rgb(22, 28, 42));
-            let old_pen = SelectObject(mem_dc, guide_pen.into());
-            let _ = MoveToEx(mem_dc, 0, vt, None);
-            let _ = LineTo(mem_dc, width, vt);
-            let _ = MoveToEx(mem_dc, 0, vb, None);
-            let _ = LineTo(mem_dc, width, vb);
-            let _ = MoveToEx(mem_dc, vl, stage_top, None);
-            let _ = LineTo(mem_dc, vl, height);
-            let _ = MoveToEx(mem_dc, vr, stage_top, None);
-            let _ = LineTo(mem_dc, vr, height);
-            SelectObject(mem_dc, old_pen);
-            let _ = DeleteObject(guide_pen.into());
-
-            // Stepped concentric ambient halo glow around device bezel
             let null_br = GetStockObject(NULL_BRUSH);
-            let old_br_glow = SelectObject(mem_dc, null_br);
-            for i in (1..=6).rev() {
-                let spread = (i as f32 * 5.5 * scale).round() as i32;
-                let t = match i {
-                    1 => 0.34,
-                    2 => 0.23,
-                    3 => 0.15,
-                    4 => 0.09,
-                    5 => 0.05,
-                    _ => 0.025,
-                };
-                let glow_col = lerp_rgb(bg_rgb, accent_rgb, t);
-                let g_pen = CreatePen(PS_SOLID, (3.0 * scale).round().max(2.0) as i32, glow_col);
-                let op = SelectObject(mem_dc, g_pen.into());
-                let rad = (layout.bezel_radius_px + spread) * 2;
-                let _ = RoundRect(
-                    mem_dc,
-                    bl - spread,
-                    bt - spread,
-                    br + spread,
-                    bb + spread,
-                    rad,
-                    rad,
-                );
-                SelectObject(mem_dc, op);
-                let _ = DeleteObject(g_pen.into());
-            }
-            SelectObject(mem_dc, old_br_glow);
 
-            if layout.show_frame {
-                // Brushed titanium outer bezel
-                let frame_br = CreateSolidBrush(rgb(21, 25, 35));
-                let rim_pen = CreatePen(
-                    PS_SOLID,
-                    (2.0 * scale).round().max(1.0) as i32,
-                    rgb(64, 75, 98),
-                );
+            if layout.show_frame && layout.frame_kind != crate::devtools::DeviceFrameKind::None {
+                // Neutral dark device bezel (no colored glow)
+                let frame_br = CreateSolidBrush(rgb(30, 34, 42));
+                let rim_pen = CreatePen(PS_SOLID, 1, rgb(56, 63, 77));
                 let ob = SelectObject(mem_dc, frame_br.into());
                 let op = SelectObject(mem_dc, rim_pen.into());
                 let diam = layout.bezel_radius_px * 2;
@@ -1292,8 +1459,7 @@ fn paint_window_stage(hwnd: HWND) {
                 let _ = DeleteObject(rim_pen.into());
                 let _ = DeleteObject(frame_br.into());
 
-                // Inner metallic screen cutout border
-                let cutout_pen = CreatePen(PS_SOLID, 1, rgb(6, 8, 12));
+                let cutout_pen = CreatePen(PS_SOLID, 1, rgb(12, 14, 18));
                 let ob2 = SelectObject(mem_dc, null_br);
                 let op2 = SelectObject(mem_dc, cutout_pen.into());
                 let _ = Rectangle(mem_dc, vl - 1, vt - 1, vr + 1, vb + 1);
@@ -1301,113 +1467,41 @@ fn paint_window_stage(hwnd: HWND) {
                 SelectObject(mem_dc, ob2);
                 let _ = DeleteObject(cutout_pen.into());
 
-                // Hardware details per device kind
                 match layout.frame_kind {
                     crate::devtools::DeviceFrameKind::PhoneIPhone => {
-                        let hw_br = CreateSolidBrush(rgb(5, 7, 11));
-                        let hw_pen = CreatePen(PS_SOLID, 1, rgb(42, 52, 70));
+                        let hw_br = CreateSolidBrush(rgb(12, 14, 18));
                         let ob3 = SelectObject(mem_dc, hw_br.into());
-                        let op3 = SelectObject(mem_dc, hw_pen.into());
-
-                        // Side volume/power button nubs
-                        let nub_w = (3.0 * scale).round().max(2.0) as i32;
+                        let op3 = SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
                         if !layout.rotated {
-                            let y1 = bt + ((bb - bt) as f32 * 0.22) as i32;
-                            let y2 = bt + ((bb - bt) as f32 * 0.30) as i32;
-                            let pwr = bt + ((bb - bt) as f32 * 0.26) as i32;
-                            let _ = Rectangle(mem_dc, bl - nub_w, y1, bl, y1 + (28.0 * scale) as i32);
-                            let _ = Rectangle(mem_dc, bl - nub_w, y2, bl, y2 + (28.0 * scale) as i32);
-                            let _ = Rectangle(mem_dc, br, pwr, br + nub_w, pwr + (42.0 * scale) as i32);
-
-                            // Dynamic Island pill
-                            let iw = (76.0 * scale).round() as i32;
-                            let ih = (14.0 * scale).round() as i32;
+                            let iw = (66.0 * scale).round() as i32;
+                            let ih = (12.0 * scale).round() as i32;
                             let ix = (bl + br - iw) / 2;
-                            let iy = bt + ((vt - bt - ih) / 2);
+                            let iy = bt + (vt - bt - ih) / 2;
                             let _ = RoundRect(mem_dc, ix, iy, ix + iw, iy + ih, ih, ih);
 
-                            // Camera lens glint
-                            let cam_r = (3.0 * scale).round().max(2.0) as i32;
-                            let cx = ix + iw - (12.0 * scale).round() as i32;
-                            let cy = iy + ih / 2;
-                            let cam_br = CreateSolidBrush(rgb(36, 99, 135));
-                            let oc = SelectObject(mem_dc, cam_br.into());
-                            let _ = Ellipse(mem_dc, cx - cam_r, cy - cam_r, cx + cam_r, cy + cam_r);
-                            SelectObject(mem_dc, oc);
-                            let _ = DeleteObject(cam_br.into());
-
-                            // Home indicator bar
-                            let bar_w = (96.0 * scale).round() as i32;
-                            let bar_h = (4.0 * scale).round().max(3.0) as i32;
-                            let bx = (bl + br - bar_w) / 2;
-                            let by = vb + ((bb - vb - bar_h) / 2);
-                            let ind_br = CreateSolidBrush(rgb(96, 108, 132));
-                            let oi = SelectObject(mem_dc, ind_br.into());
-                            let _ = RoundRect(mem_dc, bx, by, bx + bar_w, by + bar_h, bar_h, bar_h);
-                            SelectObject(mem_dc, oi);
-                            let _ = DeleteObject(ind_br.into());
-                        } else {
-                            // Landscape Dynamic Island on left bezel + home bar on right bezel
-                            let iw = (14.0 * scale).round() as i32;
-                            let ih = (72.0 * scale).round() as i32;
-                            let ix = bl + ((vl - bl - iw) / 2);
-                            let iy = (bt + bb - ih) / 2;
-                            let _ = RoundRect(mem_dc, ix, iy, ix + iw, iy + ih, iw, iw);
-
-                            let bar_w = (4.0 * scale).round().max(3.0) as i32;
-                            let bar_h = (88.0 * scale).round() as i32;
-                            let bx = vr + ((br - vr - bar_w) / 2);
-                            let by = (bt + bb - bar_h) / 2;
-                            let ind_br = CreateSolidBrush(rgb(96, 108, 132));
-                            let oi = SelectObject(mem_dc, ind_br.into());
-                            let _ = RoundRect(mem_dc, bx, by, bx + bar_w, by + bar_h, bar_w, bar_w);
-                            SelectObject(mem_dc, oi);
-                            let _ = DeleteObject(ind_br.into());
-                        }
-
-                        SelectObject(mem_dc, op3);
-                        SelectObject(mem_dc, ob3);
-                        let _ = DeleteObject(hw_pen.into());
-                        let _ = DeleteObject(hw_br.into());
-                    }
-                    crate::devtools::DeviceFrameKind::PhonePixel => {
-                        let cam_br = CreateSolidBrush(rgb(18, 28, 44));
-                        let cam_pen = CreatePen(PS_SOLID, 1, rgb(64, 84, 112));
-                        let oc = SelectObject(mem_dc, cam_br.into());
-                        let op = SelectObject(mem_dc, cam_pen.into());
-                        let r = (5.0 * scale).round().max(3.0) as i32;
-                        let (cx, cy) = if !layout.rotated {
-                            ((bl + br) / 2, bt + (vt - bt) / 2)
-                        } else {
-                            (bl + (vl - bl) / 2, (bt + bb) / 2)
-                        };
-                        let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
-                        SelectObject(mem_dc, op);
-                        SelectObject(mem_dc, oc);
-                        let _ = DeleteObject(cam_pen.into());
-                        let _ = DeleteObject(cam_br.into());
-
-                        // Gesture pill
-                        let ind_br = CreateSolidBrush(rgb(88, 100, 124));
-                        let oi = SelectObject(mem_dc, ind_br.into());
-                        if !layout.rotated {
-                            let bw = (76.0 * scale).round() as i32;
+                            let bw = (84.0 * scale).round() as i32;
                             let bh = (3.0 * scale).round().max(2.0) as i32;
                             let bx = (bl + br - bw) / 2;
                             let by = vb + (bb - vb - bh) / 2;
+                            let ind_br = CreateSolidBrush(rgb(78, 86, 102));
+                            let oi = SelectObject(mem_dc, ind_br.into());
                             let _ = RoundRect(mem_dc, bx, by, bx + bw, by + bh, bh, bh);
+                            SelectObject(mem_dc, oi);
+                            let _ = DeleteObject(ind_br.into());
                         } else {
-                            let bw = (3.0 * scale).round().max(2.0) as i32;
-                            let bh = (72.0 * scale).round() as i32;
-                            let bx = vr + (br - vr - bw) / 2;
-                            let by = (bt + bb - bh) / 2;
-                            let _ = RoundRect(mem_dc, bx, by, bx + bw, by + bh, bw, bw);
+                            let iw = (12.0 * scale).round() as i32;
+                            let ih = (64.0 * scale).round() as i32;
+                            let ix = bl + (vl - bl - iw) / 2;
+                            let iy = (bt + bb - ih) / 2;
+                            let _ = RoundRect(mem_dc, ix, iy, ix + iw, iy + ih, iw, iw);
                         }
-                        SelectObject(mem_dc, oi);
-                        let _ = DeleteObject(ind_br.into());
+                        SelectObject(mem_dc, op3);
+                        SelectObject(mem_dc, ob3);
+                        let _ = DeleteObject(hw_br.into());
                     }
-                    crate::devtools::DeviceFrameKind::Tablet => {
-                        let cam_br = CreateSolidBrush(rgb(34, 48, 70));
+                    crate::devtools::DeviceFrameKind::PhonePixel
+                    | crate::devtools::DeviceFrameKind::Tablet => {
+                        let cam_br = CreateSolidBrush(rgb(48, 56, 70));
                         let oc = SelectObject(mem_dc, cam_br.into());
                         let r = (3.5 * scale).round().max(2.0) as i32;
                         let (cx, cy) = if !layout.rotated {
@@ -1420,23 +1514,12 @@ fn paint_window_stage(hwnd: HWND) {
                         let _ = DeleteObject(cam_br.into());
                     }
                     crate::devtools::DeviceFrameKind::Monitor => {
-                        // Subtle webcam dot
-                        let cam_br = CreateSolidBrush(rgb(44, 58, 86));
-                        let oc = SelectObject(mem_dc, cam_br.into());
-                        let r = (2.5 * scale).round().max(2.0) as i32;
-                        let cx = (bl + br) / 2;
-                        let cy = bt + (vt - bt) / 2;
-                        let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
-                        SelectObject(mem_dc, oc);
-                        let _ = DeleteObject(cam_br.into());
-
-                        // Minimal aluminum neck + wide studio base stand
-                        let neck_w = (46.0 * scale).round() as i32;
-                        let neck_h = (18.0 * scale).round() as i32;
-                        let base_w = (176.0 * scale).round() as i32;
-                        let base_h = (7.0 * scale).round().max(5.0) as i32;
-                        let stand_br = CreateSolidBrush(rgb(42, 50, 66));
-                        let stand_pen = CreatePen(PS_SOLID, 1, rgb(76, 88, 114));
+                        let neck_w = (44.0 * scale).round() as i32;
+                        let neck_h = (16.0 * scale).round() as i32;
+                        let base_w = (164.0 * scale).round() as i32;
+                        let base_h = (6.0 * scale).round().max(4.0) as i32;
+                        let stand_br = CreateSolidBrush(rgb(38, 43, 53));
+                        let stand_pen = CreatePen(PS_SOLID, 1, rgb(56, 63, 77));
                         let osb = SelectObject(mem_dc, stand_br.into());
                         let osp = SelectObject(mem_dc, stand_pen.into());
                         let nx = (bl + br - neck_w) / 2;
@@ -1449,126 +1532,214 @@ fn paint_window_stage(hwnd: HWND) {
                         let _ = DeleteObject(stand_pen.into());
                         let _ = DeleteObject(stand_br.into());
                     }
+                    crate::devtools::DeviceFrameKind::None => {}
                 }
             } else {
-                // Frameless sharp glowing accent border
-                let accent_pen = CreatePen(
-                    PS_SOLID,
-                    (1.5 * scale).round().max(1.0) as i32,
-                    rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2),
-                );
+                // Crisp 1px viewport border (#2d3340)
+                let border_pen = CreatePen(PS_SOLID, 1, rgb(45, 51, 64));
                 let ob = SelectObject(mem_dc, null_br);
-                let op = SelectObject(mem_dc, accent_pen.into());
-                let _ = RoundRect(mem_dc, bl, bt, br, bb, 10, 10);
+                let op = SelectObject(mem_dc, border_pen.into());
+                let _ = Rectangle(mem_dc, bl, bt, br, bb);
                 SelectObject(mem_dc, op);
                 SelectObject(mem_dc, ob);
-                let _ = DeleteObject(accent_pen.into());
+                let _ = DeleteObject(border_pen.into());
             }
 
-            // Crisp corner alignment ticks around bezel
-            let tick_len = (10.0 * scale).round() as i32;
-            let tick_gap = (12.0 * scale).round() as i32;
-            let tick_pen = CreatePen(
-                PS_SOLID,
-                1,
-                lerp_rgb(bg_rgb, accent_rgb, 0.72),
-            );
-            let otp = SelectObject(mem_dc, tick_pen.into());
-            // TL
-            let _ = MoveToEx(mem_dc, bl - tick_gap, bt - tick_gap + tick_len, None);
-            let _ = LineTo(mem_dc, bl - tick_gap, bt - tick_gap);
-            let _ = LineTo(mem_dc, bl - tick_gap + tick_len, bt - tick_gap);
-            // TR
-            let _ = MoveToEx(mem_dc, br + tick_gap - tick_len, bt - tick_gap, None);
-            let _ = LineTo(mem_dc, br + tick_gap, bt - tick_gap);
-            let _ = LineTo(mem_dc, br + tick_gap, bt - tick_gap + tick_len);
-            // BL
-            let _ = MoveToEx(mem_dc, bl - tick_gap, bb + tick_gap - tick_len, None);
-            let _ = LineTo(mem_dc, bl - tick_gap, bb + tick_gap);
-            let _ = LineTo(mem_dc, bl - tick_gap + tick_len, bb + tick_gap);
-            // BR
-            let _ = MoveToEx(mem_dc, br + tick_gap - tick_len, bb + tick_gap, None);
-            let _ = LineTo(mem_dc, br + tick_gap, bb + tick_gap);
-            let _ = LineTo(mem_dc, br + tick_gap, bb + tick_gap - tick_len);
-            SelectObject(mem_dc, otp);
-            let _ = DeleteObject(tick_pen.into());
+            if layout.show_handles {
+                // Chrome-style 12px drag handles (right, bottom, corner) — Responsive mode only
+                let draw_handle = |h_rc: (i32, i32, i32, i32), axis: crate::devtools::DragHandleAxis| {
+                    let is_dragging = active_drag.is_some_and(|d| d.0 == axis);
+                    let h_br = CreateSolidBrush(if is_dragging {
+                        rgb(34, 40, 54)
+                    } else {
+                        rgb(23, 26, 34)
+                    });
+                    let h_pen = CreatePen(PS_SOLID, 1, rgb(37, 43, 55));
+                    let ob = SelectObject(mem_dc, h_br.into());
+                    let op = SelectObject(mem_dc, h_pen.into());
+                    let _ = Rectangle(mem_dc, h_rc.0, h_rc.1, h_rc.2, h_rc.3);
+                    SelectObject(mem_dc, op);
+                    SelectObject(mem_dc, ob);
+                    let _ = DeleteObject(h_pen.into());
+                    let _ = DeleteObject(h_br.into());
 
-            // Floating bottom dimension pill
-            let stand_offset = if layout.show_frame
-                && layout.frame_kind == crate::devtools::DeviceFrameKind::Monitor
-            {
-                (30.0 * scale).round() as i32
+                    let grip_br = CreateSolidBrush(rgb(78, 88, 110));
+                    let cx = (h_rc.0 + h_rc.2) / 2;
+                    let cy = (h_rc.1 + h_rc.3) / 2;
+                    match axis {
+                        crate::devtools::DragHandleAxis::Right => {
+                            let gh = (28.0 * scale).round().max(16.0) as i32;
+                            let gw = (2.0 * scale).round().max(2.0) as i32;
+                            let g_rc = RECT {
+                                left: cx - gw / 2,
+                                top: cy - gh / 2,
+                                right: cx - gw / 2 + gw,
+                                bottom: cy + gh / 2,
+                            };
+                            FillRect(mem_dc, &g_rc, grip_br);
+                        }
+                        crate::devtools::DragHandleAxis::Bottom => {
+                            let gw = (28.0 * scale).round().max(16.0) as i32;
+                            let gh = (2.0 * scale).round().max(2.0) as i32;
+                            let g_rc = RECT {
+                                left: cx - gw / 2,
+                                top: cy - gh / 2,
+                                right: cx + gw / 2,
+                                bottom: cy - gh / 2 + gh,
+                            };
+                            FillRect(mem_dc, &g_rc, grip_br);
+                        }
+                        crate::devtools::DragHandleAxis::Corner => {
+                            let grip_pen = CreatePen(PS_SOLID, (1.5 * scale).round().max(1.0) as i32, rgb(96, 108, 133));
+                            let ogp = SelectObject(mem_dc, grip_pen.into());
+                            let pad = (3.0 * scale).round().max(2.0) as i32;
+                            let _ = MoveToEx(mem_dc, h_rc.2 - pad, h_rc.1 + pad, None);
+                            let _ = LineTo(mem_dc, h_rc.2 - pad, h_rc.3 - pad);
+                            let _ = LineTo(mem_dc, h_rc.0 + pad, h_rc.3 - pad);
+                            SelectObject(mem_dc, ogp);
+                            let _ = DeleteObject(grip_pen.into());
+                        }
+                    }
+                    let _ = DeleteObject(grip_br.into());
+                };
+                draw_handle(layout.handle_r_px, crate::devtools::DragHandleAxis::Right);
+                draw_handle(layout.handle_b_px, crate::devtools::DragHandleAxis::Bottom);
+                draw_handle(layout.handle_c_px, crate::devtools::DragHandleAxis::Corner);
+            }
+
+            // Live W × H badge shown only while dragging a handle
+            if let Some((_, dw, dh)) = active_drag {
+                let badge_text = format!("{dw} × {dh}");
+                let pill_h = (24.0 * scale).round() as i32;
+                let pill_w = ((badge_text.len() as f32 * 7.8 + 22.0) * scale).round() as i32;
+                let pill_x = ((width - pill_w) / 2).max(12);
+                let pill_y = stage_top + (6.0 * scale).round() as i32;
+
+                let pill_br = CreateSolidBrush(rgb(20, 24, 32));
+                let pill_pen = CreatePen(PS_SOLID, 1, rgb(60, 70, 90));
+                let opb = SelectObject(mem_dc, pill_br.into());
+                let opp = SelectObject(mem_dc, pill_pen.into());
+                let _ = RoundRect(
+                    mem_dc,
+                    pill_x,
+                    pill_y,
+                    pill_x + pill_w,
+                    pill_y + pill_h,
+                    (6.0 * scale).round() as i32,
+                    (6.0 * scale).round() as i32,
+                );
+                SelectObject(mem_dc, opp);
+                SelectObject(mem_dc, opb);
+                let _ = DeleteObject(pill_pen.into());
+                let _ = DeleteObject(pill_br.into());
+
+                let font = CreateFontW(
+                    -(11.5 * scale).round() as i32,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                    w!("Segoe UI"),
+                );
+                let old_font = SelectObject(mem_dc, font.into());
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+                let _ = SetTextColor(mem_dc, rgb(241, 245, 249));
+                let mut text_rc = RECT {
+                    left: pill_x,
+                    top: pill_y,
+                    right: pill_x + pill_w,
+                    bottom: pill_y + pill_h,
+                };
+                let mut wide: Vec<u16> = badge_text.encode_utf16().collect();
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut wide,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                SelectObject(mem_dc, old_font);
+                let _ = DeleteObject(font.into());
+            }
+        } else if let Some((scale, None, Some(split))) = stage_info {
+            let bg_br = CreateSolidBrush(CARBON_MATTE_BG);
+            FillRect(mem_dc, &rc, bg_br);
+            let _ = DeleteObject(bg_br.into());
+
+            // 2px active-pane top indicator strip
+            let accent_h = (2.0 * scale).round().max(2.0) as i32;
+            let active_br = CreateSolidBrush(rgb(96, 165, 250));
+            let inactive_br = CreateSolidBrush(rgb(22, 25, 32));
+            let left_strip = RECT {
+                left: 0,
+                top: split.stage_top,
+                right: split.divider_rect.0,
+                bottom: split.stage_top + accent_h,
+            };
+            let right_strip = RECT {
+                left: split.divider_rect.2,
+                top: split.stage_top,
+                right: split.client_w,
+                bottom: split.stage_top + accent_h,
+            };
+            FillRect(
+                mem_dc,
+                &left_strip,
+                if split.active_is_left { active_br } else { inactive_br },
+            );
+            FillRect(
+                mem_dc,
+                &right_strip,
+                if split.active_is_left { inactive_br } else { active_br },
+            );
+            let _ = DeleteObject(active_br.into());
+            let _ = DeleteObject(inactive_br.into());
+
+            // Divider bar & centered grip
+            let is_dragging = SPLIT_DRAG_ACTIVE.with(|c| c.get());
+            let div_br = CreateSolidBrush(if is_dragging {
+                rgb(36, 42, 56)
             } else {
-                0
+                rgb(22, 25, 32)
+            });
+            let div_rc = RECT {
+                left: split.divider_rect.0,
+                top: split.divider_rect.1,
+                right: split.divider_rect.2,
+                bottom: split.divider_rect.3,
             };
-            let pct = (layout.render_scale * 100.0).round() as u32;
-            let orient = if layout.rotated { "  ·  Landscape" } else { "" };
-            let footer_text = format!(
-                "{}  ·  {} × {}  ·  {}x DPR  ·  {}%{orient}",
-                layout.preset.model_name(),
-                layout.logical_w,
-                layout.logical_h,
-                layout.dpr,
-                pct
-            );
-            let pill_h = (26.0 * scale).round() as i32;
-            let pill_w = ((footer_text.len() as f32 * 7.1 + 28.0) * scale).round() as i32;
-            let pill_x = ((width - pill_w) / 2).max(12);
-            let pill_y = (bb + stand_offset + (12.0 * scale).round() as i32)
-                .min(height - pill_h - (8.0 * scale).round() as i32);
+            FillRect(mem_dc, &div_rc, div_br);
+            let _ = DeleteObject(div_br.into());
 
-            let pill_br = CreateSolidBrush(rgb(18, 22, 33));
-            let pill_pen = CreatePen(PS_SOLID, 1, lerp_rgb((42, 52, 73), accent_rgb, 0.35));
-            let opb = SelectObject(mem_dc, pill_br.into());
-            let opp = SelectObject(mem_dc, pill_pen.into());
-            let _ = RoundRect(
-                mem_dc,
-                pill_x,
-                pill_y,
-                pill_x + pill_w,
-                pill_y + pill_h,
-                pill_h,
-                pill_h,
-            );
-            SelectObject(mem_dc, opp);
-            SelectObject(mem_dc, opb);
-            let _ = DeleteObject(pill_pen.into());
-            let _ = DeleteObject(pill_br.into());
+            let edge_pen = CreatePen(PS_SOLID, 1, rgb(38, 43, 54));
+            let op = SelectObject(mem_dc, edge_pen.into());
+            let _ = MoveToEx(mem_dc, div_rc.left, div_rc.top, None);
+            let _ = LineTo(mem_dc, div_rc.left, div_rc.bottom);
+            let _ = MoveToEx(mem_dc, div_rc.right - 1, div_rc.top, None);
+            let _ = LineTo(mem_dc, div_rc.right - 1, div_rc.bottom);
+            SelectObject(mem_dc, op);
+            let _ = DeleteObject(edge_pen.into());
 
-            let font = CreateFontW(
-                -(11.5 * scale).round() as i32,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                w!("Segoe UI"),
-            );
-            let old_font = SelectObject(mem_dc, font.into());
-            let _ = SetBkMode(mem_dc, TRANSPARENT);
-            let _ = SetTextColor(mem_dc, rgb(226, 232, 240));
-            let mut text_rc = RECT {
-                left: pill_x,
-                top: pill_y,
-                right: pill_x + pill_w,
-                bottom: pill_y + pill_h,
+            let cx = (div_rc.left + div_rc.right) / 2;
+            let cy = (div_rc.top + div_rc.bottom) / 2;
+            let gw = (2.0 * scale).round().max(2.0) as i32;
+            let gh = (36.0 * scale).round().max(24.0) as i32;
+            let grip_br = CreateSolidBrush(rgb(78, 88, 110));
+            let grip_rc = RECT {
+                left: cx - gw / 2,
+                top: cy - gh / 2,
+                right: cx - gw / 2 + gw,
+                bottom: cy + gh / 2,
             };
-            let mut wide: Vec<u16> = footer_text.encode_utf16().collect();
-            let _ = DrawTextW(
-                mem_dc,
-                &mut wide,
-                &mut text_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            SelectObject(mem_dc, old_font);
-            let _ = DeleteObject(font.into());
+            FillRect(mem_dc, &grip_rc, grip_br);
+            let _ = DeleteObject(grip_br.into());
         } else {
             let bg_br = CreateSolidBrush(CARBON_MATTE_BG);
             FillRect(mem_dc, &rc, bg_br);

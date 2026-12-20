@@ -43,6 +43,16 @@
   window.addEventListener(
     "mousedown",
     (e) => {
+      if (
+        e.button === 1 ||
+        (e.button === 0 &&
+          (e.ctrlKey || e.metaKey) &&
+          e.target &&
+          e.target.closest &&
+          e.target.closest("a[href]"))
+      ) {
+        postGesture({ type: "bg_open_hint" });
+      }
       if (e.button !== 2) return;
       suppressNextContextMenu = false;
       state = {

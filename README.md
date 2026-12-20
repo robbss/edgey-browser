@@ -1,50 +1,72 @@
 # Edgey
 
-A fast, personal Windows 11 web browser built with Rust and WebView2.
+A Windows 11 web browser built with Rust and WebView2.
 
-## Design
-- **Carbon Matte + Silver** flush borderless top bar (`70px`), elevation-only active tab, borderless omnibox, and Adblock Shield on the toolbar right.
-- Fixed `200px` tabs that smoothly slim down to `44px`, MRU tab closing, and isolated Workspaces.
-- **Opera mouse gestures** (invisible, no trails or popups) matching the latest official Opera bindings.
+## Screenshots
 
-## Features
-- **Multi-window & session restore**: Full multi-window session persistence (`session_windows` / `window_session_tabs`), closing the last tab returns to Speed Dial, and `Ctrl+Shift+X` saves & closes all windows at once.
-- **Workspaces & custom tab context menu**: Isolated tabs & pinned tabs per workspace (`Ctrl+Alt+1..9`), duplicate, mute, hibernate, move to workspace/new window.
-- **`Ctrl+K` Command Palette**: Fuzzy search across tabs/commands/bookmarks/history, inline calculator, background audio controls, and quick actions.
-- **Adblock & Privacy**: `adblock-rust` with EasyList/EasyPrivacy + binary cache, Element Zapper, tracking parameter stripper, HTTPS-Only mode, and DNS-over-HTTPS presets.
-- **Local Password Vault**: DPAPI + AES-256-GCM encrypted SQLite vault unlocked via Windows Hello, native login autofill overlay, and 20-char/passphrase generator.
-- **Scratchpad, Reader Mode, Per-Site Zoom/CSS, Screenshots & Speed Dial**: Sidebar notes with clipped web snippets, Carbon Matte Shadow DOM reader mode, per-host zoom & custom CSS, viewport/full-page screenshot capture, and draggable Speed Dial folders with cached favicons.
-- **OTA Updates**: Powered by [Velopack](https://velopack.io) delta updates via GitHub Releases. Checks automatically in the background on startup and lets you 1-click **Update & Restart** (preserving all open windows and tabs).
+### Speed Dial
+![Speed Dial](docs/screenshots/speed-dial.png)
+
+### Device Emulation
+![Device Emulation](docs/screenshots/device-studio.png)
+
+### Downloads & Torrents
+![Downloads](docs/screenshots/downloads.png)
 
 ## Install
-Download `Edgey-win-Setup.exe` from the [Releases](https://github.com/robbss/edgey-browser/releases) page and run it. Future updates are delivered automatically inside the browser.
+
+Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-browser/releases) and run it. Updates are delivered via [Velopack](https://velopack.io) from GitHub Releases.
+
+## Features
+
+- Tabs with Split View (`Ctrl+Alt+S`), workspaces, optional per-workspace isolated cookie profiles, tab groups, MRU tab closing, idle tab hibernation, and multi-window session restore.
+- Right-click mouse gestures configured via `gestures.toml`.
+- `Ctrl+K` command palette for searching tabs, bookmarks, history (including full-text page search via SQLite FTS5), workspaces, and browser actions, with an inline calculator and unit/currency/timezone converter.
+- Built-in ad blocker (`adblock-rust` with EasyList, EasyPrivacy, and uBlock Origin lists), element zapper, popunder blocking, tracking parameter stripping, HTTPS-Only mode, and DNS-over-HTTPS presets.
+- Download manager and BitTorrent/magnet client (`Ctrl+J`).
+- Local password vault encrypted with AES-256-GCM and Windows DPAPI, unlocked via Windows Hello, with login autofill and a password generator.
+- Full setup export/import (JSON backup of settings, gestures, macros, bookmarks, Speed Dial, keywords, workspaces, site prefs, zapper rules, and recorded flows).
+- Device emulation toolbar (`Ctrl+Shift+M`) with responsive drag handles, device presets, DPR, touch, color-scheme, CPU and network throttling, JSON/Markdown auto-formatting, macros (`macros.toml`), action recorder, and an MCP server (`edgey.exe --mcp`).
+- Reader mode, per-site zoom and custom CSS, screenshot capture, and Speed Dial folders.
 
 ## Keyboard Shortcuts
+
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+T` | New Tab (Speed Dial) |
-| `Ctrl+N` / `Ctrl+Shift+N` | New Window / New Private Window |
-| `Ctrl+W` | Close Tab (last tab resets to Speed Dial) |
-| `Ctrl+Shift+T` | Reopen Closed Tab |
-| `Ctrl+Shift+X` | Save & Close All Windows |
-| `Ctrl+L` | Focus Omnibox |
-| `Ctrl+K` | Command Palette (fuzzy search + calculator) |
-| `Ctrl+B` | Toggle Sidebar |
-| `Ctrl+Alt+1..9` | Switch Workspace |
-| `Ctrl+Alt+R` | Toggle Reader Mode |
-| `Ctrl+Shift+S` | Copy Screenshot to Clipboard |
-| `Ctrl+,` | Open Settings |
+| `Ctrl+T` | New tab (Speed Dial) |
+| `Ctrl+W` | Close tab (last tab returns to Speed Dial) |
+| `Ctrl+Shift+T` | Reopen closed tab |
+| `Ctrl+N` / `Ctrl+Shift+N` | New window / New private window |
+| `Ctrl+Shift+X` | Save and close all windows |
+| `Ctrl+L` | Focus address bar |
+| `Ctrl+K` | Command palette |
+| `Ctrl+F` | Find in page |
+| `Ctrl+D` | Bookmark current page |
+| `Ctrl+H` | History |
+| `Ctrl+Shift+O` | Bookmarks |
+| `Ctrl+J` | Downloads and torrents |
+| `Ctrl+\` | Autofill login |
+| `Ctrl+Alt+1..9` | Switch workspace |
+| `Ctrl+Alt+R` | Toggle reader mode |
+| `Ctrl+Shift+S` | Copy screenshot to clipboard |
+| `Ctrl+Shift+M` | Toggle device emulation |
+| `Ctrl+Alt+S` | Toggle Split View |
+| `Ctrl+,` | Settings |
+| `F11` | Toggle fullscreen |
 
-## Build Locally
+## Build
+
+Requires Windows 11, Rust, and the WebView2 Runtime.
+
 ```powershell
 cargo test --release
 cargo build --release
 ```
 
-## Cutting a Release
-GitHub Actions builds tests, packages the Velopack installer + delta update packages (`vpk`), and publishes a GitHub Release whenever a `v*` tag is pushed:
+## MCP Server
+
+Edgey includes a stdio MCP server that lets MCP clients (such as Claude Code) inspect and control browser tabs over a local named pipe:
+
 ```powershell
-git tag -a v1.1.0 -m "Edgey v1.1.0"
-git push origin v1.1.0
+edgey.exe --mcp
 ```
-You can also trigger a release manually from the **Actions → Release** tab with `workflow_dispatch`.
