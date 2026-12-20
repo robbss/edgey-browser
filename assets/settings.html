@@ -205,6 +205,7 @@
       <button class="nav-item" data-sec="sites">Sites &amp; CSS</button>
       <button class="nav-item" data-sec="import">Import Data</button>
       <button class="nav-item" data-sec="agents">AI Agents</button>
+      <button class="nav-item" data-sec="automation">Automation &amp; Dev</button>
       <button class="nav-item" data-sec="updates">Updates</button>
     </nav>
 
@@ -354,7 +355,7 @@
               <div class="label">Filter Lists</div>
               <div class="hint" id="cacheStatus">Checking cache status…</div>
             </div>
-            <button class="btn btn-primary" id="updateFiltersBtn">Download / Update EasyList &amp; EasyPrivacy</button>
+            <button class="btn btn-primary" id="updateFiltersBtn">Download / Update EasyList, EasyPrivacy &amp; uBlock Lists</button>
           </div>
           <div class="pill-list" id="filterFilesList"></div>
           <div class="status-msg" id="adblockStatus"></div>
@@ -479,6 +480,69 @@
             <button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Revoke All</button>
           </div>
           <div class="pill-list" id="agentTabsList"></div>
+        </div>
+      </section>
+
+      <!-- Automation & Dev -->
+      <section class="section" id="sec-automation">
+        <h2>Automation &amp; Dev</h2>
+        <p class="sub">One-click macros, recorded flows (Human ↔ Claude), isolated workspace containers, and developer tools.</p>
+
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">One-Click Browser Macros</div>
+              <div class="hint">Run from Ctrl+K, here, or bind an optional page mouse gesture.</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="openMacrosTomlBtn">Open macros.toml</button>
+          </div>
+          <div class="pill-list" id="macrosList"></div>
+          <div style="border-top:1px solid rgba(255,255,255,0.06); padding-top:12px; margin-top:12px; display:flex; flex-direction:column; gap:8px;">
+            <div class="label" id="macroEditorTitle">New Macro</div>
+            <input type="hidden" id="macroEditId" value="" />
+            <div class="inline-form" style="margin-top:0;">
+              <input type="text" id="macroName" placeholder="Macro name (e.g. Morning Dev)" style="flex:1;" />
+              <input type="text" id="macroGesture" placeholder="Gesture (optional, e.g. Shift+RD)" style="width:200px;" />
+            </div>
+            <input type="text" id="macroDesc" placeholder="Description (optional)" />
+            <div id="macroStepsContainer" style="display:flex; flex-direction:column; gap:6px;"></div>
+            <div class="row" style="padding:0; border:none;">
+              <button class="btn btn-ghost btn-sm" id="addMacroStepBtn">+ Add Step</button>
+              <div style="display:flex; gap:8px;">
+                <button class="btn btn-ghost btn-sm" id="clearMacroEditorBtn">Clear</button>
+                <button class="btn btn-primary btn-sm" id="saveMacroBtn">Save Macro</button>
+              </div>
+            </div>
+            <div class="status-msg" id="macroStatus"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Recorded Flows (Human ↔ Claude)</div>
+              <div class="hint">Record clicks, fills, and selects once, then replay locally or copy as a Claude Code prompt.</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="startRecordingBtn">Record on Active Tab</button>
+          </div>
+          <div class="pill-list" id="recordedFlowsList"></div>
+        </div>
+
+        <div class="card">
+          <div class="label">Workspace Cookie Containers</div>
+          <div class="hint">Enable isolation to give a workspace its own separate logins, cookies, and storage.</div>
+          <div class="pill-list" id="workspacesIsoList"></div>
+        </div>
+
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="label">Auto-Format Raw JSON &amp; Markdown</div>
+              <div class="hint">Renders collapsible Carbon Matte JSON trees and styled Markdown with a Raw toggle.</div>
+            </div>
+            <input type="checkbox" id="autoFormatJsonMd" />
+          </div>
+          <div class="hint" style="margin-top:8px;">Use <span class="mono">Ctrl+K</span> for Viewport presets (iPhone / Pixel / iPad / 1080p / 1440p), Network throttling (Fast 3G / Slow 3G / Offline), and Disable Cache. On <span class="mono">localhost</span> tabs, the Dev pill appears in the address bar.</div>
         </div>
       </section>
 
@@ -664,7 +728,7 @@
         } else if (upd.state === "error") {
           updText.textContent = `Update check error: ${upd.message || "Unknown error"}`;
         } else {
-          updText.textContent = "Checks automatically on startup and every 4 hours.";
+          updText.textContent = "Checks automatically on startup and every 15 minutes.";
         }
 
         const exc = document.getElementById("httpsExceptionsList");
@@ -813,6 +877,104 @@
         document.getElementById("agentAllowEval").checked = s.config.agent_allow_eval !== false;
         document.getElementById("agentAllowFileUrls").checked = !!s.config.agent_allow_file_urls;
         document.getElementById("agentMcpCmd").textContent = s.agentMcpCommand || "";
+
+        // Automation & Dev
+        document.getElementById("autoFormatJsonMd").checked = s.config.auto_format_json_md !== false;
+        const recBtn = document.getElementById("startRecordingBtn");
+        recBtn.textContent = s.isRecording ? "Recording…" : "Record on Active Tab";
+        recBtn.disabled = !!s.isRecording;
+
+        const mList = document.getElementById("macrosList");
+        mList.innerHTML = "";
+        if (!s.macros || !s.macros.length) {
+          mList.innerHTML = `<div class="hint">No macros configured yet.</div>`;
+        } else {
+          s.macros.forEach((m) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const info = document.createElement("div");
+            const lbl = document.createElement("div");
+            lbl.className = "label";
+            lbl.textContent = m.name + (m.gesture ? ` (${m.gesture})` : "");
+            const hint = document.createElement("div");
+            hint.className = "hint";
+            hint.textContent = m.description || `${(m.steps || []).length} step(s)`;
+            info.appendChild(lbl); info.appendChild(hint);
+            const btns = document.createElement("div");
+            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+            const runBtn = document.createElement("button");
+            runBtn.className = "btn btn-primary btn-sm"; runBtn.textContent = "Run";
+            runBtn.addEventListener("click", () => send({ type: "settings_run_macro", macroId: m.id }));
+            const editBtn = document.createElement("button");
+            editBtn.className = "btn btn-ghost btn-sm"; editBtn.textContent = "Edit";
+            editBtn.addEventListener("click", () => loadMacroIntoEditor(m));
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn btn-ghost btn-sm"; delBtn.textContent = "Delete";
+            delBtn.addEventListener("click", () => send({ type: "settings_delete_macro", macroId: m.id }));
+            btns.appendChild(runBtn); btns.appendChild(editBtn); btns.appendChild(delBtn);
+            p.appendChild(info); p.appendChild(btns); mList.appendChild(p);
+          });
+        }
+
+        const fList = document.getElementById("recordedFlowsList");
+        fList.innerHTML = "";
+        if (!s.recordedFlows || !s.recordedFlows.length) {
+          fList.innerHTML = `<div class="hint">No recorded flows yet. Open a webpage tab and click Record (or run Ctrl+K → Record Actions).</div>`;
+        } else {
+          s.recordedFlows.forEach((f) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const info = document.createElement("div");
+            const lbl = document.createElement("div");
+            lbl.className = "label";
+            lbl.textContent = f.name;
+            const hint = document.createElement("div");
+            hint.className = "hint mono";
+            hint.textContent = `${f.stepCount} steps` + (f.startUrl ? ` · ${f.startUrl}` : "");
+            info.appendChild(lbl); info.appendChild(hint);
+            const btns = document.createElement("div");
+            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+            const replayBtn = document.createElement("button");
+            replayBtn.className = "btn btn-primary btn-sm"; replayBtn.textContent = "Replay";
+            replayBtn.addEventListener("click", () => send({ type: "settings_replay_flow", id: f.id }));
+            const claudeBtn = document.createElement("button");
+            claudeBtn.className = "btn btn-ghost btn-sm"; claudeBtn.textContent = "Copy for Claude";
+            claudeBtn.addEventListener("click", () => send({ type: "settings_copy_flow_claude", id: f.id }));
+            const jsonBtn = document.createElement("button");
+            jsonBtn.className = "btn btn-ghost btn-sm"; jsonBtn.textContent = "Copy JSON";
+            jsonBtn.addEventListener("click", () => send({ type: "settings_copy_flow_json", id: f.id }));
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn btn-ghost btn-sm"; delBtn.textContent = "Delete";
+            delBtn.addEventListener("click", () => send({ type: "settings_delete_flow", id: f.id }));
+            btns.appendChild(replayBtn); btns.appendChild(claudeBtn); btns.appendChild(jsonBtn); btns.appendChild(delBtn);
+            p.appendChild(info); p.appendChild(btns); fList.appendChild(p);
+          });
+        }
+
+        const wsList = document.getElementById("workspacesIsoList");
+        wsList.innerHTML = "";
+        (s.workspaces || []).forEach((w) => {
+          const p = document.createElement("div");
+          p.className = "pill";
+          const info = document.createElement("div");
+          const lbl = document.createElement("div");
+          lbl.className = "label";
+          lbl.textContent = w.name;
+          const hint = document.createElement("div");
+          hint.className = "hint mono";
+          hint.textContent = w.isolated ? `Isolated container (ws-${w.id})` : "Shared default profile";
+          info.appendChild(lbl); info.appendChild(hint);
+          const chkWrap = document.createElement("label");
+          chkWrap.style.cssText = "display:flex;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;cursor:pointer;";
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.checked = !!w.isolated;
+          chk.addEventListener("change", () => send({ type: "settings_toggle_workspace_isolated", id: w.id }));
+          const sp = document.createElement("span");
+          sp.textContent = "Isolated";
+          chkWrap.appendChild(chk); chkWrap.appendChild(sp);
+          p.appendChild(info); p.appendChild(chkWrap); wsList.appendChild(p);
+        });
         const connN = s.agentConnectedCount || 0;
         const connEl = document.getElementById("agentConnStatus");
         connEl.textContent = connN > 0
@@ -928,7 +1090,7 @@
       });
 
       document.getElementById("updateFiltersBtn").addEventListener("click", () => {
-        document.getElementById("adblockStatus").textContent = "Downloading EasyList & EasyPrivacy…";
+        document.getElementById("adblockStatus").textContent = "Downloading EasyList, EasyPrivacy & uBlock lists…";
         send({ type: "settings_update_filters" });
       });
 
@@ -982,20 +1144,142 @@
         send({ type: "settings_revoke_all_agent_tabs" });
       });
 
-      if (location.hash === "#agents") {
-        document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.sec === "agents"));
-        document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "sec-agents"));
-        positionNavIndicator(true);
+      const MACRO_STEP_TYPES = [
+        ["switch_workspace", "Switch Workspace", "workspace", "Workspace name"],
+        ["open_url", "Open URL", "url", "https://..."],
+        ["mute_background_tabs", "Mute Background Tabs", null, ""],
+        ["mute_all_tabs", "Mute All Tabs", null, ""],
+        ["unmute_all_tabs", "Unmute All Tabs", null, ""],
+        ["toggle_reader_mode", "Toggle Reader Mode", null, ""],
+        ["pause_agent", "Pause AI Agent", null, ""],
+        ["resume_agent", "Resume AI Agent", null, ""],
+        ["hibernate_idle_tabs", "Hibernate Idle Tabs", null, ""],
+        ["set_viewport", "Set Viewport Preset", "preset", "iphone / pixel / ipad / 1080p / 1440p / reset"],
+        ["set_network", "Set Network Preset", "preset", "fast_3g / slow_3g / offline / online"],
+        ["run_recorded_flow", "Run Recorded Flow", "flow_name", "Saved flow name"],
+      ];
+
+      function addMacroStepRow(step) {
+        const container = document.getElementById("macroStepsContainer");
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;align-items:center;";
+        const sel = document.createElement("select");
+        sel.style.width = "195px";
+        MACRO_STEP_TYPES.forEach(([k, label]) => {
+          const opt = document.createElement("option");
+          opt.value = k; opt.textContent = label;
+          if (step && step.type === k) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        const valInput = document.createElement("input");
+        valInput.type = "text";
+        valInput.style.flex = "1";
+        function syncInput() {
+          const def = MACRO_STEP_TYPES.find((t) => t[0] === sel.value);
+          if (!def || !def[2]) {
+            valInput.style.display = "none";
+            valInput.value = "";
+          } else {
+            valInput.style.display = "";
+            valInput.placeholder = def[3];
+            if (step && step.type === sel.value && step[def[2]] !== undefined) {
+              valInput.value = step[def[2]];
+            }
+          }
+        }
+        sel.addEventListener("change", syncInput);
+        syncInput();
+        const rmBtn = document.createElement("button");
+        rmBtn.className = "btn btn-ghost btn-sm";
+        rmBtn.textContent = "✕";
+        rmBtn.addEventListener("click", () => row.remove());
+        row.appendChild(sel); row.appendChild(valInput); row.appendChild(rmBtn);
+        container.appendChild(row);
+      }
+
+      function clearMacroEditor() {
+        document.getElementById("macroEditorTitle").textContent = "New Macro";
+        document.getElementById("macroEditId").value = "";
+        document.getElementById("macroName").value = "";
+        document.getElementById("macroGesture").value = "";
+        document.getElementById("macroDesc").value = "";
+        document.getElementById("macroStepsContainer").innerHTML = "";
+        setStatus("macroStatus", "");
+      }
+
+      function loadMacroIntoEditor(m) {
+        clearMacroEditor();
+        document.getElementById("macroEditorTitle").textContent = `Edit Macro: ${m.name}`;
+        document.getElementById("macroEditId").value = m.id || "";
+        document.getElementById("macroName").value = m.name || "";
+        document.getElementById("macroGesture").value = m.gesture || "";
+        document.getElementById("macroDesc").value = m.description || "";
+        (m.steps || []).forEach((st) => addMacroStepRow(st));
+        document.getElementById("macroName").focus();
+      }
+
+      document.getElementById("addMacroStepBtn").addEventListener("click", () => addMacroStepRow(null));
+      document.getElementById("clearMacroEditorBtn").addEventListener("click", clearMacroEditor);
+      document.getElementById("openMacrosTomlBtn").addEventListener("click", () => send({ type: "settings_open_macros_toml" }));
+      document.getElementById("startRecordingBtn").addEventListener("click", () => send({ type: "settings_start_recording" }));
+      document.getElementById("autoFormatJsonMd").addEventListener("change", (e) => {
+        send({ type: "settings_set_auto_format", enabled: !!e.target.checked });
+      });
+      document.getElementById("saveMacroBtn").addEventListener("click", () => {
+        const name = document.getElementById("macroName").value.trim();
+        if (!name) {
+          setStatus("macroStatus", "Enter a macro name.");
+          return;
+        }
+        const steps = [];
+        document.querySelectorAll("#macroStepsContainer > div").forEach((row) => {
+          const type = row.querySelector("select").value;
+          const val = row.querySelector("input").value.trim();
+          const def = MACRO_STEP_TYPES.find((t) => t[0] === type);
+          const obj = { type };
+          if (def && def[2]) obj[def[2]] = val;
+          steps.push(obj);
+        });
+        if (!steps.length) {
+          setStatus("macroStatus", "Add at least one step.");
+          return;
+        }
+        send({
+          type: "settings_save_macro",
+          macroData: {
+            id: document.getElementById("macroEditId").value.trim(),
+            name,
+            description: document.getElementById("macroDesc").value.trim(),
+            gesture: document.getElementById("macroGesture").value.trim(),
+            steps,
+          },
+        });
+        clearMacroEditor();
+        setStatus("macroStatus", `Saved "${name}".`);
+      });
+
+      function activateSection(sec, instant) {
+        if (!sec) return;
+        const navBtn = document.querySelector(`.nav-item[data-sec="${sec}"]`);
+        const secEl = document.getElementById(`sec-${sec}`);
+        if (!navBtn || !secEl) return;
+        document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === navBtn));
+        document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s === secEl));
+        positionNavIndicator(!!instant);
+      }
+
+      if (location.hash && location.hash.length > 1) {
+        activateSection(location.hash.slice(1), true);
       }
 
       window.chrome?.webview?.addEventListener("message", (event) => {
         try {
           const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
           if (msg.type === "settings_state") renderAll(msg);
-          else if (msg.type === "open_site_css" && msg.host) {
-            document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.sec === "sites"));
-            document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "sec-sites"));
-            positionNavIndicator(false);
+          else if (msg.type === "open_settings_section" && msg.section) {
+            activateSection(msg.section, false);
+          } else if (msg.type === "open_site_css" && msg.host) {
+            activateSection("sites", false);
             document.getElementById("siteCssHost").value = msg.host;
             document.getElementById("siteCssBody").value = msg.css || "";
             document.getElementById("siteCssBody").focus();

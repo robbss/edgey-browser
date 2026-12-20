@@ -97,37 +97,6 @@
     }
     .private-badge.show { display: inline-flex; }
 
-    .ws-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      height: 22px;
-      max-width: 112px;
-      padding: 0 7px;
-      margin: 0 3px 5px 0;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 3px;
-      background: rgba(255, 255, 255, 0.035);
-      color: #cbd5e1;
-      font-family: inherit;
-      font-size: 11px;
-      font-weight: 500;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
-    }
-    .ws-pill:hover {
-      background: rgba(255, 255, 255, 0.085);
-      border-color: rgba(203, 213, 225, 0.25);
-      color: #f8fafc;
-    }
-    .ws-pill:active { transform: scale(0.95); }
-    .ws-pill-label {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
     .tab {
       position: relative;
       display: flex;
@@ -465,6 +434,9 @@
 
     /* Transient 1.5s whisper toast inside omnibox (e.g. Ctrl+D Bookmarked) */
     .omni-toast {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       opacity: 0;
       transform: translateX(6px) scale(0.96);
       font-size: 11px;
@@ -486,7 +458,28 @@
     .omni-toast.show {
       opacity: 1;
       transform: none;
-      max-width: 320px;
+      max-width: 360px;
+    }
+    .omni-toast.has-action {
+      pointer-events: auto;
+      padding-right: 4px;
+    }
+    .omni-toast-btn {
+      border: 1px solid rgba(16, 185, 129, 0.55);
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      border-radius: 3px;
+      padding: 0 6px;
+      height: 17px;
+      font-family: inherit;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .omni-toast-btn:hover {
+      background: rgba(16, 185, 129, 0.34);
+      color: #ecfdf5;
     }
 
     /* Adblock Shield Button (ONLY item on toolbar right) */
@@ -650,6 +643,173 @@
       background: #fcd34d;
       animation: none;
     }
+
+    .rec-pill {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 9px;
+      margin-right: 6px;
+      border-radius: 999px;
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      -webkit-app-region: no-drag;
+    }
+    .rec-pill.show { display: inline-flex; }
+    .rec-pill:hover { background: rgba(239, 68, 68, 0.24); }
+    .rec-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #ef4444;
+      box-shadow: 0 0 6px rgba(239, 68, 68, 0.8);
+      animation: recPulse 1.1s ease-in-out infinite;
+    }
+    @keyframes recPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .dev-hud-btn {
+      display: none;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: rgba(255, 255, 255, 0.04);
+      color: #94a3b8;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .dev-hud-btn.show { display: inline-flex; }
+    .dev-hud-btn:hover { background: rgba(255, 255, 255, 0.1); color: #e2e8f0; }
+    .dev-hud-btn.active {
+      border-color: rgba(251, 191, 36, 0.48);
+      background: rgba(251, 191, 36, 0.13);
+      color: #fcd34d;
+    }
+
+    .dev-studio-bar {
+      display: none;
+      height: 42px;
+      padding: 0 12px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: linear-gradient(180deg, #10131c 0%, #0b0e15 100%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      position: relative;
+      overflow: hidden;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .dev-studio-bar::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, #10b981, #38bdf8, #818cf8, #10b981);
+      background-size: 220% 100%;
+      animation: studioShimmer 6s linear infinite;
+    }
+    @keyframes studioShimmer {
+      0% { background-position: 0% 50%; }
+      100% { background-position: 220% 50%; }
+    }
+    .dev-studio-bar.show { display: flex; }
+    .ds-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .ds-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      background: #141824;
+      color: #94a3b8;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease, box-shadow 120ms ease, transform 120ms ease;
+    }
+    .ds-btn:hover:not(:disabled) {
+      background: #1d2334;
+      color: #f1f5f9;
+      border-color: rgba(255, 255, 255, 0.2);
+      transform: translateY(-0.5px);
+    }
+    .ds-btn:active:not(:disabled) { transform: scale(0.95); }
+    .ds-btn:disabled { opacity: 0.35; cursor: default; }
+    .ds-btn.active {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #6ee7b7;
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.2);
+    }
+    .ds-btn.active-sky {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #7dd3fc;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.2);
+    }
+    .ds-btn.active-indigo {
+      background: rgba(129, 140, 248, 0.16);
+      border-color: rgba(129, 140, 248, 0.55);
+      color: #c7d2fe;
+      box-shadow: 0 0 12px rgba(129, 140, 248, 0.2);
+    }
+    .ds-btn.active-amber {
+      background: rgba(251, 191, 36, 0.15);
+      border-color: rgba(251, 191, 36, 0.5);
+      color: #fcd34d;
+    }
+    .ds-btn.exit:hover {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+    }
+    .ds-dims {
+      display: inline-flex;
+      align-items: center;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      background: #0e1119;
+      color: #e2e8f0;
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+    }
+    .ds-sep {
+      width: 1px;
+      height: 16px;
+      background: rgba(255, 255, 255, 0.09);
+      margin: 0 2px;
+    }
     .tab-agent-dot {
       width: 5px;
       height: 5px;
@@ -707,12 +867,6 @@
           <path d="M19.5 4.5L21.5 12.5L15 20.5L17.5 16.5L18.2 12.5L17 8.5L19.5 4.5Z" fill="currentColor" opacity="0.45"/>
         </svg>
       </button>
-      <button class="ws-pill" id="wsPillBtn" title="Workspaces (Ctrl+Alt+1..9)">
-        <span class="ws-pill-label" id="wsPillLabel">Main</span>
-        <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-          <polyline points="2.5 4.5 6 8 9.5 4.5"></polyline>
-        </svg>
-      </button>
       <span class="private-badge" id="privateBadge">Private</span>
       <div class="tabs-scroll" id="tabsScroll"></div>
       <button class="chrome-btn new-tab-btn" id="newTabBtn" title="New Tab (Ctrl+T / Gesture: D)">
@@ -723,6 +877,11 @@
       </button>
       <div class="drag-spacer" id="dragSpacer"></div>
     </div>
+
+    <button class="rec-pill" id="recPillBtn" title="Stop recording and save flow">
+      <span class="rec-dot"></span>
+      <span id="recPillText">Rec</span>
+    </button>
 
     <button class="agent-pill" id="agentPillBtn" title="AI Agent controls">
       <span class="agent-dot"></span>
@@ -790,6 +949,10 @@
       <span class="omni-toast" id="omniToast"></span>
     </div>
 
+    <button class="dev-hud-btn" id="devHudBtn" title="Viewport, Network Throttling &amp; Cache">
+      <span id="devHudText">Dev</span>
+    </button>
+
     <button class="shield-btn" id="shieldBtn" title="Ad Blocker">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
@@ -798,6 +961,41 @@
     </button>
 
     <div class="progress-bar" id="progressBar"></div>
+  </div>
+
+  <div class="dev-studio-bar" id="devStudioBar">
+    <div class="ds-group">
+      <button class="ds-btn" data-ds-vp="iphone" title="iPhone 15 Pro (393×852)">iPhone 15</button>
+      <button class="ds-btn" data-ds-vp="pixel" title="Pixel 8 (412×915)">Pixel 8</button>
+      <button class="ds-btn" data-ds-vp="ipad" title="iPad Air (820×1180)">iPad Air</button>
+      <button class="ds-btn" data-ds-vp="1080p" title="Desktop 1080p (1920×1080)">1080p</button>
+      <button class="ds-btn" data-ds-vp="1440p" title="Desktop 1440p (2560×1440)">1440p</button>
+    </div>
+
+    <div class="ds-group">
+      <button class="ds-btn" id="dsRotateBtn" title="Rotate Portrait / Landscape">
+        <svg id="dsRotateSvg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+          <polyline points="21 3 21 9 15 9"></polyline>
+        </svg>
+      </button>
+      <span class="ds-dims" id="dsDimsText">393 × 852 · 3x</span>
+      <button class="ds-btn" id="dsScaleBtn" title="Cycle viewport zoom scale">Fit</button>
+      <button class="ds-btn" id="dsFrameBtn" title="Toggle hardware device frame bezel">Frame</button>
+    </div>
+
+    <div class="ds-group">
+      <button class="ds-btn" id="dsNetBtn" title="Cycle network throttling">Online</button>
+      <button class="ds-btn" id="dsCacheBtn" title="Disable HTTP cache for this tab">No Cache</button>
+      <span class="ds-sep"></span>
+      <button class="ds-btn" id="dsShotBtn" title="Copy viewport screenshot to clipboard">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+          <circle cx="12" cy="13" r="4"></circle>
+        </svg>
+      </button>
+      <button class="ds-btn exit" id="dsExitBtn" title="Exit Device Studio">✕</button>
+    </div>
   </div>
 
   <script>
@@ -810,6 +1008,19 @@
       };
       let isOmniboxFocused = false;
       let lastLoading = false;
+      let hoverPreviewTimer = null;
+      let previewVisible = false;
+
+      function cancelAndHideTabPreview() {
+        if (hoverPreviewTimer) {
+          clearTimeout(hoverPreviewTimer);
+          hoverPreviewTimer = null;
+        }
+        if (previewVisible) {
+          previewVisible = false;
+          send({ type: "tab_hover_hide" });
+        }
+      }
 
       function send(msg) {
         try {
@@ -889,7 +1100,28 @@
         el.dataset.tabId = String(tabId);
         el.draggable = true;
 
+        el.addEventListener("mouseenter", () => {
+          if (draggingTabId || isOmniboxFocused) return;
+          if (hoverPreviewTimer) {
+            clearTimeout(hoverPreviewTimer);
+            hoverPreviewTimer = null;
+          }
+          const delay = previewVisible ? 0 : 220;
+          hoverPreviewTimer = setTimeout(() => {
+            hoverPreviewTimer = null;
+            if (draggingTabId || isOmniboxFocused) return;
+            const r = el.getBoundingClientRect();
+            previewVisible = true;
+            send({
+              type: "tab_hover_preview",
+              tabId: Number(el.dataset.tabId),
+              left: r.left,
+              width: r.width,
+            });
+          }, delay);
+        });
         el.addEventListener("mousedown", (e) => {
+          cancelAndHideTabPreview();
           const id = Number(el.dataset.tabId);
           const cur = currentState.tabs.find((t) => t.id === id);
           if (e.button === 1 && cur && !cur.pinned) {
@@ -900,6 +1132,7 @@
           }
         });
         el.addEventListener("contextmenu", (e) => {
+          cancelAndHideTabPreview();
           e.preventDefault();
           send({
             type: "open_tab_menu",
@@ -909,6 +1142,7 @@
           });
         });
         el.addEventListener("dragstart", (e) => {
+          cancelAndHideTabPreview();
           draggingTabId = Number(el.dataset.tabId);
           if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
         });
@@ -946,9 +1180,7 @@
         el.classList.toggle("active", isActive);
         el.classList.toggle("sleeping", isSleeping);
         el.classList.toggle("pinned", isPinned);
-        el.title = isSleeping
-          ? `${tab.title || tab.url || "Tab"} (Sleeping — click to wake)`
-          : (tab.title || tab.url || "New Tab");
+        el.removeAttribute("title");
 
         const favKey = isSleeping ? "SLEEP" : (tab.faviconUri || `LETTER:${faviconLetter(tab)}`);
         if (el.dataset.favKey !== favKey) {
@@ -1038,10 +1270,6 @@
         applyMotionMode(state.motionMode || "full");
         const active = state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0];
         $("privateBadge").classList.toggle("show", !!state.isPrivate);
-        if (Array.isArray(state.workspaces)) {
-          const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId) || state.workspaces[0];
-          if (activeWs) $("wsPillLabel").textContent = activeWs.name;
-        }
 
         // Keyed tab reconciliation + open/close + FLIP reorder/pin glide
         const scroll = $("tabsScroll");
@@ -1208,6 +1436,51 @@
           }
         }
 
+        // Macro Recorder pill
+        const recBtn = $("recPillBtn");
+        if (typeof state.recordingSteps === "number") {
+          $("recPillText").textContent = `Rec (${state.recordingSteps})`;
+          recBtn.classList.add("show");
+        } else {
+          recBtn.classList.remove("show");
+        }
+
+        // Zero-DevTools Viewport & Network HUD pill
+        const devBtn = $("devHudBtn");
+        if (state.showDevHud) {
+          const hasOverride = !!state.devHudLabel;
+          $("devHudText").textContent = hasOverride ? state.devHudLabel : "Dev";
+          devBtn.classList.toggle("active", hasOverride);
+          devBtn.classList.add("show");
+        } else {
+          devBtn.classList.remove("show", "active");
+        }
+
+        // Device Studio Toolbar
+        const studioBar = $("devStudioBar");
+        const ds = state.devStudio;
+        if (ds) {
+          studioBar.classList.add("show");
+          studioBar.querySelectorAll("[data-ds-vp]").forEach((btn) => {
+            const k = btn.dataset.dsVp;
+            const isSel = k === ds.viewportKey;
+            btn.classList.toggle("active", isSel && (k === "iphone" || k === "pixel"));
+            btn.classList.toggle("active-sky", isSel && k === "ipad");
+            btn.classList.toggle("active-indigo", isSel && (k === "1080p" || k === "1440p"));
+          });
+          $("dsDimsText").textContent = `${ds.logicalW} × ${ds.logicalH} · ${ds.dpr}x`;
+          $("dsRotateBtn").disabled = !ds.canRotate;
+          $("dsRotateBtn").classList.toggle("active", !!ds.rotated);
+          $("dsScaleBtn").textContent =
+            ds.scaleModeLabel === "Fit" ? `Fit ${ds.renderScalePct}%` : ds.scaleModeLabel;
+          $("dsFrameBtn").classList.toggle("active", !!ds.showFrame);
+          $("dsNetBtn").textContent = ds.networkLabel || "Online";
+          $("dsNetBtn").classList.toggle("active-amber", !!ds.networkActive);
+          $("dsCacheBtn").classList.toggle("active-amber", !!ds.disableCache);
+        } else {
+          studioBar.classList.remove("show");
+        }
+
         // AI Agent pill (hidden when idle and no tabs are shared)
         const agBtn = $("agentPillBtn");
         const agConnected = state.agentConnected || 0;
@@ -1261,15 +1534,38 @@
       }
 
       let toastTimer = null;
-      function showToast(text) {
+      function showToast(text, actionLabel, actionId) {
         const el = $("omniToast");
-        el.textContent = text;
+        el.innerHTML = "";
+        const txt = document.createElement("span");
+        txt.textContent = text;
+        el.appendChild(txt);
+        if (actionLabel && actionId) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "omni-toast-btn";
+          btn.textContent = actionLabel;
+          btn.addEventListener("mousedown", (e) => e.stopPropagation());
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            send({ type: "toast_action", action: actionId });
+            el.classList.remove("show", "has-action");
+            if (toastTimer) {
+              clearTimeout(toastTimer);
+              toastTimer = null;
+            }
+          });
+          el.appendChild(btn);
+          el.classList.add("has-action");
+        } else {
+          el.classList.remove("has-action");
+        }
         el.classList.add("show");
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => {
-          el.classList.remove("show");
+          el.classList.remove("show", "has-action");
           toastTimer = null;
-        }, 2600);
+        }, actionLabel ? 4500 : 2600);
       }
 
       function focusOmnibox(preserveIfFocused = false) {
@@ -1303,6 +1599,8 @@
       }
 
       // Wire events
+      $("tabsScroll").addEventListener("mouseleave", cancelAndHideTabPreview);
+      document.querySelector(".tab-strip").addEventListener("mouseleave", cancelAndHideTabPreview);
       $("brandMenuBtn").addEventListener("click", () => {
         const r = $("brandMenuBtn").getBoundingClientRect();
         send({ type: "open_brand_menu", x: r.left, y: r.bottom + 4 });
@@ -1331,12 +1629,28 @@
         e.preventDefault();
         send({ type: "start_element_zapper" });
       });
-      $("wsPillBtn").addEventListener("click", () => {
-        const r = $("wsPillBtn").getBoundingClientRect();
-        send({ type: "open_workspace_menu", x: r.left, y: r.bottom + 3 });
-      });
       $("updatePillBtn").addEventListener("click", () => send({ type: "apply_update_restart" }));
       $("dlPillBtn").addEventListener("click", () => send({ type: "open_downloads" }));
+      $("recPillBtn").addEventListener("click", () => send({ type: "stop_recording" }));
+      $("devHudBtn").addEventListener("click", () => {
+        const r = $("devHudBtn").getBoundingClientRect();
+        send({ type: "open_dev_hud_menu", x: r.left, y: r.bottom + 4 });
+      });
+      $("devStudioBar").querySelectorAll("[data-ds-vp]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          send({ type: "dev_set_viewport", preset: btn.dataset.dsVp });
+        });
+      });
+      $("dsRotateBtn").addEventListener("click", () => {
+        pulseClass($("dsRotateSvg"), "spin-once");
+        send({ type: "dev_rotate_viewport" });
+      });
+      $("dsScaleBtn").addEventListener("click", () => send({ type: "dev_cycle_scale" }));
+      $("dsFrameBtn").addEventListener("click", () => send({ type: "dev_toggle_frame" }));
+      $("dsNetBtn").addEventListener("click", () => send({ type: "dev_cycle_network" }));
+      $("dsCacheBtn").addEventListener("click", () => send({ type: "dev_toggle_cache" }));
+      $("dsShotBtn").addEventListener("click", () => send({ type: "dev_screenshot" }));
+      $("dsExitBtn").addEventListener("click", () => send({ type: "dev_exit_viewport" }));
       $("agentPillBtn").addEventListener("click", () => {
         const r = $("agentPillBtn").getBoundingClientRect();
         send({ type: "agent_pill_menu", x: r.left, y: r.bottom + 3 });
@@ -1427,7 +1741,7 @@
               input.setSelectionRange(msg.typed.length, msg.full.length);
             }
           } else if (msg.type === "toast" && msg.text) {
-            showToast(msg.text);
+            showToast(msg.text, msg.actionLabel, msg.actionId);
           }
         } catch (_) {}
       });

@@ -13,8 +13,8 @@ use crate::omnibox::{
 };
 use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
 use crate::storage::{
-    derive_badge, BookmarkEntry, HistoryEntry, SearchKeyword, SitePref, SpeedDialTile, Storage,
-    TabGroup, WindowPlacement, WorkspaceEntry,
+    derive_badge, BookmarkEntry, HistoryEntry, RecordedFlow, SearchKeyword, SitePref,
+    SpeedDialTile, Storage, TabGroup, WindowPlacement, WorkspaceEntry,
 };
 use crate::vault::{
     generate_password, normalize_origin, origins_match_site, request_windows_hello_async,
@@ -53,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_DISPATCH: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const CHROME_HEIGHT_DIP: f32 = 70.0;
+pub const CHROME_STUDIO_HEIGHT_DIP: f32 = 112.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabSleepState {
@@ -80,8 +81,10 @@ pub enum OverlayMode {
     Find,
     Autofill,
     Menu,
+    BrandMenu,
     Prompt,
     QrCode,
+    TabPreview,
 }
 
 #[derive(Debug, Clone)]
@@ -147,7 +150,6 @@ pub enum OverlayAction {
     OpenHistory,
     OpenBookmarks,
     OpenPasswords,
-    OpenPalette,
     TogglePinActive,
     OpenSettings,
     OpenFind,
@@ -209,6 +211,25 @@ pub enum OverlayAction {
     RevokeAllAgentTabs,
     CheckForUpdates,
     OpenAgentSettings,
+    // #12 Workspace Isolation
+    ToggleWorkspaceIsolation(i64),
+    // #11 Zero-DevTools Viewport & Network HUD
+    SetTabViewport(Option<crate::devtools::ViewportPreset>),
+    SetTabNetwork(Option<crate::devtools::NetworkPreset>),
+    ToggleTabViewportRotate,
+    CycleTabViewportScale,
+    ToggleTabViewportFrame,
+    ToggleTabDisableCache,
+    ResetTabDevOverrides,
+    // #10 Teach-by-Example Macro Recorder
+    StartRecording,
+    StopRecordingAndPrompt,
+    ReplayRecordedFlow(i64),
+    CopyRecordedFlowForClaude(i64),
+    // #6 One-Click Browser Macros
+    RunMacro(String),
+    OpenMacrosToml,
+    AllowLastBlockedPopup,
 }
 
 #[derive(Debug, Clone)]
@@ -630,6 +651,65 @@ pub enum AppEvent {
         ended: bool,
     },
     SessionCookiesDirty,
+    TabHoverPreview {
+        tab_id: u64,
+        x: f32,
+        width: f32,
+    },
+    TabHoverHide,
+    TabPreviewCaptured {
+        tab_id: u64,
+        data_url: String,
+    },
+    // #12 Workspace Isolation
+    ToggleWorkspaceIsolation(i64),
+    // Anti-Popunder Defense
+    PopupBlocked {
+        tab_id: u64,
+        url: String,
+    },
+    AllowLastBlockedPopup,
+    // #11 Zero-DevTools Viewport & Network HUD
+    OpenDevHudMenu {
+        x: f32,
+        y: f32,
+    },
+    SetTabViewport(Option<crate::devtools::ViewportPreset>),
+    SetTabNetwork(Option<crate::devtools::NetworkPreset>),
+    ToggleTabViewportRotate,
+    CycleTabViewportScale,
+    ToggleTabViewportFrame,
+    CycleTabNetworkPreset,
+    ToggleTabDisableCache,
+    ResetTabDevOverrides,
+    SettingsSetAutoFormat(bool),
+    // #10 Teach-by-Example Macro Recorder
+    StartRecording,
+    StopRecordingAndPrompt,
+    CancelRecording,
+    RecorderStepReceived {
+        tab_id: u64,
+        step: crate::macros::RecordedStep,
+    },
+    ReplayRecordedFlow(i64),
+    CopyRecordedFlowForClaude(i64),
+    CopyRecordedFlowJson(i64),
+    DeleteRecordedFlow(i64),
+    // #6 One-Click Browser Macros
+    RunMacro(String),
+    SaveMacro(crate::macros::BrowserMacro),
+    DeleteMacro(String),
+    OpenMacrosToml,
+    BrandMenuAction {
+        action: String,
+        workspace_id: Option<i64>,
+    },
+}
+
+pub struct RecordingSession {
+    pub tab_id: u64,
+    pub start_url: String,
+    pub steps: Vec<crate::macros::RecordedStep>,
 }
 
 pub struct Tab {
@@ -665,6 +745,13 @@ pub struct Tab {
     pub agent_network_requests: VecDeque<crate::agent::AgentNetworkEntry>,
     pub agent_inflight_requests: usize,
     pub agent_last_network_activity: Instant,
+    pub preview_data_url: Option<String>,
+    pub preview_captured_at: Option<Instant>,
+    pub profile_name: Option<String>,
+    pub dev_state: crate::devtools::TabDevState,
+    pub last_applied_cdp_scale: f64,
+    pub last_blocked_popup: Option<String>,
+    pub last_popup_toast_at: Option<Instant>,
 }
 
 #[derive(Serialize)]
@@ -695,6 +782,25 @@ struct WorkspaceSnapshot {
     id: i64,
     name: String,
     tab_count: usize,
+    isolated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevStudioSnapshot {
+    viewport_key: String,
+    model_name: String,
+    logical_w: u32,
+    logical_h: u32,
+    dpr: f64,
+    rotated: bool,
+    can_rotate: bool,
+    show_frame: bool,
+    scale_mode_label: String,
+    render_scale_pct: u32,
+    network_label: String,
+    network_active: bool,
+    disable_cache: bool,
 }
 
 #[derive(Serialize)]
@@ -716,6 +822,10 @@ struct ChromeStateSnapshot {
     agent_paused: bool,
     agent_status: String,
     agent_tab_count: usize,
+    dev_hud_label: Option<String>,
+    show_dev_hud: bool,
+    dev_studio: Option<DevStudioSnapshot>,
+    recording_steps: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -785,6 +895,10 @@ struct SettingsStateSnapshot {
     agent_paused: bool,
     agent_mcp_command: String,
     agent_tabs: Vec<AgentTabDto>,
+    macros: Vec<crate::macros::BrowserMacro>,
+    recorded_flows: Vec<RecordedFlow>,
+    workspaces: Vec<WorkspaceEntry>,
+    is_recording: bool,
 }
 
 #[derive(Serialize)]
@@ -837,10 +951,15 @@ struct SpeedDialPayload {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ToastPayload {
     #[serde(rename = "type")]
     msg_type: &'static str,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -876,6 +995,8 @@ struct RawChromeMessage {
     screen_x: Option<i32>,
     #[serde(rename = "screenY")]
     screen_y: Option<i32>,
+    preset: Option<String>,
+    action: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -889,6 +1010,8 @@ struct RawOverlayMessage {
     new_tab: Option<bool>,
     action: Option<String>,
     value: Option<String>,
+    #[serde(rename = "workspaceId")]
+    workspace_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -984,6 +1107,13 @@ struct RawContentMessage {
     new_tab: Option<bool>,
     passphrase: Option<bool>,
     origin: Option<String>,
+    // Macros, Recorder & DevTools messages
+    #[serde(rename = "macroData")]
+    macro_data: Option<crate::macros::BrowserMacro>,
+    #[serde(rename = "macroId")]
+    macro_id: Option<String>,
+    step: Option<crate::macros::RecordedStep>,
+    enabled: Option<bool>,
 }
 
 pub struct AppState {
@@ -1006,8 +1136,11 @@ pub struct AppState {
     pub overlay_selected: usize,
     pub overlay_query: String,
     pub overlay_allow_autocomplete: bool,
+    pub preview_tab_id: Option<u64>,
+    pub preview_anchor_dip: Option<(f32, f32)>,
     pub pending_save_login: Option<PendingLogin>,
     pub pending_settings_css_host: Option<String>,
+    pub pending_settings_section: Option<String>,
     pub omnibox_rect_dip: Option<(f32, f32, f32)>,
     pub tabs: Vec<Tab>,
     pub active_tab_id: u64,
@@ -1034,6 +1167,10 @@ pub struct AppState {
     pub vault: VaultService,
     pub search_keywords: Vec<SearchKeyword>,
     pub gestures: GestureConfig,
+    pub macros: crate::macros::MacroConfig,
+    pub macros_path: PathBuf,
+    pub recording: Option<RecordingSession>,
+    pub pending_recorded_flow: Option<(String, Vec<crate::macros::RecordedStep>)>,
     pub adblock: Arc<AdblockService>,
     pub pending_events: VecDeque<AppEvent>,
     pub agent_connected_count: usize,
@@ -1302,6 +1439,7 @@ fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
                 OverlayMode::Palette
                     | OverlayMode::Find
                     | OverlayMode::Menu
+                    | OverlayMode::BrandMenu
                     | OverlayMode::Prompt
                     | OverlayMode::QrCode
             )
@@ -1322,67 +1460,133 @@ pub fn hide_overlay_without_focus(state_rc: &Rc<RefCell<AppState>>) {
     hide_overlay_inner(state_rc, false);
 }
 
-pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
-    let Ok(st) = state_rc.try_borrow() else {
-        return;
-    };
-    let mut rc = RECT::default();
-    unsafe {
-        if GetClientRect(st.hwnd, &mut rc).is_err() {
-            return;
-        }
+pub fn effective_chrome_height_dip(st: &AppState) -> f32 {
+    if st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id) {
+        return 0.0;
     }
-    let width = (rc.right - rc.left).max(1);
-    let height = (rc.bottom - rc.top).max(1);
+    let has_viewport = st
+        .tabs
+        .iter()
+        .find(|t| t.id == st.active_tab_id)
+        .is_some_and(|t| t.dev_state.viewport.is_some());
+    if has_viewport {
+        CHROME_STUDIO_HEIGHT_DIP
+    } else {
+        CHROME_HEIGHT_DIP
+    }
+}
+
+pub fn active_device_stage_layout(
+    st: &AppState,
+    client_w: i32,
+    client_h: i32,
+) -> Option<crate::devtools::DeviceStageLayout> {
+    if st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id) {
+        return None;
+    }
+    let tab = st.tabs.iter().find(|t| t.id == st.active_tab_id)?;
     let scale = (st.dpi.max(96) as f32) / 96.0;
-    let is_fs = st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id);
-    let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
-    let chrome_h = if is_fs { 0 } else { chrome_px.min(height) };
+    let chrome_h = (effective_chrome_height_dip(st) * scale).round() as i32;
+    crate::devtools::compute_device_stage_layout(
+        (0, chrome_h.min(client_h), client_w, client_h),
+        scale,
+        &tab.dev_state,
+    )
+}
 
-    if let Some(ref chrome) = st.chrome_controller {
-        if is_fs {
-            set_controller_visible(chrome, false);
-        } else {
-            set_controller_bounds(
-                chrome,
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: chrome_h,
-                },
-            );
-            set_controller_visible(chrome, st.chrome_ui_loaded);
+pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
+    let (hwnd_to_repaint, cdp_sync) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(st.hwnd, &mut rc).is_err() {
+                return;
+            }
         }
-    }
+        let width = (rc.right - rc.left).max(1);
+        let height = (rc.bottom - rc.top).max(1);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let is_fs = st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id);
+        let chrome_px = (effective_chrome_height_dip(&st) * scale).round() as i32;
+        let chrome_h = if is_fs { 0 } else { chrome_px.min(height) };
 
-    let content_rect = RECT {
-        left: 0,
-        top: chrome_h,
-        right: width,
-        bottom: height,
-    };
-
-    for tab in &st.tabs {
-        if let Some(ref ctrl) = tab.controller {
-            if tab.id == st.active_tab_id {
-                set_controller_bounds(ctrl, content_rect);
-                set_controller_visible(ctrl, !tab.awaiting_first_load);
-            } else if tab.agent_accessible {
-                let (vw, vh) = tab.agent_viewport;
+        if let Some(ref chrome) = st.chrome_controller {
+            if is_fs {
+                set_controller_visible(chrome, false);
+            } else {
                 set_controller_bounds(
-                    ctrl,
+                    chrome,
                     RECT {
                         left: 0,
                         top: 0,
-                        right: vw.max(320),
-                        bottom: vh.max(240),
+                        right: width,
+                        bottom: chrome_h,
                     },
                 );
-                set_controller_visible(ctrl, false);
-            } else {
-                set_controller_visible(ctrl, false);
+                set_controller_visible(chrome, st.chrome_ui_loaded);
             }
+        }
+
+        let stage_layout = active_device_stage_layout(&st, width, height);
+        let content_rect = if let Some(layout) = stage_layout {
+            RECT {
+                left: layout.viewport_px.0,
+                top: layout.viewport_px.1,
+                right: layout.viewport_px.2,
+                bottom: layout.viewport_px.3,
+            }
+        } else {
+            RECT {
+                left: 0,
+                top: chrome_h,
+                right: width,
+                bottom: height,
+            }
+        };
+
+        let active_id = st.active_tab_id;
+        let mut cdp_sync = None;
+        for tab in &mut st.tabs {
+            if let Some(ref ctrl) = tab.controller {
+                if tab.id == active_id {
+                    set_controller_bounds(ctrl, content_rect);
+                    set_controller_visible(ctrl, !tab.awaiting_first_load);
+                    if let Some(layout) = stage_layout {
+                        if let Some(wv) = tab.webview.clone() {
+                            if (tab.last_applied_cdp_scale - layout.render_scale).abs() > 0.005 {
+                                tab.last_applied_cdp_scale = layout.render_scale;
+                                cdp_sync = Some((wv, tab.dev_state.clone(), layout.render_scale));
+                            }
+                        }
+                    }
+                } else if tab.agent_accessible {
+                    let (vw, vh) = tab.agent_viewport;
+                    set_controller_bounds(
+                        ctrl,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: vw.max(320),
+                            bottom: vh.max(240),
+                        },
+                    );
+                    set_controller_visible(ctrl, false);
+                } else {
+                    set_controller_visible(ctrl, false);
+                }
+            }
+        }
+        (Some(st.hwnd), cdp_sync)
+    };
+
+    if let Some((wv, dev, render_scale)) = cdp_sync {
+        apply_tab_dev_overrides(&wv, &dev, render_scale);
+    }
+    if let Some(hwnd) = hwnd_to_repaint {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
     }
 }
@@ -1434,6 +1638,7 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                 id: w.id,
                 name: w.name.clone(),
                 tab_count: st.tabs.iter().filter(|t| t.workspace_id == w.id).count(),
+                isolated: w.isolated,
             })
             .collect();
 
@@ -1475,6 +1680,45 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
                     })
             });
 
+        let (dev_hud_label, show_dev_hud, dev_studio) = {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(st.hwnd, &mut rc);
+            }
+            let cw = (rc.right - rc.left).max(1);
+            let ch = (rc.bottom - rc.top).max(1);
+            let stage_layout = active_device_stage_layout(&st, cw, ch);
+            st.tabs
+                .iter()
+                .find(|t| t.id == st.active_tab_id)
+                .map(|t| {
+                    let badge = t.dev_state.badge_text();
+                    let show = badge.is_some() || crate::devtools::is_localhost_url(&t.url);
+                    let studio = stage_layout.map(|l| DevStudioSnapshot {
+                        viewport_key: l.preset.key().to_string(),
+                        model_name: l.preset.model_name().to_string(),
+                        logical_w: l.logical_w,
+                        logical_h: l.logical_h,
+                        dpr: l.dpr,
+                        rotated: l.rotated,
+                        can_rotate: l.frame_kind != crate::devtools::DeviceFrameKind::Monitor,
+                        show_frame: l.show_frame,
+                        scale_mode_label: t.dev_state.viewport_scale_mode.label(),
+                        render_scale_pct: (l.render_scale * 100.0).round() as u32,
+                        network_label: t
+                            .dev_state
+                            .network
+                            .map(|n| n.short_label().to_string())
+                            .unwrap_or_else(|| "Online".to_string()),
+                        network_active: t.dev_state.network.is_some(),
+                        disable_cache: t.dev_state.disable_cache,
+                    });
+                    (badge, show, studio)
+                })
+                .unwrap_or((None, false, None))
+        };
+        let recording_steps = st.recording.as_ref().map(|r| r.steps.len());
+
         let snap = ChromeStateSnapshot {
             msg_type: "state",
             tabs,
@@ -1491,6 +1735,10 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
             agent_paused: st.agent_paused,
             agent_status: st.agent_status_text.clone(),
             agent_tab_count: st.tabs.iter().filter(|t| t.agent_accessible).count(),
+            dev_hud_label,
+            show_dev_hud,
+            dev_studio,
+            recording_steps,
         };
         let json = serde_json::to_string(&snap).unwrap_or_default();
         (chrome_wv.clone(), json)
@@ -1624,30 +1872,109 @@ fn open_or_focus_internal_tab(state_rc: &Rc<RefCell<AppState>>, url: &str) {
     }
 }
 
+fn build_brand_menu_payload(
+    st: &AppState,
+    animate_open: bool,
+    show_workspaces: bool,
+) -> String {
+    let workspaces: Vec<serde_json::Value> = st
+        .workspaces
+        .iter()
+        .map(|w| {
+            let tab_count = st.tabs.iter().filter(|t| t.workspace_id == w.id).count();
+            serde_json::json!({
+                "id": w.id,
+                "name": w.name,
+                "isolated": w.isolated,
+                "tabCount": tab_count,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "type": "overlay_state",
+        "mode": "brand_menu",
+        "animateOpen": animate_open,
+        "motionMode": st.config.motion_mode.as_str(),
+        "brand": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "isPrivate": st.is_private,
+            "activeWorkspaceId": st.active_workspace_id,
+            "showWorkspaces": show_workspaces,
+            "workspaces": workspaces,
+        }
+    })
+    .to_string()
+}
+
+fn push_brand_menu_refresh(state_rc: &Rc<RefCell<AppState>>, show_workspaces: bool) {
+    let target = {
+        let st = state_rc.borrow();
+        if st.overlay_mode != OverlayMode::BrandMenu {
+            return;
+        }
+        st.overlay_webview
+            .clone()
+            .map(|wv| (wv, build_brand_menu_payload(&st, false, show_workspaces)))
+    };
+    if let Some((wv, payload)) = target {
+        post_json_to_webview(&wv, &payload);
+    }
+}
+
 fn show_brand_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
-    let dtos = vec![
-        OverlayItemDto { kind: "Ctrl+H", title: "History".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+Shift+O", title: "Bookmarks".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+J", title: "Downloads".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "", title: "Passwords".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+,", title: "Settings".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+T", title: "New Tab".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+N", title: "New Window".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+Shift+N", title: "New Private Window".to_string(), sub: String::new() },
-        OverlayItemDto { kind: "Ctrl+K", title: "Command Palette".to_string(), sub: String::new() },
-    ];
-    let actions = vec![
-        OverlayAction::OpenHistory,
-        OverlayAction::OpenBookmarks,
-        OverlayAction::OpenDownloadsPanel,
-        OverlayAction::OpenPasswords,
-        OverlayAction::OpenSettings,
-        OverlayAction::NewTab,
-        OverlayAction::NewWindow,
-        OverlayAction::NewPrivateWindow,
-        OverlayAction::OpenPalette,
-    ];
-    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+    if state_rc.borrow().overlay_mode == OverlayMode::BrandMenu {
+        hide_overlay_if_open(state_rc);
+        return;
+    }
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        st.workspaces = st.storage.list_workspaces();
+        st.overlay_mode = OverlayMode::BrandMenu;
+        st.overlay_opened_at = Instant::now();
+        st.overlay_items.clear();
+        st.overlay_selected = 0;
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let client_h = (rc.bottom - rc.top).max(300);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (296.0 * scale).round() as i32;
+        let h_px = (364.0 * scale).round() as i32;
+        let x_local = (x_dip * scale)
+            .round()
+            .clamp(6.0, (client_w - w_px - 6).max(6) as f32) as i32;
+        let y_local = (y_dip * scale)
+            .round()
+            .clamp(6.0, (client_h - h_px - 6).max(6) as f32) as i32;
+        let mut pt = POINT {
+            x: x_local,
+            y: y_local,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + w_px,
+            bottom: pt.y + h_px,
+        };
+        let payload = build_brand_menu_payload(&st, true, false);
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            payload,
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, payload) = prep {
+        post_json_to_webview(&wv, &payload);
+        show_command_palette(ov_hwnd, &ctrl, rect);
+    }
 }
 
 fn unix_timestamp_now() -> i64 {
@@ -1809,6 +2136,10 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             agent_paused: st.agent_paused,
             agent_mcp_command: crate::agent::claude_code_mcp_command(),
             agent_tabs,
+            macros: st.macros.macros.clone(),
+            recorded_flows: st.storage.list_recorded_flows(),
+            workspaces: st.workspaces.clone(),
+            is_recording: st.recording.is_some(),
         };
         (targets, serde_json::to_string(&snap).unwrap_or_default())
     };
@@ -1836,12 +2167,38 @@ fn broadcast_settings_status(state_rc: &Rc<RefCell<AppState>>, target: &'static 
     }
 }
 
+static ALLOWED_POPUP_URL: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn consume_allowed_popup_url(url: &str) -> bool {
+    let Ok(mut guard) = ALLOWED_POPUP_URL.lock() else {
+        return false;
+    };
+    if let Some(ref allowed) = *guard {
+        if allowed.eq_ignore_ascii_case(url.trim()) {
+            *guard = None;
+            return true;
+        }
+    }
+    false
+}
+
 fn push_toast(state_rc: &Rc<RefCell<AppState>>, text: &str) {
+    push_toast_with_action(state_rc, text, None, None);
+}
+
+fn push_toast_with_action(
+    state_rc: &Rc<RefCell<AppState>>,
+    text: &str,
+    action_label: Option<&str>,
+    action_id: Option<&str>,
+) {
     let chrome_wv = state_rc.borrow().chrome_webview.clone();
     if let Some(wv) = chrome_wv {
         let payload = ToastPayload {
             msg_type: "toast",
             text: text.to_string(),
+            action_label: action_label.map(str::to_string),
+            action_id: action_id.map(str::to_string),
         };
         if let Ok(json) = serde_json::to_string(&payload) {
             post_json_to_webview(&wv, &json);
@@ -1881,6 +2238,16 @@ pub fn save_session_now(state_rc: &Rc<RefCell<AppState>>) {
         .save_window_session(&st.window_id, st.active_workspace_id, &placement, &items);
 }
 
+fn workspace_profile_name(st: &AppState, ws_id: i64) -> Option<String> {
+    if st.is_private {
+        return None;
+    }
+    st.workspaces
+        .iter()
+        .find(|w| w.id == ws_id)
+        .and_then(|w| w.webview_profile_name())
+}
+
 fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
     let args = {
         let mut st = state_rc.borrow_mut();
@@ -1888,12 +2255,19 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         let hwnd = st.hwnd;
         let adblock = st.adblock.clone();
         let is_private = st.is_private;
+        let ws_id = st
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.workspace_id);
+        let profile_name = ws_id.and_then(|id| workspace_profile_name(&st, id));
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
             if tab.controller.is_none() && !tab.is_creating {
                 tab.is_creating = true;
                 tab.sleep_state = TabSleepState::Active;
                 tab.last_active_at = Instant::now();
-                env.map(|e| (e, hwnd, tab.url.clone(), adblock, is_private))
+                tab.profile_name = profile_name.clone();
+                env.map(|e| (e, hwnd, tab.url.clone(), adblock, is_private, profile_name))
             } else {
                 None
             }
@@ -1902,8 +2276,43 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         }
     };
 
-    if let Some((env, hwnd, url, adblock, is_private)) = args {
-        create_tab_webview(&env, hwnd, tab_id, url, adblock, is_private);
+    if let Some((env, hwnd, url, adblock, is_private, profile_name)) = args {
+        create_tab_webview(&env, hwnd, tab_id, url, adblock, is_private, profile_name);
+    }
+}
+
+fn rebind_tab_profile_if_needed(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let (old_ctrl, reload_now) = {
+        let mut st = state_rc.borrow_mut();
+        let is_active = st.active_tab_id == tab_id;
+        let desired = st
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| workspace_profile_name(&st, t.workspace_id));
+        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if (tab.controller.is_none() && !tab.is_creating) || tab.profile_name == desired {
+            tab.profile_name = desired;
+            return;
+        }
+        let ctrl = tab.controller.take();
+        tab.webview = None;
+        tab.is_creating = false;
+        tab.agent_cdp_attached = false;
+        tab.sleep_state = TabSleepState::DeepDiscarded;
+        tab.profile_name = desired;
+        (ctrl, is_active)
+    };
+    if let Some(ctrl) = old_ctrl {
+        unsafe {
+            let _ = ctrl.Close();
+        }
+    }
+    if reload_now {
+        ensure_tab_loaded(state_rc, tab_id);
+        layout_webviews(state_rc);
     }
 }
 
@@ -2089,6 +2498,15 @@ pub fn parse_chrome_message(raw: &str) {
                 y: msg.y.unwrap_or(36.0),
             }
         }
+        "tab_hover_preview" => {
+            let Some(tab_id) = msg.tab_id else { return };
+            AppEvent::TabHoverPreview {
+                tab_id,
+                x: msg.left.unwrap_or(0.0),
+                width: msg.width.unwrap_or(140.0),
+            }
+        }
+        "tab_hover_hide" => AppEvent::TabHoverHide,
         "open_workspace_menu" => AppEvent::OpenWorkspaceMenu {
             x: msg.x.unwrap_or(40.0),
             y: msg.y.unwrap_or(36.0),
@@ -2117,6 +2535,30 @@ pub fn parse_chrome_message(raw: &str) {
             enqueue_event(AppEvent::OpenDownloads);
             return;
         }
+        "open_dev_hud_menu" => AppEvent::OpenDevHudMenu {
+            x: msg.x.unwrap_or(800.0),
+            y: msg.y.unwrap_or(68.0),
+        },
+        "dev_set_viewport" => AppEvent::SetTabViewport(
+            msg.preset
+                .as_deref()
+                .and_then(crate::devtools::ViewportPreset::from_key),
+        ),
+        "dev_rotate_viewport" => AppEvent::ToggleTabViewportRotate,
+        "dev_cycle_scale" => AppEvent::CycleTabViewportScale,
+        "dev_toggle_frame" => AppEvent::ToggleTabViewportFrame,
+        "dev_cycle_network" => AppEvent::CycleTabNetworkPreset,
+        "dev_toggle_cache" => AppEvent::ToggleTabDisableCache,
+        "dev_screenshot" => AppEvent::CaptureScreenshot {
+            full_page: false,
+            save_to_file: false,
+        },
+        "dev_exit_viewport" => AppEvent::SetTabViewport(None),
+        "toast_action" => match msg.action.as_deref() {
+            Some("allow_last_popup") => AppEvent::AllowLastBlockedPopup,
+            _ => return,
+        },
+        "stop_recording" => AppEvent::StopRecordingAndPrompt,
         "window_drag" => AppEvent::WindowDrag,
         "window_minimize" => AppEvent::WindowMinimize,
         "window_toggle_maximize" => AppEvent::WindowToggleMaximize,
@@ -2149,6 +2591,14 @@ pub fn parse_overlay_message(raw: &str) {
         "overlay_prompt_submit" => {
             if let (Some(action), Some(value)) = (msg.action, msg.value) {
                 enqueue_event(AppEvent::OverlayPromptSubmit { action, value });
+            }
+        }
+        "brand_action" => {
+            if let Some(action) = msg.action {
+                enqueue_event(AppEvent::BrandMenuAction {
+                    action,
+                    workspace_id: msg.workspace_id,
+                });
             }
         }
         _ => {}
@@ -2508,6 +2958,58 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 enqueue_event(AppEvent::CopyText(text));
             }
         }
+        "recorder_step" => {
+            if let Some(step) = msg.step {
+                enqueue_event(AppEvent::RecorderStepReceived { tab_id, step });
+            }
+        }
+        "recorder_stop" => enqueue_event(AppEvent::StopRecordingAndPrompt),
+        "recorder_cancel" => enqueue_event(AppEvent::CancelRecording),
+        "settings_save_macro" => {
+            if let Some(m) = msg.macro_data {
+                enqueue_event(AppEvent::SaveMacro(m));
+            }
+        }
+        "settings_delete_macro" => {
+            if let Some(id) = msg.macro_id {
+                enqueue_event(AppEvent::DeleteMacro(id));
+            }
+        }
+        "settings_run_macro" => {
+            if let Some(id) = msg.macro_id {
+                enqueue_event(AppEvent::RunMacro(id));
+            }
+        }
+        "settings_open_macros_toml" => enqueue_event(AppEvent::OpenMacrosToml),
+        "settings_start_recording" => enqueue_event(AppEvent::StartRecording),
+        "settings_replay_flow" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::ReplayRecordedFlow(id));
+            }
+        }
+        "settings_copy_flow_claude" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::CopyRecordedFlowForClaude(id));
+            }
+        }
+        "settings_copy_flow_json" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::CopyRecordedFlowJson(id));
+            }
+        }
+        "settings_delete_flow" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::DeleteRecordedFlow(id));
+            }
+        }
+        "settings_toggle_workspace_isolated" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::ToggleWorkspaceIsolation(id));
+            }
+        }
+        "settings_set_auto_format" => {
+            enqueue_event(AppEvent::SettingsSetAutoFormat(msg.enabled.unwrap_or(true)));
+        }
         _ => {}
     }
 }
@@ -2665,10 +3167,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             initial_url,
         } => {
             let wv_for_nav = webview.clone();
-            let (activate, awaiting_first_load, attach_agent) = {
+            let (activate, awaiting_first_load, attach_agent, dev_to_apply) = {
                 let mut st = state_rc.borrow_mut();
                 let awaiting = is_internal_url(&initial_url);
-                let attach = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let (attach, dev_opt) = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
                     tab.is_creating = false;
@@ -2678,17 +3180,38 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if should_attach {
                         tab.agent_cdp_attached = true;
                     }
-                    should_attach
+                    let dev = if tab.dev_state.is_active() {
+                        Some(tab.dev_state.clone())
+                    } else {
+                        None
+                    };
+                    (should_attach, dev)
                 } else {
                     unsafe {
                         let _ = controller.Close();
                     }
                     return;
                 };
-                (st.active_tab_id == tab_id, awaiting, attach)
+                (st.active_tab_id == tab_id, awaiting, attach, dev_opt)
             };
             if attach_agent {
                 crate::webview::attach_agent_cdp(&wv_for_nav, tab_id);
+            }
+            if let Some(dev) = dev_to_apply {
+                let scale = {
+                    let st = state_rc.borrow();
+                    let mut rc = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(st.hwnd, &mut rc);
+                    }
+                    active_device_stage_layout(&st, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+                        .map(|l| l.render_scale)
+                        .unwrap_or(1.0)
+                };
+                if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.last_applied_cdp_scale = scale;
+                }
+                apply_tab_dev_overrides(&wv_for_nav, &dev, scale);
             }
             resolve_pending_agent_tab_waits(state_rc, tab_id, false);
             crate::webview::navigate_tab(&wv_for_nav, &initial_url);
@@ -2717,8 +3240,13 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 handle_event(state_rc, AppEvent::AddTorrentSource(url));
                 return;
             }
-            let (tab_id, focus_url_bar) = {
+            let (tab_id, focus_url_bar, outgoing_id) = {
                 let mut st = state_rc.borrow_mut();
+                let prev_id = if activate && st.active_tab_id > 0 {
+                    Some(st.active_tab_id)
+                } else {
+                    None
+                };
                 let resolved = resolve_input_with_keywords(&url, &st.search_keywords);
                 let focus_url = activate && resolved == NEWTAB_URL;
                 let id = st.next_tab_id;
@@ -2730,8 +3258,11 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
                 }
-                (id, focus_url)
+                (id, focus_url, prev_id)
             };
+            if let Some(prev_id) = outgoing_id {
+                maybe_capture_tab_preview(state_rc, prev_id, 2);
+            }
             ensure_tab_loaded(state_rc, tab_id);
             if activate {
                 update_pdf_mouse_hook(state_rc);
@@ -2916,6 +3447,17 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::SwitchTab(tab_id) => {
             hide_overlay_if_open(state_rc);
+            let outgoing_id = {
+                let st = state_rc.borrow();
+                if st.active_tab_id != tab_id && st.active_tab_id > 0 {
+                    Some(st.active_tab_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(prev_id) = outgoing_id {
+                maybe_capture_tab_preview(state_rc, prev_id, 2);
+            }
             let (changed, to_resume) = {
                 let mut st = state_rc.borrow_mut();
                 if let Some(target_ws) = st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.workspace_id) {
@@ -3122,14 +3664,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleShield => {
-            let wv_to_reload = {
+            let wv_sync = {
                 let st = state_rc.borrow();
                 let active = st.tabs.iter().find(|t| t.id == st.active_tab_id);
                 if let Some(tab) = active {
                     let host = extract_host(&tab.url);
                     if !host.is_empty() {
-                        st.adblock.toggle_host(&host);
-                        tab.webview.clone()
+                        let enabled = st.adblock.toggle_host(&host);
+                        tab.webview.clone().map(|wv| (wv, !enabled))
                     } else {
                         None
                     }
@@ -3137,7 +3679,8 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     None
                 }
             };
-            if let Some(wv) = wv_to_reload {
+            if let Some((wv, paused)) = wv_sync {
+                crate::webview::set_popup_shield_paused(&wv, paused);
                 webview_reload(&wv);
             }
             push_chrome_state(state_rc);
@@ -3276,10 +3819,19 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::SidebarRevealDownload(path) => {
-            if !path.is_empty() {
-                let _ = Command::new("explorer.exe")
-                    .arg(format!("/select,{path}"))
-                    .spawn();
+            use std::os::windows::process::CommandExt;
+            let fallback = crate::torrent::default_downloads_dir();
+            match resolve_explorer_reveal_target(&path, &fallback) {
+                Some(ExplorerRevealTarget::SelectFile(p)) => {
+                    let clean = p.to_string_lossy().replace('"', "");
+                    let _ = Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{clean}\""))
+                        .spawn();
+                }
+                Some(ExplorerRevealTarget::OpenDir(dir)) => {
+                    let _ = Command::new("explorer.exe").arg(&dir).spawn();
+                }
+                None => {}
             }
         }
 
@@ -3308,6 +3860,28 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     "type": "open_site_css",
                     "host": host,
                     "css": css,
+                })) {
+                    for wv in targets {
+                        post_json_to_webview(&wv, &json);
+                    }
+                }
+            }
+            let pending_sec = {
+                let mut st = state_rc.borrow_mut();
+                st.pending_settings_section.take().map(|sec| {
+                    let targets: Vec<ICoreWebView2> = st
+                        .tabs
+                        .iter()
+                        .filter(|t| t.url == SETTINGS_URL)
+                        .filter_map(|t| t.webview.clone())
+                        .collect();
+                    (sec, targets)
+                })
+            };
+            if let Some((sec, targets)) = pending_sec {
+                if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                    "type": "open_settings_section",
+                    "section": sec,
                 })) {
                     for wv in targets {
                         post_json_to_webview(&wv, &json);
@@ -4718,8 +5292,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 OverlayMode::Palette
                     | OverlayMode::Find
                     | OverlayMode::Menu
+                    | OverlayMode::BrandMenu
                     | OverlayMode::Prompt
                     | OverlayMode::QrCode
+                    | OverlayMode::TabPreview
             ) && opened_at.elapsed() >= std::time::Duration::from_millis(200)
             {
                 hide_overlay_without_focus(state_rc);
@@ -4736,6 +5312,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 OverlayMode::Palette
                     | OverlayMode::Find
                     | OverlayMode::Menu
+                    | OverlayMode::BrandMenu
                     | OverlayMode::Prompt
                     | OverlayMode::QrCode
             ) && opened_at.elapsed() < std::time::Duration::from_millis(200);
@@ -4745,8 +5322,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     OverlayMode::Omnibox
                         | OverlayMode::Palette
                         | OverlayMode::Menu
+                        | OverlayMode::BrandMenu
                         | OverlayMode::Prompt
                         | OverlayMode::QrCode
+                        | OverlayMode::TabPreview
                 )
             {
                 hide_overlay_without_focus(state_rc);
@@ -4874,6 +5453,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 layout_webviews(state_rc);
                 focus_active_webview(state_rc);
             }
+            rebind_tab_profile_if_needed(state_rc, tab_id);
             push_chrome_state(state_rc);
             save_session_now(state_rc);
             push_toast(state_rc, "Moved tab");
@@ -4996,6 +5576,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if let Ok(gid) = gid_str.parse::<i64>() {
                     handle_event(state_rc, AppEvent::RenameTabGroup { id: gid, name: value });
                 }
+            } else if let Some(ws_str) = action.strip_prefix("rename_workspace:") {
+                if let Ok(ws_id) = ws_str.parse::<i64>() {
+                    handle_event(state_rc, AppEvent::RenameWorkspace { id: ws_id, name: value });
+                }
             } else {
                 match action.as_str() {
                     "new_workspace" => handle_event(state_rc, AppEvent::CreateWorkspace(value)),
@@ -5010,6 +5594,24 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     "add_torrent" => {
                         handle_event(state_rc, AppEvent::AddTorrentSource(value));
+                    }
+                    "save_recorded_flow" => {
+                        let pending = state_rc.borrow_mut().pending_recorded_flow.take();
+                        if let Some((start_url, steps)) = pending {
+                            let step_count = steps.len();
+                            let steps_json =
+                                serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string());
+                            let saved = state_rc.borrow().storage.save_recorded_flow(
+                                &value,
+                                &start_url,
+                                &steps_json,
+                            );
+                            broadcast_settings_state(state_rc);
+                            push_toast(
+                                state_rc,
+                                &format!("Saved flow \"{}\" ({step_count} steps)", saved.name),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -5208,6 +5810,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if is_settings {
                 broadcast_settings_state(state_rc);
             }
+            if success && is_active {
+                maybe_capture_tab_preview(state_rc, tab_id, 2);
+            }
             if became_visible {
                 layout_webviews(state_rc);
                 if is_active {
@@ -5254,6 +5859,42 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if success {
                 maybe_apply_video_resume(state_rc, tab_id);
             }
+            let (fmt_wv, rec_wv_count, shield_sync) = {
+                let st = state_rc.borrow();
+                let tab_opt = st.tabs.iter().find(|t| t.id == tab_id);
+                let wv = tab_opt.and_then(|t| t.webview.clone());
+                let fmt = if success && !is_newtab && !is_settings && st.config.auto_format_json_md {
+                    wv.clone()
+                } else {
+                    None
+                };
+                let rec = st.recording.as_ref().and_then(|r| {
+                    if r.tab_id == tab_id && !is_newtab && !is_settings {
+                        wv.clone().map(|w| (w, r.steps.len()))
+                    } else {
+                        None
+                    }
+                });
+                let sync = tab_opt.and_then(|t| {
+                    if !is_newtab && !is_settings {
+                        let host = extract_host(&t.url);
+                        let paused = !st.adblock.is_host_enabled(&host);
+                        t.webview.clone().map(|w| (w, paused))
+                    } else {
+                        None
+                    }
+                });
+                (fmt, rec, sync)
+            };
+            if let Some((wv, paused)) = shield_sync {
+                crate::webview::set_popup_shield_paused(&wv, paused);
+            }
+            if let Some(wv) = fmt_wv {
+                crate::webview::inject_auto_formatter(&wv);
+            }
+            if let Some((wv, count)) = rec_wv_count {
+                crate::webview::inject_recorder(&wv, count);
+            }
             maybe_snapshot_session_cookies(state_rc, 15);
             push_chrome_state(state_rc);
             push_history_state(state_rc);
@@ -5266,15 +5907,60 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             can_go_back,
             can_go_forward,
         } => {
-            {
+            let rec_update = {
                 let mut st = state_rc.borrow_mut();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if !url.starts_with("data:") && url != "about:blank" {
-                        tab.url = url;
+                        tab.url = url.clone();
                     }
                     tab.can_go_back = can_go_back;
                     tab.can_go_forward = can_go_forward;
                 }
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    if let Some(ref mut rec) = st.recording {
+                        if rec.tab_id == tab_id && url != rec.start_url {
+                            let same_last = rec
+                                .steps
+                                .iter()
+                                .rev()
+                                .find(|s| s.action == "navigate")
+                                .and_then(|s| s.url.as_deref())
+                                == Some(url.as_str());
+                            if !same_last {
+                                crate::macros::push_recorded_step(
+                                    &mut rec.steps,
+                                    crate::macros::RecordedStep {
+                                        action: "navigate".to_string(),
+                                        selector: None,
+                                        text: None,
+                                        value: None,
+                                        key: None,
+                                        url: Some(url),
+                                        label: None,
+                                    },
+                                );
+                                let count = rec.steps.len();
+                                let wv = st
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == tab_id)
+                                    .and_then(|t| t.webview.clone());
+                                Some((wv, count))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((Some(wv), count)) = rec_update {
+                crate::webview::update_recorder_count(&wv, count);
             }
             update_pdf_mouse_hook(state_rc);
             maybe_apply_video_resume(state_rc, tab_id);
@@ -5379,6 +6065,17 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             shift,
             context,
         } => {
+            if context.kind == "page" {
+                let macro_id = state_rc
+                    .borrow()
+                    .macros
+                    .find_by_gesture(&stroke, shift)
+                    .map(|m| m.id.clone());
+                if let Some(mid) = macro_id {
+                    handle_event(state_rc, AppEvent::RunMacro(mid));
+                    return;
+                }
+            }
             let action = state_rc
                 .borrow()
                 .gestures
@@ -5762,22 +6459,27 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleShareTabWithAgent(tab_id) => {
-            let (shared, attach_wv, blocked) = {
+            let (shared, attach_wv, remove_wv, blocked) = {
                 let mut st = state_rc.borrow_mut();
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return;
                 };
                 if !tab.agent_accessible && tab.url.starts_with("edgey://") {
-                    (false, None, true)
+                    (false, None, None, true)
                 } else {
                     tab.agent_accessible = !tab.agent_accessible;
-                    let wv = if tab.agent_accessible && !tab.agent_cdp_attached {
+                    let attach = if tab.agent_accessible && !tab.agent_cdp_attached {
                         tab.agent_cdp_attached = true;
                         tab.webview.clone()
                     } else {
                         None
                     };
-                    (tab.agent_accessible, wv, false)
+                    let remove = if !tab.agent_accessible {
+                        tab.webview.clone()
+                    } else {
+                        None
+                    };
+                    (tab.agent_accessible, attach, remove, false)
                 }
             };
             if blocked {
@@ -5786,6 +6488,9 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             if let Some(wv) = attach_wv {
                 crate::webview::attach_agent_cdp(&wv, tab_id);
+            }
+            if let Some(wv) = remove_wv {
+                remove_agent_visual(&wv);
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -5819,11 +6524,15 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::RevokeAgentTab(tab_id) => {
-            {
+            let rm_wv = {
                 let mut st = state_rc.borrow_mut();
-                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
                     tab.agent_accessible = false;
-                }
+                    tab.webview.clone()
+                })
+            };
+            if let Some(wv) = rm_wv {
+                remove_agent_visual(&wv);
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -5831,16 +6540,57 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::RevokeAllAgentTabs => {
-            {
+            let rm_wvs: Vec<ICoreWebView2> = {
                 let mut st = state_rc.borrow_mut();
+                let mut out = Vec::new();
                 for tab in &mut st.tabs {
-                    tab.agent_accessible = false;
+                    if tab.agent_accessible {
+                        tab.agent_accessible = false;
+                        if let Some(ref wv) = tab.webview {
+                            out.push(wv.clone());
+                        }
+                    }
                 }
+                out
+            };
+            for wv in rm_wvs {
+                remove_agent_visual(&wv);
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
             push_toast(state_rc, "Revoked AI Agent access from all tabs");
+        }
+
+        AppEvent::TabHoverPreview { tab_id, x, width } => {
+            show_tab_preview_overlay(state_rc, tab_id, x, width);
+            maybe_capture_tab_preview(state_rc, tab_id, 4);
+        }
+
+        AppEvent::TabHoverHide => {
+            let is_preview = state_rc.borrow().overlay_mode == OverlayMode::TabPreview;
+            if is_preview {
+                state_rc.borrow_mut().preview_tab_id = None;
+                hide_overlay_without_focus(state_rc);
+            }
+        }
+
+        AppEvent::TabPreviewCaptured { tab_id, data_url } => {
+            let refresh_anchor = {
+                let mut st = state_rc.borrow_mut();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.preview_data_url = Some(data_url);
+                    tab.preview_captured_at = Some(Instant::now());
+                }
+                if st.overlay_mode == OverlayMode::TabPreview && st.preview_tab_id == Some(tab_id) {
+                    st.preview_anchor_dip
+                } else {
+                    None
+                }
+            };
+            if let Some((x, w)) = refresh_anchor {
+                show_tab_preview_overlay(state_rc, tab_id, x, w);
+            }
         }
 
         AppEvent::SettingsSaveAgentConfig {
@@ -5930,6 +6680,661 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             }
         }
+
+        // --- Anti-Popunder Defense ---
+        AppEvent::PopupBlocked { tab_id, url } => {
+            let toast_info = {
+                let mut st = state_rc.borrow_mut();
+                let is_active = st.active_tab_id == tab_id;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.blocked_count = tab.blocked_count.saturating_add(1);
+                    let clean_url = url.trim();
+                    let is_http = clean_url.starts_with("http://") || clean_url.starts_with("https://");
+                    if is_http {
+                        tab.last_blocked_popup = Some(clean_url.to_string());
+                    }
+                    let can_toast = is_active
+                        && tab
+                            .last_popup_toast_at
+                            .map(|t| t.elapsed() >= std::time::Duration::from_millis(1200))
+                            .unwrap_or(true);
+                    if can_toast {
+                        tab.last_popup_toast_at = Some(Instant::now());
+                        let host = extract_host(clean_url);
+                        let label = if is_http && !host.is_empty() {
+                            format!("Blocked popup ({host})")
+                        } else {
+                            "Blocked popup".to_string()
+                        };
+                        Some((label, is_http))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((text, allow_btn)) = toast_info {
+                if allow_btn {
+                    push_toast_with_action(state_rc, &text, Some("Allow"), Some("allow_last_popup"));
+                } else {
+                    push_toast(state_rc, &text);
+                }
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::AllowLastBlockedPopup => {
+            let target = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs
+                    .iter_mut()
+                    .find(|t| t.id == aid)
+                    .and_then(|t| t.last_blocked_popup.take())
+            };
+            if let Some(url) = target {
+                if let Ok(mut g) = ALLOWED_POPUP_URL.lock() {
+                    *g = Some(url.clone());
+                }
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url,
+                        activate: true,
+                    },
+                );
+            }
+        }
+
+        // --- #12 Workspace Isolation ---
+        AppEvent::ToggleWorkspaceIsolation(ws_id) => {
+            let (ws_name, now_isolated, tab_ids, is_private) = {
+                let mut st = state_rc.borrow_mut();
+                if st.is_private {
+                    push_toast(state_rc, "Private windows already use isolated memory profiles");
+                    return;
+                }
+                let Some(cur) = st.workspaces.iter().find(|w| w.id == ws_id) else {
+                    return;
+                };
+                let new_val = !cur.isolated;
+                let name = cur.name.clone();
+                st.storage.set_workspace_isolated(ws_id, new_val);
+                st.workspaces = st.storage.list_workspaces();
+                let ids: Vec<u64> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| t.workspace_id == ws_id)
+                    .map(|t| t.id)
+                    .collect();
+                (name, new_val, ids, st.is_private)
+            };
+            if !is_private {
+                for tid in tab_ids {
+                    rebind_tab_profile_if_needed(state_rc, tid);
+                }
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            if now_isolated {
+                push_toast(
+                    state_rc,
+                    &format!("Workspace \"{ws_name}\" now uses an isolated cookie container"),
+                );
+            } else {
+                push_toast(
+                    state_rc,
+                    &format!("Workspace \"{ws_name}\" now shares the default profile"),
+                );
+            }
+        }
+
+        // --- #11 Zero-DevTools Viewport & Network HUD ---
+        AppEvent::OpenDevHudMenu { x, y } => {
+            show_dev_hud_menu(state_rc, x, y);
+        }
+
+        AppEvent::SetTabViewport(preset) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == aid) {
+                    t.dev_state.viewport = preset;
+                    if preset.is_none()
+                        || preset.is_some_and(|p| p.frame_kind() == crate::devtools::DeviceFrameKind::Monitor)
+                    {
+                        t.dev_state.viewport_rotated = false;
+                    }
+                }
+            }
+            sync_active_tab_dev_overrides(state_rc);
+            let msg = match preset {
+                Some(vp) => format!("Device Studio: {}", vp.display_label()),
+                None => "Viewport reset to responsive".to_string(),
+            };
+            push_toast(state_rc, &msg);
+        }
+
+        AppEvent::ToggleTabViewportRotate => {
+            let rotated = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    let vp = t.dev_state.viewport?;
+                    if vp.frame_kind() == crate::devtools::DeviceFrameKind::Monitor {
+                        return None;
+                    }
+                    t.dev_state.viewport_rotated = !t.dev_state.viewport_rotated;
+                    Some(t.dev_state.viewport_rotated)
+                })
+            };
+            if let Some(r) = rotated {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(state_rc, if r { "Landscape" } else { "Portrait" });
+            }
+        }
+
+        AppEvent::CycleTabViewportScale => {
+            let next_label = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    t.dev_state.viewport?;
+                    t.dev_state.viewport_scale_mode = t.dev_state.viewport_scale_mode.next();
+                    Some(t.dev_state.viewport_scale_mode.label())
+                })
+            };
+            if let Some(lbl) = next_label {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(state_rc, &format!("Scale: {lbl}"));
+            }
+        }
+
+        AppEvent::ToggleTabViewportFrame => {
+            let on = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+                    t.dev_state.viewport?;
+                    t.dev_state.show_device_frame = !t.dev_state.show_device_frame;
+                    Some(t.dev_state.show_device_frame)
+                })
+            };
+            if let Some(show) = on {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(state_rc, if show { "Device frame shown" } else { "Device frame hidden" });
+            }
+        }
+
+        AppEvent::CycleTabNetworkPreset => {
+            let next_preset = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    t.dev_state.network = match t.dev_state.network {
+                        None => Some(crate::devtools::NetworkPreset::Fast3G),
+                        Some(crate::devtools::NetworkPreset::Fast3G) => {
+                            Some(crate::devtools::NetworkPreset::Slow3G)
+                        }
+                        Some(crate::devtools::NetworkPreset::Slow3G) => {
+                            Some(crate::devtools::NetworkPreset::Offline)
+                        }
+                        Some(crate::devtools::NetworkPreset::Offline) => None,
+                    };
+                    t.dev_state.network
+                })
+            };
+            if let Some(np) = next_preset {
+                sync_active_tab_dev_overrides(state_rc);
+                let msg = match np {
+                    Some(p) => format!("Network: {}", p.display_label()),
+                    None => "Network throttling off (Online)".to_string(),
+                };
+                push_toast(state_rc, &msg);
+            }
+        }
+
+        AppEvent::SetTabNetwork(preset) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == aid) {
+                    t.dev_state.network = preset;
+                }
+            }
+            sync_active_tab_dev_overrides(state_rc);
+            let msg = match preset {
+                Some(np) => format!("Network: {}", np.display_label()),
+                None => "Network throttling off (Online)".to_string(),
+            };
+            push_toast(state_rc, &msg);
+        }
+
+        AppEvent::ToggleTabDisableCache => {
+            let disabled = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                st.tabs.iter_mut().find(|t| t.id == aid).map(|t| {
+                    t.dev_state.disable_cache = !t.dev_state.disable_cache;
+                    t.dev_state.disable_cache
+                })
+            };
+            if let Some(d) = disabled {
+                sync_active_tab_dev_overrides(state_rc);
+                push_toast(
+                    state_rc,
+                    if d {
+                        "Cache disabled for this tab"
+                    } else {
+                        "Cache enabled for this tab"
+                    },
+                );
+            }
+        }
+
+        AppEvent::ResetTabDevOverrides => {
+            {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == aid) {
+                    t.dev_state = crate::devtools::TabDevState::default();
+                    t.last_applied_cdp_scale = 1.0;
+                }
+            }
+            sync_active_tab_dev_overrides(state_rc);
+            push_toast(state_rc, "Dev overrides reset");
+        }
+
+        AppEvent::SettingsSetAutoFormat(enabled) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.auto_format_json_md = enabled;
+                st.config.save(&st.config_path);
+            }
+            broadcast_settings_state(state_rc);
+            push_toast(
+                state_rc,
+                if enabled {
+                    "Auto-format JSON & Markdown enabled"
+                } else {
+                    "Auto-format JSON & Markdown disabled"
+                },
+            );
+        }
+
+        // --- #10 Teach-by-Example Macro Recorder ---
+        AppEvent::StartRecording => {
+            let prep = {
+                let mut st = state_rc.borrow_mut();
+                let aid = st.active_tab_id;
+                let Some(tab) = st.tabs.iter().find(|t| t.id == aid) else {
+                    return;
+                };
+                if is_internal_url(&tab.url) || tab.url.starts_with("about:") {
+                    Err("Open a webpage tab before recording a flow")
+                } else if let Some(wv) = tab.webview.clone() {
+                    let prev_wv = st.recording.as_ref().and_then(|r| {
+                        st.tabs
+                            .iter()
+                            .find(|t| t.id == r.tab_id)
+                            .and_then(|t| t.webview.clone())
+                    });
+                    st.recording = Some(RecordingSession {
+                        tab_id: aid,
+                        start_url: tab.url.clone(),
+                        steps: Vec::new(),
+                    });
+                    Ok((prev_wv, wv))
+                } else {
+                    Err("Tab is still loading")
+                }
+            };
+            match prep {
+                Ok((prev_wv, wv)) => {
+                    if let Some(pw) = prev_wv {
+                        crate::webview::stop_recorder(&pw);
+                    }
+                    crate::webview::inject_recorder(&wv, 0);
+                    push_chrome_state(state_rc);
+                    broadcast_settings_state(state_rc);
+                    push_toast(state_rc, "Recording actions — click Stop & Save when done");
+                }
+                Err(msg) => push_toast(state_rc, msg),
+            }
+        }
+
+        AppEvent::RecorderStepReceived { tab_id, step } => {
+            let update = {
+                let mut st = state_rc.borrow_mut();
+                let Some(ref mut rec) = st.recording else {
+                    return;
+                };
+                if rec.tab_id != tab_id {
+                    return;
+                }
+                crate::macros::push_recorded_step(&mut rec.steps, step);
+                let count = rec.steps.len();
+                let wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.webview.clone());
+                (wv, count)
+            };
+            if let (Some(wv), count) = update {
+                crate::webview::update_recorder_count(&wv, count);
+            }
+            push_chrome_state(state_rc);
+        }
+
+        AppEvent::CancelRecording => {
+            let prev_wv = {
+                let mut st = state_rc.borrow_mut();
+                st.recording.take().and_then(|r| {
+                    st.tabs
+                        .iter()
+                        .find(|t| t.id == r.tab_id)
+                        .and_then(|t| t.webview.clone())
+                })
+            };
+            if let Some(wv) = prev_wv {
+                crate::webview::stop_recorder(&wv);
+            }
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, "Recording canceled");
+        }
+
+        AppEvent::StopRecordingAndPrompt => {
+            let session = {
+                let mut st = state_rc.borrow_mut();
+                st.recording.take().map(|r| {
+                    let tab = st.tabs.iter().find(|t| t.id == r.tab_id);
+                    let wv = tab.and_then(|t| t.webview.clone());
+                    let host = extract_host(&r.start_url);
+                    let default_name = if host.is_empty() {
+                        "Recorded flow".to_string()
+                    } else {
+                        format!("{host} flow")
+                    };
+                    (wv, r.start_url, r.steps, default_name)
+                })
+            };
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            let Some((wv_opt, start_url, steps, default_name)) = session else {
+                return;
+            };
+            if let Some(wv) = wv_opt {
+                crate::webview::stop_recorder(&wv);
+            }
+            if steps.is_empty() {
+                push_toast(state_rc, "No steps recorded");
+                return;
+            }
+            state_rc.borrow_mut().pending_recorded_flow = Some((start_url, steps));
+            show_prompt_overlay(
+                state_rc,
+                "Save Recorded Flow",
+                "save_recorded_flow",
+                &default_name,
+            );
+        }
+
+        AppEvent::ReplayRecordedFlow(id) => {
+            let prep = {
+                let st = state_rc.borrow();
+                let Some(flow) = st.storage.get_recorded_flow(id) else {
+                    push_toast(state_rc, "Flow not found");
+                    return;
+                };
+                let steps: Vec<crate::macros::RecordedStep> =
+                    serde_json::from_str(&flow.steps_json).unwrap_or_default();
+                if steps.is_empty() {
+                    push_toast(state_rc, "Flow has no steps");
+                    return;
+                }
+                let aid = st.active_tab_id;
+                let Some(tab) = st.tabs.iter().find(|t| t.id == aid) else {
+                    return;
+                };
+                let Some(wv) = tab.webview.clone() else {
+                    push_toast(state_rc, "Active tab is not ready");
+                    return;
+                };
+                let need_start_nav = (is_internal_url(&tab.url) || tab.url.starts_with("about:"))
+                    && !flow.start_url.trim().is_empty();
+                (aid, wv, flow.name, flow.start_url, steps, need_start_nav)
+            };
+            let (tab_id, wv, flow_name, start_url, mut steps, need_start_nav) = prep;
+            if need_start_nav {
+                steps.insert(
+                    0,
+                    crate::macros::RecordedStep {
+                        action: "navigate".to_string(),
+                        selector: None,
+                        text: None,
+                        value: None,
+                        key: None,
+                        url: Some(start_url),
+                        label: Some("Start URL".to_string()),
+                    },
+                );
+            }
+            push_toast(state_rc, &format!("Replaying \"{flow_name}\"…"));
+            run_local_flow_step(state_rc.clone(), wv, tab_id, flow_name, steps, 0);
+        }
+
+        AppEvent::CopyRecordedFlowForClaude(id) => {
+            let text = {
+                let st = state_rc.borrow();
+                st.storage.get_recorded_flow(id).map(|flow| {
+                    let steps: Vec<crate::macros::RecordedStep> =
+                        serde_json::from_str(&flow.steps_json).unwrap_or_default();
+                    crate::macros::format_flow_as_claude_prompt(
+                        &flow.name,
+                        &flow.start_url,
+                        &steps,
+                    )
+                })
+            };
+            if let Some(prompt) = text {
+                copy_to_clipboard(&prompt);
+                push_toast(state_rc, "Copied Claude Code prompt");
+            }
+        }
+
+        AppEvent::CopyRecordedFlowJson(id) => {
+            let text = {
+                let st = state_rc.borrow();
+                st.storage.get_recorded_flow(id).map(|f| f.steps_json)
+            };
+            if let Some(json) = text {
+                copy_to_clipboard(&json);
+                push_toast(state_rc, "Copied flow JSON");
+            }
+        }
+
+        AppEvent::DeleteRecordedFlow(id) => {
+            state_rc.borrow().storage.delete_recorded_flow(id);
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, "Flow deleted");
+        }
+
+        // --- #6 One-Click Browser Macros ---
+        AppEvent::RunMacro(id) => {
+            execute_browser_macro(state_rc, &id);
+        }
+
+        AppEvent::SaveMacro(entry) => {
+            let name = {
+                let mut st = state_rc.borrow_mut();
+                let n = entry.name.trim().to_string();
+                st.macros.upsert(entry);
+                let path = st.macros_path.clone();
+                st.macros.save(&path);
+                n
+            };
+            broadcast_settings_state(state_rc);
+            if !name.is_empty() {
+                push_toast(state_rc, &format!("Saved macro \"{name}\""));
+            }
+        }
+
+        AppEvent::DeleteMacro(id) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.macros.delete(&id);
+                let path = st.macros_path.clone();
+                st.macros.save(&path);
+            }
+            broadcast_settings_state(state_rc);
+            push_toast(state_rc, "Macro deleted");
+        }
+
+        AppEvent::OpenMacrosToml => {
+            let path = state_rc.borrow().macros_path.clone();
+            let _ = Command::new("notepad.exe").arg(path).spawn();
+        }
+
+        AppEvent::BrandMenuAction {
+            action,
+            workspace_id,
+        } => match action.as_str() {
+            "switch_ws" => {
+                hide_overlay_if_open(state_rc);
+                if let Some(id) = workspace_id {
+                    switch_to_workspace(state_rc, id);
+                }
+            }
+            "toggle_ws_isolated" => {
+                if let Some(id) = workspace_id {
+                    handle_event(state_rc, AppEvent::ToggleWorkspaceIsolation(id));
+                    push_brand_menu_refresh(state_rc, true);
+                }
+            }
+            "new_ws" => {
+                show_prompt_overlay(state_rc, "New Workspace", "new_workspace", "");
+            }
+            "rename_ws" => {
+                let target_info = {
+                    let st = state_rc.borrow();
+                    let tid = workspace_id.unwrap_or(st.active_workspace_id);
+                    st.workspaces
+                        .iter()
+                        .find(|w| w.id == tid)
+                        .map(|w| (w.id, w.name.clone()))
+                };
+                if let Some((tid, cur_name)) = target_info {
+                    show_prompt_overlay(
+                        state_rc,
+                        "Rename Workspace",
+                        &format!("rename_workspace:{tid}"),
+                        &cur_name,
+                    );
+                }
+            }
+            "delete_ws" => {
+                if let Some(del_id) = workspace_id {
+                    let active_ws = state_rc.borrow().active_workspace_id;
+                    if del_id == active_ws {
+                        handle_event(state_rc, AppEvent::DeleteActiveWorkspace);
+                    } else {
+                        let deleted = {
+                            let mut st = state_rc.borrow_mut();
+                            if st.workspaces.len() <= 1 {
+                                false
+                            } else {
+                                let fallback = st.active_workspace_id;
+                                for tab in &mut st.tabs {
+                                    if tab.workspace_id == del_id {
+                                        tab.workspace_id = fallback;
+                                    }
+                                }
+                                st.storage.delete_workspace(del_id);
+                                st.workspaces = st.storage.list_workspaces();
+                                true
+                            }
+                        };
+                        if deleted {
+                            push_chrome_state(state_rc);
+                            broadcast_settings_state(state_rc);
+                            save_session_now(state_rc);
+                            push_toast(state_rc, "Workspace deleted (tabs moved)");
+                        }
+                    }
+                    push_brand_menu_refresh(state_rc, true);
+                }
+            }
+            "new_tab" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: NEWTAB_URL.to_string(),
+                        activate: true,
+                    },
+                );
+            }
+            "new_window" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::NewWindow);
+            }
+            "new_private_window" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::NewPrivateWindow);
+            }
+            "history" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenHistory);
+            }
+            "bookmarks" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenBookmarks);
+            }
+            "downloads" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenDownloads);
+            }
+            "passwords" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenPasswords);
+            }
+            "palette" => {
+                handle_event(state_rc, AppEvent::OpenPalette);
+            }
+            "automation" => {
+                hide_overlay_if_open(state_rc);
+                let existing_wv = {
+                    let mut st = state_rc.borrow_mut();
+                    st.pending_settings_section = Some("automation".to_string());
+                    st.tabs
+                        .iter()
+                        .find(|t| t.url == SETTINGS_URL)
+                        .and_then(|t| t.webview.clone())
+                };
+                open_or_focus_internal_tab(state_rc, SETTINGS_URL);
+                if let Some(wv) = existing_wv {
+                    state_rc.borrow_mut().pending_settings_section = None;
+                    let json = serde_json::json!({
+                        "type": "open_settings_section",
+                        "section": "automation",
+                    })
+                    .to_string();
+                    post_json_to_webview(&wv, &json);
+                }
+            }
+            "settings" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenSettings);
+            }
+            "close_all_windows" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::CloseAllWindows);
+            }
+            _ => {}
+        },
     }
 }
 
@@ -5967,6 +7372,13 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         agent_network_requests: VecDeque::new(),
         agent_inflight_requests: 0,
         agent_last_network_activity: Instant::now(),
+        preview_data_url: None,
+        preview_captured_at: None,
+        profile_name: None,
+        dev_state: crate::devtools::TabDevState::default(),
+        last_applied_cdp_scale: 1.0,
+        last_blocked_popup: None,
+        last_popup_toast_at: None,
     }
 }
 
@@ -6418,11 +7830,145 @@ fn build_palette_entries_ex(
         } else {
             String::new()
         };
+        let iso = if ws.isolated { " · Isolated" } else { "" };
         cmds.push((
             format!("Switch to Workspace: {}", ws.name),
-            format!("{count} tabs{shortcut}"),
+            format!("{count} tabs{shortcut}{iso}"),
             OverlayAction::SwitchWorkspace(ws.id),
         ));
+    }
+
+    if let Some(cur_ws) = st.workspaces.iter().find(|w| w.id == st.active_workspace_id) {
+        let title = if cur_ws.isolated {
+            format!("Disable Isolated Profile for \"{}\"", cur_ws.name)
+        } else {
+            format!("Isolate Cookies & Logins for \"{}\"", cur_ws.name)
+        };
+        cmds.push((
+            title,
+            "Per-workspace WebView2 cookie container".to_string(),
+            OverlayAction::ToggleWorkspaceIsolation(cur_ws.id),
+        ));
+    }
+
+    // #11 Zero-DevTools Viewport & Network HUD
+    for vp in crate::devtools::ViewportPreset::ALL {
+        cmds.push((
+            format!("Viewport: {}", vp.display_label()),
+            "Emulate device viewport on active tab".to_string(),
+            OverlayAction::SetTabViewport(Some(*vp)),
+        ));
+    }
+    cmds.push((
+        "Viewport: Reset (Responsive)".to_string(),
+        "Clear viewport emulation on active tab".to_string(),
+        OverlayAction::SetTabViewport(None),
+    ));
+    for np in crate::devtools::NetworkPreset::ALL {
+        cmds.push((
+            format!("Network: {}", np.display_label()),
+            "Throttle network conditions on active tab".to_string(),
+            OverlayAction::SetTabNetwork(Some(*np)),
+        ));
+    }
+    cmds.push((
+        "Network: Online (No Throttling)".to_string(),
+        "Disable network throttling on active tab".to_string(),
+        OverlayAction::SetTabNetwork(None),
+    ));
+    let cache_label = st
+        .tabs
+        .iter()
+        .find(|t| t.id == st.active_tab_id)
+        .map(|t| {
+            if t.dev_state.disable_cache {
+                "Dev: Re-Enable Cache for Tab"
+            } else {
+                "Dev: Disable Cache for Tab"
+            }
+        })
+        .unwrap_or("Dev: Toggle Disable Cache for Tab");
+    cmds.push((
+        cache_label.to_string(),
+        "Bypass HTTP cache on active tab via CDP".to_string(),
+        OverlayAction::ToggleTabDisableCache,
+    ));
+    cmds.push((
+        "Viewport: Rotate Portrait / Landscape".to_string(),
+        "Rotate emulated phone or tablet viewport".to_string(),
+        OverlayAction::ToggleTabViewportRotate,
+    ));
+    cmds.push((
+        "Viewport: Cycle Zoom Scale (Fit / 100% / 75% / 50%)".to_string(),
+        "Adjust Device Studio viewport scale".to_string(),
+        OverlayAction::CycleTabViewportScale,
+    ));
+    cmds.push((
+        "Viewport: Toggle Device Frame Bezel".to_string(),
+        "Show or hide hardware bezel frame".to_string(),
+        OverlayAction::ToggleTabViewportFrame,
+    ));
+    cmds.push((
+        "Dev: Reset All Overrides on Tab".to_string(),
+        "Reset viewport, network throttling, and cache".to_string(),
+        OverlayAction::ResetTabDevOverrides,
+    ));
+
+    // #10 Teach-by-Example Macro Recorder
+    if let Some(ref rec) = st.recording {
+        cmds.push((
+            format!("Stop Recording & Save Flow ({} steps)", rec.steps.len()),
+            "Stop capturing actions and save or copy for Claude".to_string(),
+            OverlayAction::StopRecordingAndPrompt,
+        ));
+    } else {
+        cmds.push((
+            "Record Actions on This Tab".to_string(),
+            "Capture clicks, fills, and selects to replay or share with Claude".to_string(),
+            OverlayAction::StartRecording,
+        ));
+    }
+    for flow in st.storage.list_recorded_flows().into_iter().take(12) {
+        cmds.push((
+            format!("Replay Flow: {}", flow.name),
+            format!("{} steps · run locally on active tab", flow.step_count),
+            OverlayAction::ReplayRecordedFlow(flow.id),
+        ));
+        cmds.push((
+            format!("Copy Flow for Claude: {}", flow.name),
+            format!("{} steps · ready-made edgey_batch prompt", flow.step_count),
+            OverlayAction::CopyRecordedFlowForClaude(flow.id),
+        ));
+    }
+
+    // #6 One-Click Browser Macros
+    for m in &st.macros.macros {
+        cmds.push((
+            format!("Macro: {}", m.name),
+            m.summary(),
+            OverlayAction::RunMacro(m.id.clone()),
+        ));
+    }
+    cmds.push((
+        "Open macros.toml".to_string(),
+        "Edit one-click browser macros directly".to_string(),
+        OverlayAction::OpenMacrosToml,
+    ));
+
+    if let Some(ref blocked_url) = st
+        .tabs
+        .iter()
+        .find(|t| t.id == st.active_tab_id)
+        .and_then(|t| t.last_blocked_popup.clone())
+    {
+        cmds.insert(
+            0,
+            (
+                "Allow Last Blocked Popup".to_string(),
+                blocked_url.clone(),
+                OverlayAction::AllowLastBlockedPopup,
+            ),
+        );
     }
 
     if lq.is_empty() {
@@ -6888,7 +8434,6 @@ fn execute_overlay_action(
         OverlayAction::OpenHistory => handle_event(state_rc, AppEvent::OpenHistory),
         OverlayAction::OpenBookmarks => handle_event(state_rc, AppEvent::OpenBookmarks),
         OverlayAction::OpenPasswords => handle_event(state_rc, AppEvent::OpenPasswords),
-        OverlayAction::OpenPalette => handle_event(state_rc, AppEvent::OpenPalette),
         OverlayAction::TogglePinActive => {
             let id = state_rc.borrow().active_tab_id;
             handle_event(state_rc, AppEvent::TogglePin(id));
@@ -7101,10 +8646,452 @@ fn execute_overlay_action(
         OverlayAction::OpenDownloadsPanel => {
             handle_event(state_rc, AppEvent::OpenDownloads);
         }
+        OverlayAction::ToggleWorkspaceIsolation(ws_id) => {
+            handle_event(state_rc, AppEvent::ToggleWorkspaceIsolation(ws_id));
+        }
+        OverlayAction::SetTabViewport(vp) => {
+            handle_event(state_rc, AppEvent::SetTabViewport(vp));
+        }
+        OverlayAction::SetTabNetwork(np) => {
+            handle_event(state_rc, AppEvent::SetTabNetwork(np));
+        }
+        OverlayAction::ToggleTabViewportRotate => {
+            handle_event(state_rc, AppEvent::ToggleTabViewportRotate);
+        }
+        OverlayAction::CycleTabViewportScale => {
+            handle_event(state_rc, AppEvent::CycleTabViewportScale);
+        }
+        OverlayAction::ToggleTabViewportFrame => {
+            handle_event(state_rc, AppEvent::ToggleTabViewportFrame);
+        }
+        OverlayAction::ToggleTabDisableCache => {
+            handle_event(state_rc, AppEvent::ToggleTabDisableCache);
+        }
+        OverlayAction::ResetTabDevOverrides => {
+            handle_event(state_rc, AppEvent::ResetTabDevOverrides);
+        }
+        OverlayAction::StartRecording => {
+            handle_event(state_rc, AppEvent::StartRecording);
+        }
+        OverlayAction::StopRecordingAndPrompt => {
+            handle_event(state_rc, AppEvent::StopRecordingAndPrompt);
+        }
+        OverlayAction::ReplayRecordedFlow(id) => {
+            handle_event(state_rc, AppEvent::ReplayRecordedFlow(id));
+        }
+        OverlayAction::CopyRecordedFlowForClaude(id) => {
+            handle_event(state_rc, AppEvent::CopyRecordedFlowForClaude(id));
+        }
+        OverlayAction::RunMacro(id) => {
+            handle_event(state_rc, AppEvent::RunMacro(id));
+        }
+        OverlayAction::OpenMacrosToml => {
+            handle_event(state_rc, AppEvent::OpenMacrosToml);
+        }
+        OverlayAction::AllowLastBlockedPopup => {
+            handle_event(state_rc, AppEvent::AllowLastBlockedPopup);
+        }
     }
 }
 
+fn sync_active_tab_dev_overrides(state_rc: &Rc<RefCell<AppState>>) {
+    let apply = {
+        let mut st = state_rc.borrow_mut();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let render_scale = active_device_stage_layout(&st, cw, ch)
+            .map(|l| l.render_scale)
+            .unwrap_or(1.0);
+        let aid = st.active_tab_id;
+        st.tabs.iter_mut().find(|t| t.id == aid).and_then(|t| {
+            t.last_applied_cdp_scale = render_scale;
+            t.webview
+                .clone()
+                .map(|wv| (wv, t.dev_state.clone(), render_scale))
+        })
+    };
+    if let Some((wv, dev, scale)) = apply {
+        apply_tab_dev_overrides(&wv, &dev, scale);
+    }
+    layout_webviews(state_rc);
+    push_chrome_state(state_rc);
+}
+
+fn apply_tab_dev_overrides(
+    wv: &ICoreWebView2,
+    dev: &crate::devtools::TabDevState,
+    render_scale: f64,
+) {
+    if let Some(metrics) = dev.cdp_metrics_json(render_scale) {
+        crate::webview::call_cdp_method(wv, "Emulation.setDeviceMetricsOverride", &metrics, |_| {});
+        let is_mobile = dev.effective_viewport_dims().is_some_and(|d| d.3);
+        let touch = format!(r#"{{"enabled":{is_mobile}}}"#);
+        crate::webview::call_cdp_method(wv, "Emulation.setTouchEmulationEnabled", &touch, |_| {});
+    } else {
+        crate::webview::call_cdp_method(wv, "Emulation.clearDeviceMetricsOverride", "{}", |_| {});
+        crate::webview::call_cdp_method(
+            wv,
+            "Emulation.setTouchEmulationEnabled",
+            r#"{"enabled":false}"#,
+            |_| {},
+        );
+    }
+
+    crate::webview::call_cdp_method(wv, "Network.enable", "{}", |_| {});
+    let net_json = crate::devtools::NetworkPreset::cdp_conditions_json(dev.network);
+    crate::webview::call_cdp_method(wv, "Network.emulateNetworkConditions", &net_json, |_| {});
+    let cache_json = format!(r#"{{"cacheDisabled":{}}}"#, dev.disable_cache);
+    crate::webview::call_cdp_method(wv, "Network.setCacheDisabled", &cache_json, |_| {});
+}
+
+fn show_dev_hud_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
+    let (dtos, actions) = {
+        let st = state_rc.borrow();
+        let dev = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .map(|t| t.dev_state.clone())
+            .unwrap_or_default();
+        let mut dtos = Vec::new();
+        let mut actions = Vec::new();
+
+        for vp in crate::devtools::ViewportPreset::ALL {
+            let active = if dev.viewport == Some(*vp) { "● " } else { "" };
+            dtos.push(OverlayItemDto {
+                kind: "Viewport",
+                title: format!("{active}{}", vp.display_label()),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SetTabViewport(Some(*vp)));
+        }
+        dtos.push(OverlayItemDto {
+            kind: "Viewport",
+            title: format!(
+                "{}Reset Viewport (Responsive)",
+                if dev.viewport.is_none() { "● " } else { "" }
+            ),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::SetTabViewport(None));
+
+        if let Some(vp) = dev.viewport {
+            if vp.frame_kind() != crate::devtools::DeviceFrameKind::Monitor {
+                dtos.push(OverlayItemDto {
+                    kind: "Studio",
+                    title: if dev.viewport_rotated {
+                        "Rotate to Portrait".to_string()
+                    } else {
+                        "Rotate to Landscape".to_string()
+                    },
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::ToggleTabViewportRotate);
+            }
+            dtos.push(OverlayItemDto {
+                kind: "Studio",
+                title: format!(
+                    "Scale: {} (cycle)",
+                    dev.viewport_scale_mode.label()
+                ),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::CycleTabViewportScale);
+            dtos.push(OverlayItemDto {
+                kind: "Studio",
+                title: format!(
+                    "{}Device Frame Bezel",
+                    if dev.show_device_frame { "✓ " } else { "" }
+                ),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ToggleTabViewportFrame);
+        }
+
+        for np in crate::devtools::NetworkPreset::ALL {
+            let active = if dev.network == Some(*np) { "● " } else { "" };
+            dtos.push(OverlayItemDto {
+                kind: "Network",
+                title: format!("{active}{}", np.display_label()),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::SetTabNetwork(Some(*np)));
+        }
+        dtos.push(OverlayItemDto {
+            kind: "Network",
+            title: format!(
+                "{}Online (No Throttling)",
+                if dev.network.is_none() { "● " } else { "" }
+            ),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::SetTabNetwork(None));
+
+        dtos.push(OverlayItemDto {
+            kind: "Cache",
+            title: format!(
+                "{}Disable Cache",
+                if dev.disable_cache { "✓ " } else { "" }
+            ),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::ToggleTabDisableCache);
+
+        if dev.is_active() {
+            dtos.push(OverlayItemDto {
+                kind: "Reset",
+                title: "Reset All Dev Overrides".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ResetTabDevOverrides);
+        }
+        (dtos, actions)
+    };
+    show_context_menu_overlay(state_rc, x_dip, y_dip, dtos, actions);
+}
+
+fn execute_browser_macro(state_rc: &Rc<RefCell<AppState>>, macro_id: &str) {
+    let found = {
+        let st = state_rc.borrow();
+        st.macros
+            .macros
+            .iter()
+            .find(|m| m.id == macro_id)
+            .cloned()
+    };
+    let Some(entry) = found else {
+        push_toast(state_rc, "Macro not found");
+        return;
+    };
+
+    for step in &entry.steps {
+        match step {
+            crate::macros::MacroStep::SwitchWorkspace { workspace } => {
+                let ws_id = {
+                    let st = state_rc.borrow();
+                    st.workspaces
+                        .iter()
+                        .find(|w| w.name.eq_ignore_ascii_case(workspace.trim()))
+                        .map(|w| w.id)
+                };
+                if let Some(id) = ws_id {
+                    switch_to_workspace(state_rc, id);
+                }
+            }
+            crate::macros::MacroStep::OpenUrl { url, background } => {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: url.clone(),
+                        activate: !background,
+                    },
+                );
+            }
+            crate::macros::MacroStep::MuteBackgroundTabs => {
+                let targets: Vec<ICoreWebView2> = {
+                    let mut st = state_rc.borrow_mut();
+                    let aid = st.active_tab_id;
+                    let mut list = Vec::new();
+                    for t in &mut st.tabs {
+                        if t.id != aid && !t.is_muted {
+                            t.is_muted = true;
+                            if let Some(wv) = t.webview.clone() {
+                                list.push(wv);
+                            }
+                        }
+                    }
+                    list
+                };
+                for wv in targets {
+                    set_controller_muted(&wv, true);
+                }
+                push_chrome_state(state_rc);
+            }
+            crate::macros::MacroStep::MuteAllTabs => {
+                let targets: Vec<ICoreWebView2> = {
+                    let mut st = state_rc.borrow_mut();
+                    let mut list = Vec::new();
+                    for t in &mut st.tabs {
+                        t.is_muted = true;
+                        if let Some(wv) = t.webview.clone() {
+                            list.push(wv);
+                        }
+                    }
+                    list
+                };
+                for wv in targets {
+                    set_controller_muted(&wv, true);
+                }
+                push_chrome_state(state_rc);
+            }
+            crate::macros::MacroStep::UnmuteAllTabs => {
+                let targets: Vec<ICoreWebView2> = {
+                    let mut st = state_rc.borrow_mut();
+                    let mut list = Vec::new();
+                    for t in &mut st.tabs {
+                        t.is_muted = false;
+                        if let Some(wv) = t.webview.clone() {
+                            list.push(wv);
+                        }
+                    }
+                    list
+                };
+                for wv in targets {
+                    set_controller_muted(&wv, false);
+                }
+                push_chrome_state(state_rc);
+            }
+            crate::macros::MacroStep::ToggleReaderMode => {
+                handle_event(state_rc, AppEvent::ToggleReaderMode);
+            }
+            crate::macros::MacroStep::PauseAgent => {
+                state_rc.borrow_mut().agent_paused = true;
+                push_chrome_state(state_rc);
+                broadcast_settings_state(state_rc);
+            }
+            crate::macros::MacroStep::ResumeAgent => {
+                state_rc.borrow_mut().agent_paused = false;
+                push_chrome_state(state_rc);
+                broadcast_settings_state(state_rc);
+            }
+            crate::macros::MacroStep::HibernateIdleTabs => {
+                handle_event(state_rc, AppEvent::HibernateIdleTabs);
+            }
+            crate::macros::MacroStep::SetViewport { preset } => {
+                let vp = if preset.trim().eq_ignore_ascii_case("reset")
+                    || preset.trim().eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    crate::devtools::ViewportPreset::from_key(preset)
+                };
+                handle_event(state_rc, AppEvent::SetTabViewport(vp));
+            }
+            crate::macros::MacroStep::SetNetwork { preset } => {
+                let np = if preset.trim().eq_ignore_ascii_case("online")
+                    || preset.trim().eq_ignore_ascii_case("reset")
+                    || preset.trim().eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    crate::devtools::NetworkPreset::from_key(preset)
+                };
+                handle_event(state_rc, AppEvent::SetTabNetwork(np));
+            }
+            crate::macros::MacroStep::RunRecordedFlow { flow_name } => {
+                let id = state_rc
+                    .borrow()
+                    .storage
+                    .find_recorded_flow_by_name(flow_name)
+                    .map(|f| f.id);
+                if let Some(flow_id) = id {
+                    handle_event(state_rc, AppEvent::ReplayRecordedFlow(flow_id));
+                } else {
+                    push_toast(state_rc, &format!("Flow \"{flow_name}\" not found"));
+                }
+            }
+        }
+    }
+
+    push_toast(state_rc, &format!("Ran macro: {}", entry.name));
+}
+
+fn run_local_flow_step(
+    state_rc: Rc<RefCell<AppState>>,
+    wv: ICoreWebView2,
+    tab_id: u64,
+    flow_name: String,
+    steps: Vec<crate::macros::RecordedStep>,
+    idx: usize,
+) {
+    if idx >= steps.len() {
+        let wv_done = wv.clone();
+        cdp_eval_json(
+            &wv,
+            "new Promise(r => setTimeout(() => r({ ok: true }), 900))",
+            true,
+            move |_| remove_agent_visual(&wv_done),
+        );
+        push_toast(
+            &state_rc,
+            &format!("Replayed \"{flow_name}\" ({} steps)", steps.len()),
+        );
+        return;
+    }
+
+    let step = steps[idx].clone();
+    if step.action == "navigate" {
+        if let Some(url) = step.url.clone() {
+            crate::webview::navigate_tab(&wv, &url);
+            let wv_next = wv.clone();
+            let state_next = state_rc.clone();
+            cdp_eval_json(
+                &wv,
+                "new Promise(r => setTimeout(() => r({ ok: true }), 950))",
+                true,
+                move |_| {
+                    run_local_flow_step(state_next, wv_next, tab_id, flow_name, steps, idx + 1);
+                },
+            );
+            return;
+        }
+    }
+
+    let step_val = serde_json::to_value(&step).unwrap_or(serde_json::json!({}));
+    let state_next = state_rc.clone();
+    let wv_next = wv.clone();
+    let wv_err = wv.clone();
+    run_agent_act(
+        &state_rc,
+        wv,
+        tab_id,
+        step_val,
+        Box::new(move |res| match res {
+            Ok(_) => {
+                let wv_wait = wv_next.clone();
+                cdp_eval_json(
+                    &wv_next,
+                    "new Promise(r => setTimeout(() => r({ ok: true }), 240))",
+                    true,
+                    move |_| {
+                        run_local_flow_step(
+                            state_next,
+                            wv_wait,
+                            tab_id,
+                            flow_name,
+                            steps,
+                            idx + 1,
+                        );
+                    },
+                );
+            }
+            Err(err) => {
+                remove_agent_visual(&wv_err);
+                push_toast(
+                    &state_next,
+                    &format!("Replay stopped at step {}: {err}", idx + 1),
+                );
+            }
+        }),
+    );
+}
+
 fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
+    let outgoing_id = {
+        let st = state_rc.borrow();
+        if st.active_tab_id > 0 {
+            Some(st.active_tab_id)
+        } else {
+            None
+        }
+    };
+    if let Some(prev_id) = outgoing_id {
+        maybe_capture_tab_preview(state_rc, prev_id, 2);
+    }
     let next_tab_id = {
         let mut st = state_rc.borrow_mut();
         if !st.workspaces.iter().any(|w| w.id == ws_id) {
@@ -7430,7 +9417,11 @@ fn show_workspace_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32)
             dtos.push(OverlayItemDto {
                 kind,
                 title: format!("{marker}{} ({count})", ws.name),
-                sub: String::new(),
+                sub: if ws.isolated {
+                    "Isolated".to_string()
+                } else {
+                    String::new()
+                },
             });
             actions.push(OverlayAction::SwitchWorkspace(ws.id));
         }
@@ -7446,6 +9437,18 @@ fn show_workspace_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32)
             .iter()
             .find(|w| w.id == st.active_workspace_id)
         {
+            if !st.is_private {
+                dtos.push(OverlayItemDto {
+                    kind: if cur.isolated { "✓" } else { "" },
+                    title: if cur.isolated {
+                        format!("Disable Isolated Profile for \"{}\"", cur.name)
+                    } else {
+                        format!("Isolate Cookies & Logins for \"{}\"", cur.name)
+                    },
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::ToggleWorkspaceIsolation(cur.id));
+            }
             dtos.push(OverlayItemDto {
                 kind: "",
                 title: format!("Rename \"{}\"…", cur.name),
@@ -7556,20 +9559,25 @@ fn show_autofill_overlay(
         let client_w = (rc.right - rc.left).max(400);
         let client_h = (rc.bottom - rc.top).max(300);
         let scale = (st.dpi.max(96) as f32) / 96.0;
-        let chrome_px = (CHROME_HEIGHT_DIP * scale).round() as i32;
+        let stage_origin = active_device_stage_layout(&st, client_w, client_h)
+            .map(|l| (l.viewport_px.0, l.viewport_px.1))
+            .unwrap_or_else(|| {
+                let chrome_px = (effective_chrome_height_dip(&st) * scale).round() as i32;
+                (0, chrome_px)
+            });
         let w_px = ((width_css * zoom).clamp(240.0, 380.0) * scale).round() as i32;
         let h_px = ((dtos.len() as f32 * 44.0 + 10.0) * scale).round() as i32;
-        let x_local = ((left_css * zoom) * scale)
+        let x_local = (stage_origin.0 as f32 + left_css * zoom * scale)
             .round()
             .clamp(8.0, (client_w - w_px - 8).max(8) as f32) as i32;
-        let y_below = ((CHROME_HEIGHT_DIP + bottom_css * zoom + 4.0) * scale).round() as i32;
-        let y_above = ((CHROME_HEIGHT_DIP + top_css * zoom) * scale).round() as i32
+        let y_below = stage_origin.1 + ((bottom_css * zoom + 4.0) * scale).round() as i32;
+        let y_above = stage_origin.1 + (top_css * zoom * scale).round() as i32
             - h_px
             - (4.0 * scale).round() as i32;
         let y_local = if y_below + h_px <= client_h - 8 {
             y_below
         } else {
-            y_above.max(chrome_px + 4)
+            y_above.max(stage_origin.1 + 4)
         };
 
         let mut pt = POINT {
@@ -8445,6 +10453,176 @@ fn dispatch_cdp_key(wv: &ICoreWebView2, spec: &str, on_done: Box<dyn FnOnce(Resu
     });
 }
 
+fn show_agent_visual(
+    wv: &ICoreWebView2,
+    action: &str,
+    label: &str,
+    coords: Option<(f64, f64)>,
+    rect: Option<(f64, f64, f64, f64)>,
+    ripple: bool,
+) {
+    let js = crate::agent::build_agent_visual_js(action, label, coords, rect, ripple);
+    unsafe {
+        let h = windows_core::HSTRING::from(js);
+        let _ = wv.ExecuteScript(&h, None);
+    }
+}
+
+fn set_agent_visual_visible(wv: &ICoreWebView2, visible: bool) {
+    let js = crate::agent::build_agent_visual_visibility_js(visible);
+    unsafe {
+        let h = windows_core::HSTRING::from(js);
+        let _ = wv.ExecuteScript(&h, None);
+    }
+}
+
+fn remove_agent_visual(wv: &ICoreWebView2) {
+    let js = crate::agent::build_remove_agent_visual_js();
+    unsafe {
+        let h = windows_core::HSTRING::from(js);
+        let _ = wv.ExecuteScript(&h, None);
+    }
+}
+
+fn extract_visual_rect(v: &serde_json::Value) -> Option<(f64, f64, f64, f64)> {
+    Some((
+        v.get("rx")?.as_f64()?,
+        v.get("ry")?.as_f64()?,
+        v.get("rw")?.as_f64()?,
+        v.get("rh")?.as_f64()?,
+    ))
+}
+
+fn maybe_capture_tab_preview(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, min_age_secs: u64) {
+    let target = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+            if t.awaiting_first_load || t.sleep_state != TabSleepState::Active {
+                return None;
+            }
+            let stale = t
+                .preview_captured_at
+                .map(|at| at.elapsed().as_secs() >= min_age_secs)
+                .unwrap_or(true);
+            if !stale {
+                return None;
+            }
+            t.webview.clone()
+        })
+    };
+    if let Some(wv) = target {
+        crate::webview::capture_tab_preview(&wv, tab_id);
+    }
+}
+
+fn show_tab_preview_overlay(
+    state_rc: &Rc<RefCell<AppState>>,
+    tab_id: u64,
+    x_dip: f32,
+    width_dip: f32,
+) {
+    let prep = {
+        let mut st = state_rc.borrow_mut();
+        if !matches!(st.overlay_mode, OverlayMode::Hidden | OverlayMode::TabPreview) {
+            return;
+        }
+        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let title = if tab.title.trim().is_empty() {
+            default_title_for_url(&tab.url)
+        } else {
+            tab.title.clone()
+        };
+        let host = {
+            let h = extract_host(&tab.url);
+            if h.is_empty() {
+                tab.url.clone()
+            } else {
+                h
+            }
+        };
+        let image = tab.preview_data_url.clone().unwrap_or_default();
+        let has_image = !image.is_empty();
+        let mut badges: Vec<&'static str> = Vec::new();
+        if tab.pinned {
+            badges.push("Pinned");
+        }
+        if tab.agent_accessible {
+            badges.push("AI");
+        }
+        if tab.sleep_state != TabSleepState::Active {
+            badges.push("Sleeping");
+        }
+        if tab.is_muted {
+            badges.push("Muted");
+        } else if tab.is_playing_audio {
+            badges.push("Playing");
+        }
+        let payload = serde_json::json!({
+            "type": "overlay_state",
+            "mode": "tab_preview",
+            "motionMode": st.config.motion_mode.as_str(),
+            "preview": {
+                "title": title,
+                "url": tab.url,
+                "host": host,
+                "image": image,
+                "badges": badges,
+            }
+        })
+        .to_string();
+
+        let animate_open = st.overlay_mode != OverlayMode::TabPreview;
+        st.overlay_mode = OverlayMode::TabPreview;
+        st.preview_tab_id = Some(tab_id);
+        st.preview_anchor_dip = Some((x_dip, width_dip));
+        if animate_open {
+            st.overlay_opened_at = Instant::now();
+        }
+
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+        }
+        let client_w = (rc.right - rc.left).max(400);
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let card_w_px = (268.0 * scale).round() as i32;
+        let card_h_dip = if has_image { 198.0 } else { 62.0 };
+        let card_h_px = (card_h_dip * scale).round() as i32;
+        let x_local = (x_dip * scale)
+            .round()
+            .clamp(6.0, (client_w - card_w_px - 6).max(6) as f32) as i32;
+        let y_local = (40.0 * scale).round() as i32;
+        let mut pt = POINT {
+            x: x_local,
+            y: y_local,
+        };
+        unsafe {
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let rect = RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + card_w_px,
+            bottom: pt.y + card_h_px,
+        };
+        (
+            st.overlay_hwnd,
+            st.overlay_controller.clone(),
+            st.overlay_webview.clone(),
+            rect,
+            payload,
+        )
+    };
+    if let (ov_hwnd, Some(ctrl), Some(wv), rect, payload) = prep {
+        post_json_to_webview(&wv, &payload);
+        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
+    }
+}
+
 fn run_agent_act(
     state_rc: &Rc<RefCell<AppState>>,
     wv: ICoreWebView2,
@@ -8472,12 +10650,15 @@ fn run_agent_act(
                 params.get("y").and_then(|v| v.as_f64()),
             ) {
                 if is_hover {
+                    show_agent_visual(&wv, "Hovering", "", Some((x, y)), None, false);
                     let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
                     crate::webview::call_cdp_method(&wv, "Input.dispatchMouseEvent", &mv, move |r| {
                         on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "hover", "x": x, "y": y })));
                     });
                 } else {
                     let act_lbl = action.clone();
+                    let verb = if clicks == 2 { "Double-clicking" } else { "Clicking" };
+                    show_agent_visual(&wv, verb, "", Some((x, y)), None, true);
                     dispatch_cdp_click(&wv, x, y, clicks, Box::new(move |r| {
                         on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
                     }));
@@ -8491,12 +10672,17 @@ fn run_agent_act(
                 Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
                     let x = v.get("x").and_then(|n| n.as_f64()).unwrap_or(0.0);
                     let y = v.get("y").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                    let rect = extract_visual_rect(&v);
+                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
                     if is_hover {
+                        show_agent_visual(&wv_c, "Hovering", lbl, Some((x, y)), rect, false);
                         let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
                         crate::webview::call_cdp_method(&wv_c, "Input.dispatchMouseEvent", &mv, move |r| {
                             on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
                         });
                     } else {
+                        let verb = if clicks == 2 { "Double-clicking" } else { "Clicking" };
+                        show_agent_visual(&wv_c, verb, lbl, Some((x, y)), rect, true);
                         dispatch_cdp_click(&wv_c, x, y, clicks, Box::new(move |r| {
                             on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
                         }));
@@ -8518,6 +10704,10 @@ fn run_agent_act(
             let wv_c = wv.clone();
             cdp_eval_json(&wv, &js, false, move |res| match res {
                 Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                    let coords = v.get("x").and_then(|n| n.as_f64()).zip(v.get("y").and_then(|n| n.as_f64()));
+                    let rect = extract_visual_rect(&v);
+                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
+                    show_agent_visual(&wv_c, "Typing into", lbl, coords, rect, false);
                     if submit {
                         dispatch_cdp_key(&wv_c, "Enter", Box::new(move |r| {
                             on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "fill", "submitted": true })));
@@ -8535,6 +10725,7 @@ fn run_agent_act(
         "type" => {
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            show_agent_visual(&wv, "Typing", "", None, None, false);
             let ins = serde_json::json!({ "text": text }).to_string();
             let wv_c = wv.clone();
             crate::webview::call_cdp_method(&wv, "Input.insertText", &ins, move |r| {
@@ -8554,6 +10745,7 @@ fn run_agent_act(
         "press_key" => {
             let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
             let key_lbl = key.to_string();
+            show_agent_visual(&wv, "Pressing", &key_lbl, None, None, false);
             dispatch_cdp_key(&wv, key, Box::new(move |r| {
                 on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "press_key", "key": key_lbl })));
             }));
@@ -8561,14 +10753,22 @@ fn run_agent_act(
         "scroll" => {
             let dx = params.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = params.get("dy").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            show_agent_visual(&wv, "Scrolling", "", None, None, false);
             let js = format!("(() => {{ window.scrollBy({dx}, {dy}); return {{ ok: true, x: Math.round(window.scrollX), y: Math.round(window.scrollY) }}; }})()");
             cdp_eval_json(&wv, &js, false, on_done);
         }
         "select" => {
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let js = crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), text);
+            let wv_c = wv.clone();
             cdp_eval_json(&wv, &js, false, move |res| match res {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => on_done(Ok(v)),
+                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                    let coords = v.get("x").and_then(|n| n.as_f64()).zip(v.get("y").and_then(|n| n.as_f64()));
+                    let rect = extract_visual_rect(&v);
+                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
+                    show_agent_visual(&wv_c, "Selecting in", lbl, coords, rect, false);
+                    on_done(Ok(v));
+                }
                 Ok(v) => on_done(Err(
                     v.get("error").and_then(|e| e.as_str()).unwrap_or("Select failed.").to_string()
                 )),
@@ -8710,6 +10910,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
                             "id": w.id,
                             "name": w.name,
                             "active": w.id == st.active_workspace_id,
+                            "isolated": w.isolated,
                             "tab_count": total,
                             "agent_tab_count": agent,
                         })
@@ -8932,6 +11133,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
                 }
             };
             set_agent_status(state_rc, format!("Navigating {}", extract_host(&url)));
+            show_agent_visual(&wv, "Navigating…", &extract_host(&url), None, None, false);
             if wait_until == "load" {
                 state_rc.borrow_mut().pending_agent_nav_waits.push(PendingAgentNavWait {
                     tab_id,
@@ -8980,6 +11182,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
                 return;
             }
             let js = crate::agent::build_wait_for_js(sel, txt, timeout_ms);
+            show_agent_visual(&wv, "Waiting…", "", None, None, false);
             cdp_eval_json(&wv, &js, true, move |res| match res {
                 Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => rpc.reply_ok(v),
                 Ok(v) => rpc.reply_err(v.get("error").and_then(|e| e.as_str()).unwrap_or("Timed out.")),
@@ -9001,6 +11204,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
             let interactive_only = params.get("interactive_only").and_then(|v| v.as_bool()).unwrap_or(true);
             let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(16_000).clamp(500, 60_000) as usize;
             set_agent_status(state_rc, format!("Reading {}", extract_host(&url)));
+            show_agent_visual(&wv, "Reading page", "", None, None, false);
             let js = crate::agent::build_snapshot_js(interactive_only);
             cdp_eval_json(&wv, &js, false, move |res| match res {
                 Ok(val) => rpc.reply_ok(serde_json::Value::String(crate::agent::format_snapshot_text(&val, max_chars))),
@@ -9021,6 +11225,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
             };
             let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(24_000).clamp(500, 100_000) as usize;
             set_agent_status(state_rc, format!("Extracting {}", extract_host(&url)));
+            show_agent_visual(&wv, "Extracting text", "", None, None, false);
             let js = crate::agent::build_extract_markdown_js(max_chars);
             cdp_eval_json(&wv, &js, false, move |res| match res {
                 Ok(val) => rpc.reply_ok(val),
@@ -9053,12 +11258,17 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
 
             if annotate {
                 let wv_cap = wv.clone();
-                let show_js = crate::agent::build_annotate_refs_js(true);
+                let show_js = format!(
+                    "(() => {{ {}; return true; }})()",
+                    crate::agent::build_annotate_refs_js(true)
+                );
+                set_agent_visual_visible(&wv, false);
                 cdp_eval_json(&wv, &show_js, false, move |_| {
                     let wv_rm = wv_cap.clone();
                     crate::webview::call_cdp_method(&wv_cap, "Page.captureScreenshot", &cdp_params, move |res| {
                         let hide_js = crate::agent::build_annotate_refs_js(false);
                         cdp_eval_json(&wv_rm, &hide_js, false, |_| {});
+                        set_agent_visual_visible(&wv_rm, true);
                         match res {
                             Ok(val) => {
                                 let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
@@ -9074,16 +11284,21 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
                     });
                 });
             } else {
-                crate::webview::call_cdp_method(&wv, "Page.captureScreenshot", &cdp_params, move |res| match res {
-                    Ok(val) => {
-                        let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                        rpc.reply_ok(serde_json::json!({
-                            "__image_base64": b64,
-                            "url": url,
-                            "title": title,
-                        }));
+                let wv_restore = wv.clone();
+                set_agent_visual_visible(&wv, false);
+                crate::webview::call_cdp_method(&wv, "Page.captureScreenshot", &cdp_params, move |res| {
+                    set_agent_visual_visible(&wv_restore, true);
+                    match res {
+                        Ok(val) => {
+                            let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                            rpc.reply_ok(serde_json::json!({
+                                "__image_base64": b64,
+                                "url": url,
+                                "title": title,
+                            }));
+                        }
+                        Err(e) => rpc.reply_err(e),
                     }
-                    Err(e) => rpc.reply_err(e),
                 });
             }
         }
@@ -9360,6 +11575,7 @@ fn action_transitions_overlay(act: &OverlayAction) -> bool {
             | OverlayAction::PromptRenameTabGroup(_)
             | OverlayAction::PromptAutoRefresh
             | OverlayAction::PromptAddTorrent
+            | OverlayAction::StopRecordingAndPrompt
             | OverlayAction::ShowQrCode
             | OverlayAction::OpenFind
     )
@@ -9434,5 +11650,76 @@ mod tests {
         assert!(!action_transitions_overlay(&OverlayAction::SwitchWorkspace(1)));
         assert!(!action_transitions_overlay(&OverlayAction::NewTab));
         assert!(!action_transitions_overlay(&OverlayAction::CopyText("x".into())));
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_handles_files_dirs_and_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "edgey_reveal_test_{}",
+            std::process::id()
+        ));
+        let fallback = base.join("Downloads");
+        let sub_dir = fallback.join("folder with spaces");
+        let file_path = sub_dir.join("my file.zip");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&file_path, b"hi").unwrap();
+
+        assert_eq!(
+            resolve_explorer_reveal_target(&format!("  \"{}\"  ", file_path.display()), &fallback),
+            Some(ExplorerRevealTarget::SelectFile(file_path.clone()))
+        );
+        assert_eq!(
+            resolve_explorer_reveal_target(&sub_dir.to_string_lossy(), &fallback),
+            Some(ExplorerRevealTarget::OpenDir(sub_dir.clone()))
+        );
+        let missing = sub_dir.join("deleted.zip");
+        assert_eq!(
+            resolve_explorer_reveal_target(&missing.to_string_lossy(), &fallback),
+            Some(ExplorerRevealTarget::OpenDir(sub_dir.clone()))
+        );
+        assert_eq!(
+            resolve_explorer_reveal_target("", &fallback),
+            Some(ExplorerRevealTarget::OpenDir(fallback.clone()))
+        );
+        assert_eq!(
+            resolve_explorer_reveal_target("Z:\\definitely_missing_edgey_path\\x.bin", &fallback),
+            Some(ExplorerRevealTarget::OpenDir(fallback.clone()))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplorerRevealTarget {
+    SelectFile(PathBuf),
+    OpenDir(PathBuf),
+}
+
+fn resolve_explorer_reveal_target(
+    raw_path: &str,
+    fallback_dir: &std::path::Path,
+) -> Option<ExplorerRevealTarget> {
+    let trimmed = raw_path.trim().trim_matches('"').trim();
+    if !trimmed.is_empty() {
+        let normalized = trimmed.replace('/', "\\");
+        let p = PathBuf::from(&normalized);
+        if p.is_file() {
+            return Some(ExplorerRevealTarget::SelectFile(p));
+        }
+        if p.is_dir() {
+            return Some(ExplorerRevealTarget::OpenDir(p));
+        }
+        for anc in p.ancestors().skip(1) {
+            if !anc.as_os_str().is_empty() && anc.is_dir() {
+                return Some(ExplorerRevealTarget::OpenDir(anc.to_path_buf()));
+            }
+        }
+    }
+    if fallback_dir.is_dir() {
+        Some(ExplorerRevealTarget::OpenDir(fallback_dir.to_path_buf()))
+    } else {
+        None
     }
 }

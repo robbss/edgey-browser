@@ -1044,10 +1044,17 @@ pub fn build_resolve_target_js(ref_id: Option<&str>, selector: Option<&str>) -> 
   if (!el) return {{ ok: false, error: refKey ? ('Ref @' + refKey + ' not found. Run snapshot again.') : ('Selector not found: ' + sel) }};
   try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
   const r = el.getBoundingClientRect();
+  const rawLbl = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
+  const label = rawLbl.slice(0, 36);
   return {{
     ok: true,
     x: Math.round(r.left + r.width / 2),
     y: Math.round(r.top + r.height / 2),
+    rx: Math.round(r.left),
+    ry: Math.round(r.top),
+    rw: Math.round(r.width),
+    rh: Math.round(r.height),
+    label,
     tag: el.tagName.toLowerCase(),
     isInput: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
   }};
@@ -1080,7 +1087,18 @@ pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str) -
   }}
   el.dispatchEvent(new Event('input', {{ bubbles: true }}));
   el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return {{ ok: true }};
+  const r = el.getBoundingClientRect();
+  const rawLbl = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
+  return {{
+    ok: true,
+    x: Math.round(r.left + r.width / 2),
+    y: Math.round(r.top + r.height / 2),
+    rx: Math.round(r.left),
+    ry: Math.round(r.top),
+    rw: Math.round(r.width),
+    rh: Math.round(r.height),
+    label: rawLbl.slice(0, 36)
+  }};
 }})()"#
     )
 }
@@ -1102,9 +1120,221 @@ pub fn build_select_js(ref_id: Option<&str>, selector: Option<&str>, value: &str
   el.value = opt.value;
   el.dispatchEvent(new Event('input', {{ bubbles: true }}));
   el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return {{ ok: true, value: opt.value }};
+  const r = el.getBoundingClientRect();
+  const rawLbl = (el.getAttribute('aria-label') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
+  return {{
+    ok: true,
+    value: opt.value,
+    x: Math.round(r.left + r.width / 2),
+    y: Math.round(r.top + r.height / 2),
+    rx: Math.round(r.left),
+    ry: Math.round(r.top),
+    rw: Math.round(r.width),
+    rh: Math.round(r.height),
+    label: rawLbl.slice(0, 36)
+  }};
 }})()"#
     )
+}
+
+pub fn build_agent_visual_js(
+    action: &str,
+    label: &str,
+    coords: Option<(f64, f64)>,
+    rect: Option<(f64, f64, f64, f64)>,
+    ripple: bool,
+) -> String {
+    let payload = serde_json::json!({
+        "action": action,
+        "label": label,
+        "x": coords.map(|c| c.0),
+        "y": coords.map(|c| c.1),
+        "rx": rect.map(|r| r.0),
+        "ry": rect.map(|r| r.1),
+        "rw": rect.map(|r| r.2),
+        "rh": rect.map(|r| r.3),
+        "ripple": ripple,
+    });
+    let payload_json = payload.to_string();
+    format!(
+        r##"(() => {{
+  const p = {payload_json};
+  let st = window.__edgeyAgentHud;
+  let host = document.getElementById('__edgey-agent-hud');
+  if (!st || !host || !host.isConnected) {{
+    if (host) host.remove();
+    host = document.createElement('div');
+    host.id = '__edgey-agent-hud';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    const root = host.attachShadow({{ mode: 'open' }});
+    const style = document.createElement('style');
+    style.textContent = `
+      .border {{
+        position: fixed; inset: 0; pointer-events: none;
+        border: 2px solid rgba(16, 185, 129, 0.72);
+        box-shadow: inset 0 0 24px rgba(16, 185, 129, 0.22);
+        opacity: 0; transition: opacity 280ms ease;
+      }}
+      .border.active {{
+        opacity: 1;
+        animation: edgeyHudPulse 1.8s ease-in-out infinite;
+      }}
+      .border.dim {{ opacity: 0.28; animation: none; }}
+      @keyframes edgeyHudPulse {{
+        0%, 100% {{ box-shadow: inset 0 0 20px rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.62); }}
+        50% {{ box-shadow: inset 0 0 34px rgba(16, 185, 129, 0.30); border-color: rgba(52, 211, 153, 0.90); }}
+      }}
+      .whisper {{
+        position: fixed; left: 16px; bottom: 16px; pointer-events: none;
+        display: flex; align-items: center; gap: 8px;
+        padding: 6px 12px; border-radius: 999px;
+        background: rgba(16, 18, 23, 0.94);
+        border: 1px solid rgba(16, 185, 129, 0.38);
+        color: #f1f5f9;
+        font: 500 12px/1.2 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+        opacity: 0; transform: translateY(6px);
+        transition: opacity 200ms ease, transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+        max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }}
+      .whisper.show {{ opacity: 1; transform: translateY(0); }}
+      .dot {{
+        width: 7px; height: 7px; border-radius: 999px; background: #10b981; flex-shrink: 0;
+        box-shadow: 0 0 8px rgba(16, 185, 129, 0.8);
+      }}
+      .cursor {{
+        position: fixed; left: 0; top: 0; pointer-events: none;
+        display: flex; align-items: flex-start; gap: 2px;
+        opacity: 0;
+        transition: transform 190ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease;
+        will-change: transform;
+      }}
+      .cursor.show {{ opacity: 1; }}
+      .cursor-arrow {{
+        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
+        transition: transform 90ms ease;
+      }}
+      .cursor.click .cursor-arrow {{ transform: scale(0.84) translate(-1px, -1px); }}
+      .cursor-tag {{
+        margin-top: 14px; margin-left: -4px;
+        padding: 2px 7px; border-radius: 999px;
+        background: #10b981; color: #032217;
+        font: 700 10px/1.2 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+        letter-spacing: 0.01em;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      }}
+      .hl {{
+        position: fixed; pointer-events: none; border-radius: 5px;
+        border: 1.5px solid #34d399;
+        background: rgba(16, 185, 129, 0.10);
+        opacity: 0; transition: opacity 260ms ease;
+      }}
+      .hl.show {{ opacity: 1; }}
+      .ripple {{
+        position: fixed; width: 12px; height: 12px; border-radius: 999px;
+        border: 2px solid #34d399;
+        transform: translate(-50%, -50%) scale(0.5);
+        opacity: 0.95; pointer-events: none;
+        animation: edgeyRipple 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }}
+      @keyframes edgeyRipple {{
+        to {{ transform: translate(-50%, -50%) scale(4.2); opacity: 0; }}
+      }}
+    `;
+    const border = document.createElement('div');
+    border.className = 'border';
+    const hl = document.createElement('div');
+    hl.className = 'hl';
+    const whisper = document.createElement('div');
+    whisper.className = 'whisper';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const wText = document.createElement('span');
+    whisper.appendChild(dot);
+    whisper.appendChild(wText);
+    const cursor = document.createElement('div');
+    cursor.className = 'cursor';
+    cursor.innerHTML = `<svg class="cursor-arrow" width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M5 3L19 10.5L12 12.6L9.2 19.5L5 3Z" fill="#10b981" stroke="#ecfdf5" stroke-width="1.6" stroke-linejoin="round"/></svg><span class="cursor-tag">Claude</span>`;
+    root.appendChild(style);
+    root.appendChild(border);
+    root.appendChild(hl);
+    root.appendChild(whisper);
+    root.appendChild(cursor);
+    (document.documentElement || document.body).appendChild(host);
+    st = {{
+      host, root, border, hl, whisper, wText, cursor,
+      x: Math.round(window.innerWidth / 2),
+      y: Math.round(window.innerHeight / 2),
+      dimTimer: null, hideTimer: null, hlTimer: null, clickTimer: null
+    }};
+    window.__edgeyAgentHud = st;
+  }}
+
+  const txt = p.label ? `${{p.action}} ${{p.label}}` : p.action;
+  st.wText.textContent = `Claude · ${{txt}}`;
+  st.border.classList.remove('dim');
+  st.border.classList.add('active');
+  st.whisper.classList.add('show');
+
+  let tx = p.x, ty = p.y;
+  if ((tx === null || ty === null) && p.action === 'Typing' && document.activeElement && document.activeElement !== document.body) {{
+    const r = document.activeElement.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {{
+      tx = Math.round(r.left + Math.min(r.width / 2, 120));
+      ty = Math.round(r.top + r.height / 2);
+    }}
+  }}
+  if (typeof tx === 'number' && typeof ty === 'number') {{
+    st.x = tx; st.y = ty;
+    st.cursor.style.transform = `translate(${{Math.round(tx)}}px, ${{Math.round(ty)}}px)`;
+    st.cursor.classList.add('show');
+    if (p.ripple) {{
+      st.cursor.classList.add('click');
+      clearTimeout(st.clickTimer);
+      st.clickTimer = setTimeout(() => st.cursor.classList.remove('click'), 130);
+      const rip = document.createElement('div');
+      rip.className = 'ripple';
+      rip.style.left = `${{Math.round(tx)}}px`;
+      rip.style.top = `${{Math.round(ty)}}px`;
+      st.root.appendChild(rip);
+      setTimeout(() => rip.remove(), 520);
+    }}
+  }}
+
+  if (typeof p.rx === 'number' && typeof p.ry === 'number' && typeof p.rw === 'number' && typeof p.rh === 'number' && p.rw > 0 && p.rh > 0) {{
+    st.hl.style.left = `${{Math.max(0, Math.round(p.rx) - 3)}}px`;
+    st.hl.style.top = `${{Math.max(0, Math.round(p.ry) - 3)}}px`;
+    st.hl.style.width = `${{Math.round(p.rw) + 6}}px`;
+    st.hl.style.height = `${{Math.round(p.rh) + 6}}px`;
+    st.hl.classList.add('show');
+    clearTimeout(st.hlTimer);
+    st.hlTimer = setTimeout(() => st.hl.classList.remove('show'), 950);
+  }}
+
+  clearTimeout(st.dimTimer);
+  clearTimeout(st.hideTimer);
+  st.dimTimer = setTimeout(() => {{
+    st.border.classList.remove('active');
+    st.border.classList.add('dim');
+    st.whisper.classList.remove('show');
+  }}, 1800);
+  st.hideTimer = setTimeout(() => {{
+    st.border.classList.remove('active', 'dim');
+    st.cursor.classList.remove('show');
+  }}, 5000);
+}})()"##
+    )
+}
+
+pub fn build_agent_visual_visibility_js(visible: bool) -> String {
+    let disp = if visible { "" } else { "none" };
+    format!(
+        "(() => {{ const el = document.getElementById('__edgey-agent-hud'); if (el) el.style.display = '{disp}'; return true; }})()"
+    )
+}
+
+pub fn build_remove_agent_visual_js() -> String {
+    "(() => { const el = document.getElementById('__edgey-agent-hud'); if (el) el.remove(); delete window.__edgeyAgentHud; return true; })()".to_string()
 }
 
 pub fn build_wait_for_js(selector: Option<&str>, text: Option<&str>, timeout_ms: u64) -> String {
@@ -1364,5 +1594,28 @@ mod tests {
             assert_eq!(r2.result.get("owner").and_then(|v| v.as_i64()), Some(2));
             s2.abort();
         });
+    }
+
+    #[test]
+    fn agent_visual_js_builders_produce_valid_snippets() {
+        let show = build_agent_visual_js(
+            "Clicking",
+            "'Sign in'",
+            Some((120.0, 340.0)),
+            Some((80.0, 320.0, 90.0, 40.0)),
+            true,
+        );
+        assert!(show.contains("__edgey-agent-hud"));
+        assert!(show.contains("attachShadow"));
+        assert!(show.contains("'Sign in'"));
+        assert!(show.contains("\"ripple\":true"));
+
+        let hide = build_agent_visual_visibility_js(false);
+        assert!(hide.contains("display = 'none'"));
+        let unhide = build_agent_visual_visibility_js(true);
+        assert!(unhide.contains("display = ''"));
+
+        let rm = build_remove_agent_visual_js();
+        assert!(rm.contains("delete window.__edgeyAgentHud"));
     }
 }

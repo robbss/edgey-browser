@@ -206,10 +206,17 @@ async fn emit_snapshot(
         let can_pause = is_live || is_init;
         let can_resume = is_paused || (stats.finished && !is_live);
 
+        let candidate = downloads_dir.join(&name);
+        let output_path = if !name.is_empty() && candidate.exists() {
+            candidate
+        } else {
+            downloads_dir.clone()
+        };
+
         snaps.push(TorrentSnapshot {
             torrent_id: id,
             name,
-            output_dir: downloads_dir.to_string_lossy().to_string(),
+            output_dir: output_path.to_string_lossy().to_string(),
             received_bytes: stats.progress_bytes,
             total_bytes: stats.total_bytes,
             speed_bps,

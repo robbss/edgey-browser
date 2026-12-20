@@ -61,6 +61,9 @@ const GESTURE_JS: &str = include_str!("../assets/gesture_inject.js");
 const AUTOFILL_JS: &str = include_str!("../assets/autofill_inject.js");
 const ZAPPER_JS: &str = include_str!("../assets/zapper_inject.js");
 const READER_JS: &str = include_str!("../assets/reader_inject.js");
+const FORMAT_JS: &str = include_str!("../assets/format_inject.js");
+const RECORDER_JS: &str = include_str!("../assets/recorder_inject.js");
+const POPUP_SHIELD_JS: &str = include_str!("../assets/popup_shield_inject.js");
 
 pub fn create_webview_environment(
     _hwnd: HWND,
@@ -213,6 +216,7 @@ pub fn create_tab_webview(
     initial_url: String,
     adblock: Arc<AdblockService>,
     is_private: bool,
+    profile_name: Option<String>,
 ) {
     let env_for_block = env.clone();
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -246,6 +250,8 @@ pub fn create_tab_webview(
             unsafe {
                 let g_script = HSTRING::from(GESTURE_JS);
                 let _ = webview.AddScriptToExecuteOnDocumentCreated(&g_script, None);
+                let p_script = HSTRING::from(POPUP_SHIELD_JS);
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&p_script, None);
                 if !is_private {
                     let a_script = HSTRING::from(AUTOFILL_JS);
                     let _ = webview.AddScriptToExecuteOnDocumentCreated(&a_script, None);
@@ -271,6 +277,7 @@ pub fn create_tab_webview(
             )));
 
             let cached_src_nav = cached_source.clone();
+            let adblock_nav = adblock.clone();
             let nav_start = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                 if let Some(args) = args {
                     let mut pw = windows_core::PWSTR::null();
@@ -305,6 +312,20 @@ pub fn create_tab_webview(
                             return Ok(());
                         }
                         if uri.starts_with("http://") || uri.starts_with("https://") {
+                            let (prev_src, prev_host) = cached_src_nav
+                                .read()
+                                .map(|g| (g.0.clone(), g.1.clone()))
+                                .unwrap_or_default();
+                            if !prev_host.is_empty()
+                                && !crate::app::consume_allowed_popup_url(&uri)
+                                && adblock_nav.should_block_top_navigation(&uri, &prev_src, &prev_host)
+                            {
+                                unsafe {
+                                    let _ = args.SetCancel(true);
+                                }
+                                enqueue_event(AppEvent::PopupBlocked { tab_id, url: uri });
+                                return Ok(());
+                            }
                             if let Ok(mut g) = cached_src_nav.write() {
                                 *g = (uri.clone(), extract_host(&uri));
                             }
@@ -375,20 +396,66 @@ pub fn create_tab_webview(
                     Ok(())
                 }));
 
-            let new_win = NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+            let adblock_nw = adblock.clone();
+            let cached_src_nw = cached_source.clone();
+            let last_cross_popup_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+            let new_win = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut pw = windows_core::PWSTR::null();
-                    if unsafe { args.Uri(&mut pw) }.is_ok() {
-                        let uri = take_pwstr(pw);
-                        if !uri.is_empty() {
-                            unsafe {
-                                let _ = args.SetHandled(true);
+                    let uri = if unsafe { args.Uri(&mut pw) }.is_ok() {
+                        take_pwstr(pw)
+                    } else {
+                        String::new()
+                    };
+                    let mut user_init = windows_core::BOOL(0);
+                    unsafe {
+                        let _ = args.IsUserInitiated(&mut user_init);
+                        let _ = args.SetHandled(true);
+                    }
+
+                    let (source_url, page_host) = cached_src_nw
+                        .read()
+                        .map(|g| (g.0.clone(), g.1.clone()))
+                        .unwrap_or_default();
+                    let shield_on = adblock_nw.is_host_enabled(&page_host);
+                    let target_host = extract_host(&uri);
+                    let is_cross_site = !page_host.is_empty()
+                        && !target_host.is_empty()
+                        && !target_host.eq_ignore_ascii_case(&page_host)
+                        && !target_host.ends_with(&format!(".{page_host}"))
+                        && !page_host.ends_with(&format!(".{target_host}"));
+
+                    let is_burst = if is_cross_site {
+                        last_cross_popup_at
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500))
+                    } else {
+                        false
+                    };
+
+                    let allowed_override = !uri.is_empty() && crate::app::consume_allowed_popup_url(&uri);
+                    if !allowed_override
+                        && shield_on
+                        && (!user_init.as_bool()
+                            || adblock_nw.should_block_popup(&uri, &source_url, &page_host)
+                            || is_burst)
+                    {
+                        enqueue_event(AppEvent::PopupBlocked { tab_id, url: uri });
+                        return Ok(());
+                    }
+
+                    if !uri.is_empty() {
+                        if is_cross_site {
+                            if let Ok(mut g) = last_cross_popup_at.lock() {
+                                *g = Some(std::time::Instant::now());
                             }
-                            enqueue_event(AppEvent::NewTab {
-                                url: uri,
-                                activate: true,
-                            });
                         }
+                        enqueue_event(AppEvent::NewTab {
+                            url: uri,
+                            activate: true,
+                        });
                     }
                 }
                 Ok(())
@@ -642,10 +709,19 @@ pub fn create_tab_webview(
     ));
 
     unsafe {
-        if is_private {
+        let has_profile = !is_private
+            && profile_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if is_private || has_profile {
             if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
                 if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
-                    let _ = opts.SetIsInPrivateModeEnabled(true);
+                    if is_private {
+                        let _ = opts.SetIsInPrivateModeEnabled(true);
+                    } else if let Some(ref pname) = profile_name {
+                        let h = HSTRING::from(pname.trim());
+                        let _ = opts.SetProfileName(&h);
+                    }
                     let _ = env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler);
                     return;
                 }
@@ -1122,6 +1198,27 @@ pub fn clear_origin_site_data(webview: &ICoreWebView2, origin: String) {
         let p = HSTRING::from(params);
         let _ = webview.CallDevToolsProtocolMethod(&method, &p, &handler);
     }
+}
+
+pub fn capture_tab_preview(webview: &ICoreWebView2, tab_id: u64) {
+    let params = serde_json::json!({
+        "format": "jpeg",
+        "quality": 45,
+        "optimizeForSpeed": true,
+    })
+    .to_string();
+    call_cdp_method(webview, "Page.captureScreenshot", &params, move |res| {
+        if let Ok(val) = res {
+            if let Some(b64) = val.get("data").and_then(|v| v.as_str()) {
+                if !b64.is_empty() {
+                    enqueue_event(AppEvent::TabPreviewCaptured {
+                        tab_id,
+                        data_url: format!("data:image/jpeg;base64,{b64}"),
+                    });
+                }
+            }
+        }
+    });
 }
 
 pub fn capture_screenshot(webview: &ICoreWebView2, full_page: bool, save_to_file: bool) {
@@ -1804,6 +1901,50 @@ pub fn webview_reload(webview: &ICoreWebView2) {
 pub fn webview_stop(webview: &ICoreWebView2) {
     unsafe {
         let _ = webview.Stop();
+    }
+}
+
+pub fn inject_auto_formatter(webview: &ICoreWebView2) {
+    let h = HSTRING::from(FORMAT_JS);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn inject_recorder(webview: &ICoreWebView2, step_count: usize) {
+    let script = format!(
+        "{RECORDER_JS}\nif (typeof window.__edgeyStartRecorder === 'function') {{ window.__edgeyStartRecorder({step_count}); }}"
+    );
+    let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn update_recorder_count(webview: &ICoreWebView2, step_count: usize) {
+    let script = format!(
+        "if (typeof window.__edgeyUpdateRecorderCount === 'function') {{ window.__edgeyUpdateRecorderCount({step_count}); }}"
+    );
+    let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn stop_recorder(webview: &ICoreWebView2) {
+    let h = HSTRING::from(
+        "if (typeof window.__edgeyStopRecorder === 'function') { window.__edgeyStopRecorder(); }",
+    );
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn set_popup_shield_paused(webview: &ICoreWebView2, paused: bool) {
+    let script = format!("window.__edgeyShieldPaused = {paused};");
+    let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
     }
 }
 

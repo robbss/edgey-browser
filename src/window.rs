@@ -1,11 +1,13 @@
 use crate::adblock::AdblockService;
 use crate::app::{
-    drain_events, enqueue_event, focus_active_webview, hide_overlay_without_focus,
-    install_app_state, is_active_tab_pdf, layout_webviews, push_chrome_state, start_webview_init,
-    with_app_state, AppEvent, AppState, GestureContextPayload, OverlayMode, WM_APP_DISPATCH,
+    active_device_stage_layout, drain_events, enqueue_event, focus_active_webview,
+    hide_overlay_without_focus, install_app_state, is_active_tab_pdf, layout_webviews,
+    push_chrome_state, start_webview_init, with_app_state, AppEvent, AppState,
+    GestureContextPayload, OverlayMode, WM_APP_DISPATCH,
 };
 use crate::config::{default_config_path, Config};
 use crate::gestures::{default_config_dir, default_gestures_path, GestureConfig};
+use crate::macros::{default_macros_path, MacroConfig};
 use crate::overlay::create_overlay_window;
 use crate::storage::{Storage, WindowPlacement};
 use crate::vault::VaultService;
@@ -20,8 +22,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetMonitorInfoW, GetStockObject, LineTo, MonitorFromRect, MonitorFromWindow, MoveToEx,
+    Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -34,7 +41,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPlacement, SetWindowPos,
@@ -44,8 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     WH_MOUSE_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
-    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_MOVE, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_MOVE,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SIZE, WM_TIMER,
     WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{w, BOOL, PCWSTR};
@@ -359,6 +367,8 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
     let config_path = default_config_path();
     let config = Config::load_or_create(&config_path);
     let gestures = GestureConfig::load_or_create(&default_gestures_path());
+    let macros_path = default_macros_path();
+    let macros = MacroConfig::load_or_create(&macros_path);
     let filters_dir = config_dir.join("filters");
     let _ = std::fs::create_dir_all(&filters_dir);
     let adblock = Arc::new(AdblockService::new(Some(&filters_dir)));
@@ -481,8 +491,11 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         overlay_selected: 0,
         overlay_query: String::new(),
         overlay_allow_autocomplete: false,
+        preview_tab_id: None,
+        preview_anchor_dip: None,
         pending_save_login: None,
         pending_settings_css_host: None,
+        pending_settings_section: None,
         omnibox_rect_dip: None,
         tabs: Vec::new(),
         active_tab_id: 0,
@@ -509,6 +522,10 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         vault: VaultService::new(),
         search_keywords,
         gestures,
+        macros,
+        macros_path,
+        recording: None,
+        pending_recorded_flow: None,
         adblock,
         pending_events: VecDeque::new(),
         agent_connected_count: 0,
@@ -910,6 +927,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             OverlayMode::Palette
                                 | OverlayMode::Find
                                 | OverlayMode::Menu
+                                | OverlayMode::BrandMenu
                                 | OverlayMode::Prompt
                                 | OverlayMode::QrCode
                         )
@@ -926,6 +944,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             with_app_state(|st| {
                 hide_overlay_without_focus(st);
             });
+            LRESULT(0)
+        }
+
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_PAINT => {
+            paint_window_stage(hwnd);
             LRESULT(0)
         }
 
@@ -1101,6 +1126,460 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
 
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> COLORREF {
+    let k = t.clamp(0.0, 1.0);
+    let ch = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * k).round() as u8 };
+    rgb(ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2))
+}
+
+fn paint_window_stage(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_invalid() {
+            return;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        let width = (rc.right - rc.left).max(1);
+        let height = (rc.bottom - rc.top).max(1);
+
+        let stage_info = with_app_state(|st| {
+            st.try_borrow().ok().map(|s| {
+                (
+                    s.dpi.max(96) as f32 / 96.0,
+                    active_device_stage_layout(&s, width, height),
+                )
+            })
+        })
+        .flatten();
+
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
+        let old_bmp = SelectObject(mem_dc, mem_bmp.into());
+
+        if let Some((scale, Some(layout))) = stage_info {
+            let stage_top = layout.stage_px.1;
+            // Top bar fallback fill
+            if stage_top > 0 {
+                let top_br = CreateSolidBrush(rgb(16, 18, 23));
+                let top_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: stage_top,
+                };
+                FillRect(mem_dc, &top_rc, top_br);
+                let _ = DeleteObject(top_br.into());
+            }
+
+            // Deep obsidian studio backdrop
+            let bg_rgb = (9u8, 11u8, 16u8);
+            let bg_br = CreateSolidBrush(rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2));
+            let stage_rc = RECT {
+                left: 0,
+                top: stage_top,
+                right: width,
+                bottom: height,
+            };
+            FillRect(mem_dc, &stage_rc, bg_br);
+            let _ = DeleteObject(bg_br.into());
+
+            let (bl, bt, br, bb) = layout.bezel_px;
+            let (vl, vt, vr, vb) = layout.viewport_px;
+
+            // Dot-grid matrix across the studio stage (skip inside device bezel)
+            let dot_step = (24.0 * scale).round().max(16.0) as i32;
+            let dot_sz = (1.5 * scale).round().max(1.0) as i32;
+            let dot_br = CreateSolidBrush(rgb(28, 35, 51));
+            let mut y = stage_top + dot_step / 2;
+            while y < height {
+                let mut x = dot_step / 2;
+                while x < width {
+                    let inside_bezel = x >= bl && x <= br && y >= bt && y <= bb;
+                    if !inside_bezel {
+                        let drc = RECT {
+                            left: x,
+                            top: y,
+                            right: x + dot_sz,
+                            bottom: y + dot_sz,
+                        };
+                        FillRect(mem_dc, &drc, dot_br);
+                    }
+                    x += dot_step;
+                }
+                y += dot_step;
+            }
+            let _ = DeleteObject(dot_br.into());
+
+            // Accent color per device class
+            let accent_rgb: (u8, u8, u8) = match layout.frame_kind {
+                crate::devtools::DeviceFrameKind::PhoneIPhone
+                | crate::devtools::DeviceFrameKind::PhonePixel => (16, 185, 129), // emerald
+                crate::devtools::DeviceFrameKind::Tablet => (56, 189, 248),       // sky
+                crate::devtools::DeviceFrameKind::Monitor => (129, 140, 248),     // indigo
+            };
+
+            // Subtle alignment guide hairlines aligned with viewport edges
+            let guide_pen = CreatePen(PS_SOLID, 1, rgb(22, 28, 42));
+            let old_pen = SelectObject(mem_dc, guide_pen.into());
+            let _ = MoveToEx(mem_dc, 0, vt, None);
+            let _ = LineTo(mem_dc, width, vt);
+            let _ = MoveToEx(mem_dc, 0, vb, None);
+            let _ = LineTo(mem_dc, width, vb);
+            let _ = MoveToEx(mem_dc, vl, stage_top, None);
+            let _ = LineTo(mem_dc, vl, height);
+            let _ = MoveToEx(mem_dc, vr, stage_top, None);
+            let _ = LineTo(mem_dc, vr, height);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(guide_pen.into());
+
+            // Stepped concentric ambient halo glow around device bezel
+            let null_br = GetStockObject(NULL_BRUSH);
+            let old_br_glow = SelectObject(mem_dc, null_br);
+            for i in (1..=6).rev() {
+                let spread = (i as f32 * 5.5 * scale).round() as i32;
+                let t = match i {
+                    1 => 0.34,
+                    2 => 0.23,
+                    3 => 0.15,
+                    4 => 0.09,
+                    5 => 0.05,
+                    _ => 0.025,
+                };
+                let glow_col = lerp_rgb(bg_rgb, accent_rgb, t);
+                let g_pen = CreatePen(PS_SOLID, (3.0 * scale).round().max(2.0) as i32, glow_col);
+                let op = SelectObject(mem_dc, g_pen.into());
+                let rad = (layout.bezel_radius_px + spread) * 2;
+                let _ = RoundRect(
+                    mem_dc,
+                    bl - spread,
+                    bt - spread,
+                    br + spread,
+                    bb + spread,
+                    rad,
+                    rad,
+                );
+                SelectObject(mem_dc, op);
+                let _ = DeleteObject(g_pen.into());
+            }
+            SelectObject(mem_dc, old_br_glow);
+
+            if layout.show_frame {
+                // Brushed titanium outer bezel
+                let frame_br = CreateSolidBrush(rgb(21, 25, 35));
+                let rim_pen = CreatePen(
+                    PS_SOLID,
+                    (2.0 * scale).round().max(1.0) as i32,
+                    rgb(64, 75, 98),
+                );
+                let ob = SelectObject(mem_dc, frame_br.into());
+                let op = SelectObject(mem_dc, rim_pen.into());
+                let diam = layout.bezel_radius_px * 2;
+                let _ = RoundRect(mem_dc, bl, bt, br, bb, diam, diam);
+                SelectObject(mem_dc, op);
+                SelectObject(mem_dc, ob);
+                let _ = DeleteObject(rim_pen.into());
+                let _ = DeleteObject(frame_br.into());
+
+                // Inner metallic screen cutout border
+                let cutout_pen = CreatePen(PS_SOLID, 1, rgb(6, 8, 12));
+                let ob2 = SelectObject(mem_dc, null_br);
+                let op2 = SelectObject(mem_dc, cutout_pen.into());
+                let _ = Rectangle(mem_dc, vl - 1, vt - 1, vr + 1, vb + 1);
+                SelectObject(mem_dc, op2);
+                SelectObject(mem_dc, ob2);
+                let _ = DeleteObject(cutout_pen.into());
+
+                // Hardware details per device kind
+                match layout.frame_kind {
+                    crate::devtools::DeviceFrameKind::PhoneIPhone => {
+                        let hw_br = CreateSolidBrush(rgb(5, 7, 11));
+                        let hw_pen = CreatePen(PS_SOLID, 1, rgb(42, 52, 70));
+                        let ob3 = SelectObject(mem_dc, hw_br.into());
+                        let op3 = SelectObject(mem_dc, hw_pen.into());
+
+                        // Side volume/power button nubs
+                        let nub_w = (3.0 * scale).round().max(2.0) as i32;
+                        if !layout.rotated {
+                            let y1 = bt + ((bb - bt) as f32 * 0.22) as i32;
+                            let y2 = bt + ((bb - bt) as f32 * 0.30) as i32;
+                            let pwr = bt + ((bb - bt) as f32 * 0.26) as i32;
+                            let _ = Rectangle(mem_dc, bl - nub_w, y1, bl, y1 + (28.0 * scale) as i32);
+                            let _ = Rectangle(mem_dc, bl - nub_w, y2, bl, y2 + (28.0 * scale) as i32);
+                            let _ = Rectangle(mem_dc, br, pwr, br + nub_w, pwr + (42.0 * scale) as i32);
+
+                            // Dynamic Island pill
+                            let iw = (76.0 * scale).round() as i32;
+                            let ih = (14.0 * scale).round() as i32;
+                            let ix = (bl + br - iw) / 2;
+                            let iy = bt + ((vt - bt - ih) / 2);
+                            let _ = RoundRect(mem_dc, ix, iy, ix + iw, iy + ih, ih, ih);
+
+                            // Camera lens glint
+                            let cam_r = (3.0 * scale).round().max(2.0) as i32;
+                            let cx = ix + iw - (12.0 * scale).round() as i32;
+                            let cy = iy + ih / 2;
+                            let cam_br = CreateSolidBrush(rgb(36, 99, 135));
+                            let oc = SelectObject(mem_dc, cam_br.into());
+                            let _ = Ellipse(mem_dc, cx - cam_r, cy - cam_r, cx + cam_r, cy + cam_r);
+                            SelectObject(mem_dc, oc);
+                            let _ = DeleteObject(cam_br.into());
+
+                            // Home indicator bar
+                            let bar_w = (96.0 * scale).round() as i32;
+                            let bar_h = (4.0 * scale).round().max(3.0) as i32;
+                            let bx = (bl + br - bar_w) / 2;
+                            let by = vb + ((bb - vb - bar_h) / 2);
+                            let ind_br = CreateSolidBrush(rgb(96, 108, 132));
+                            let oi = SelectObject(mem_dc, ind_br.into());
+                            let _ = RoundRect(mem_dc, bx, by, bx + bar_w, by + bar_h, bar_h, bar_h);
+                            SelectObject(mem_dc, oi);
+                            let _ = DeleteObject(ind_br.into());
+                        } else {
+                            // Landscape Dynamic Island on left bezel + home bar on right bezel
+                            let iw = (14.0 * scale).round() as i32;
+                            let ih = (72.0 * scale).round() as i32;
+                            let ix = bl + ((vl - bl - iw) / 2);
+                            let iy = (bt + bb - ih) / 2;
+                            let _ = RoundRect(mem_dc, ix, iy, ix + iw, iy + ih, iw, iw);
+
+                            let bar_w = (4.0 * scale).round().max(3.0) as i32;
+                            let bar_h = (88.0 * scale).round() as i32;
+                            let bx = vr + ((br - vr - bar_w) / 2);
+                            let by = (bt + bb - bar_h) / 2;
+                            let ind_br = CreateSolidBrush(rgb(96, 108, 132));
+                            let oi = SelectObject(mem_dc, ind_br.into());
+                            let _ = RoundRect(mem_dc, bx, by, bx + bar_w, by + bar_h, bar_w, bar_w);
+                            SelectObject(mem_dc, oi);
+                            let _ = DeleteObject(ind_br.into());
+                        }
+
+                        SelectObject(mem_dc, op3);
+                        SelectObject(mem_dc, ob3);
+                        let _ = DeleteObject(hw_pen.into());
+                        let _ = DeleteObject(hw_br.into());
+                    }
+                    crate::devtools::DeviceFrameKind::PhonePixel => {
+                        let cam_br = CreateSolidBrush(rgb(18, 28, 44));
+                        let cam_pen = CreatePen(PS_SOLID, 1, rgb(64, 84, 112));
+                        let oc = SelectObject(mem_dc, cam_br.into());
+                        let op = SelectObject(mem_dc, cam_pen.into());
+                        let r = (5.0 * scale).round().max(3.0) as i32;
+                        let (cx, cy) = if !layout.rotated {
+                            ((bl + br) / 2, bt + (vt - bt) / 2)
+                        } else {
+                            (bl + (vl - bl) / 2, (bt + bb) / 2)
+                        };
+                        let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+                        SelectObject(mem_dc, op);
+                        SelectObject(mem_dc, oc);
+                        let _ = DeleteObject(cam_pen.into());
+                        let _ = DeleteObject(cam_br.into());
+
+                        // Gesture pill
+                        let ind_br = CreateSolidBrush(rgb(88, 100, 124));
+                        let oi = SelectObject(mem_dc, ind_br.into());
+                        if !layout.rotated {
+                            let bw = (76.0 * scale).round() as i32;
+                            let bh = (3.0 * scale).round().max(2.0) as i32;
+                            let bx = (bl + br - bw) / 2;
+                            let by = vb + (bb - vb - bh) / 2;
+                            let _ = RoundRect(mem_dc, bx, by, bx + bw, by + bh, bh, bh);
+                        } else {
+                            let bw = (3.0 * scale).round().max(2.0) as i32;
+                            let bh = (72.0 * scale).round() as i32;
+                            let bx = vr + (br - vr - bw) / 2;
+                            let by = (bt + bb - bh) / 2;
+                            let _ = RoundRect(mem_dc, bx, by, bx + bw, by + bh, bw, bw);
+                        }
+                        SelectObject(mem_dc, oi);
+                        let _ = DeleteObject(ind_br.into());
+                    }
+                    crate::devtools::DeviceFrameKind::Tablet => {
+                        let cam_br = CreateSolidBrush(rgb(34, 48, 70));
+                        let oc = SelectObject(mem_dc, cam_br.into());
+                        let r = (3.5 * scale).round().max(2.0) as i32;
+                        let (cx, cy) = if !layout.rotated {
+                            ((bl + br) / 2, bt + (vt - bt) / 2)
+                        } else {
+                            (bl + (vl - bl) / 2, (bt + bb) / 2)
+                        };
+                        let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+                        SelectObject(mem_dc, oc);
+                        let _ = DeleteObject(cam_br.into());
+                    }
+                    crate::devtools::DeviceFrameKind::Monitor => {
+                        // Subtle webcam dot
+                        let cam_br = CreateSolidBrush(rgb(44, 58, 86));
+                        let oc = SelectObject(mem_dc, cam_br.into());
+                        let r = (2.5 * scale).round().max(2.0) as i32;
+                        let cx = (bl + br) / 2;
+                        let cy = bt + (vt - bt) / 2;
+                        let _ = Ellipse(mem_dc, cx - r, cy - r, cx + r, cy + r);
+                        SelectObject(mem_dc, oc);
+                        let _ = DeleteObject(cam_br.into());
+
+                        // Minimal aluminum neck + wide studio base stand
+                        let neck_w = (46.0 * scale).round() as i32;
+                        let neck_h = (18.0 * scale).round() as i32;
+                        let base_w = (176.0 * scale).round() as i32;
+                        let base_h = (7.0 * scale).round().max(5.0) as i32;
+                        let stand_br = CreateSolidBrush(rgb(42, 50, 66));
+                        let stand_pen = CreatePen(PS_SOLID, 1, rgb(76, 88, 114));
+                        let osb = SelectObject(mem_dc, stand_br.into());
+                        let osp = SelectObject(mem_dc, stand_pen.into());
+                        let nx = (bl + br - neck_w) / 2;
+                        let _ = Rectangle(mem_dc, nx, bb, nx + neck_w, bb + neck_h);
+                        let bx = (bl + br - base_w) / 2;
+                        let by = bb + neck_h - 1;
+                        let _ = RoundRect(mem_dc, bx, by, bx + base_w, by + base_h, base_h, base_h);
+                        SelectObject(mem_dc, osp);
+                        SelectObject(mem_dc, osb);
+                        let _ = DeleteObject(stand_pen.into());
+                        let _ = DeleteObject(stand_br.into());
+                    }
+                }
+            } else {
+                // Frameless sharp glowing accent border
+                let accent_pen = CreatePen(
+                    PS_SOLID,
+                    (1.5 * scale).round().max(1.0) as i32,
+                    rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2),
+                );
+                let ob = SelectObject(mem_dc, null_br);
+                let op = SelectObject(mem_dc, accent_pen.into());
+                let _ = RoundRect(mem_dc, bl, bt, br, bb, 10, 10);
+                SelectObject(mem_dc, op);
+                SelectObject(mem_dc, ob);
+                let _ = DeleteObject(accent_pen.into());
+            }
+
+            // Crisp corner alignment ticks around bezel
+            let tick_len = (10.0 * scale).round() as i32;
+            let tick_gap = (12.0 * scale).round() as i32;
+            let tick_pen = CreatePen(
+                PS_SOLID,
+                1,
+                lerp_rgb(bg_rgb, accent_rgb, 0.72),
+            );
+            let otp = SelectObject(mem_dc, tick_pen.into());
+            // TL
+            let _ = MoveToEx(mem_dc, bl - tick_gap, bt - tick_gap + tick_len, None);
+            let _ = LineTo(mem_dc, bl - tick_gap, bt - tick_gap);
+            let _ = LineTo(mem_dc, bl - tick_gap + tick_len, bt - tick_gap);
+            // TR
+            let _ = MoveToEx(mem_dc, br + tick_gap - tick_len, bt - tick_gap, None);
+            let _ = LineTo(mem_dc, br + tick_gap, bt - tick_gap);
+            let _ = LineTo(mem_dc, br + tick_gap, bt - tick_gap + tick_len);
+            // BL
+            let _ = MoveToEx(mem_dc, bl - tick_gap, bb + tick_gap - tick_len, None);
+            let _ = LineTo(mem_dc, bl - tick_gap, bb + tick_gap);
+            let _ = LineTo(mem_dc, bl - tick_gap + tick_len, bb + tick_gap);
+            // BR
+            let _ = MoveToEx(mem_dc, br + tick_gap - tick_len, bb + tick_gap, None);
+            let _ = LineTo(mem_dc, br + tick_gap, bb + tick_gap);
+            let _ = LineTo(mem_dc, br + tick_gap, bb + tick_gap - tick_len);
+            SelectObject(mem_dc, otp);
+            let _ = DeleteObject(tick_pen.into());
+
+            // Floating bottom dimension pill
+            let stand_offset = if layout.show_frame
+                && layout.frame_kind == crate::devtools::DeviceFrameKind::Monitor
+            {
+                (30.0 * scale).round() as i32
+            } else {
+                0
+            };
+            let pct = (layout.render_scale * 100.0).round() as u32;
+            let orient = if layout.rotated { "  ·  Landscape" } else { "" };
+            let footer_text = format!(
+                "{}  ·  {} × {}  ·  {}x DPR  ·  {}%{orient}",
+                layout.preset.model_name(),
+                layout.logical_w,
+                layout.logical_h,
+                layout.dpr,
+                pct
+            );
+            let pill_h = (26.0 * scale).round() as i32;
+            let pill_w = ((footer_text.len() as f32 * 7.1 + 28.0) * scale).round() as i32;
+            let pill_x = ((width - pill_w) / 2).max(12);
+            let pill_y = (bb + stand_offset + (12.0 * scale).round() as i32)
+                .min(height - pill_h - (8.0 * scale).round() as i32);
+
+            let pill_br = CreateSolidBrush(rgb(18, 22, 33));
+            let pill_pen = CreatePen(PS_SOLID, 1, lerp_rgb((42, 52, 73), accent_rgb, 0.35));
+            let opb = SelectObject(mem_dc, pill_br.into());
+            let opp = SelectObject(mem_dc, pill_pen.into());
+            let _ = RoundRect(
+                mem_dc,
+                pill_x,
+                pill_y,
+                pill_x + pill_w,
+                pill_y + pill_h,
+                pill_h,
+                pill_h,
+            );
+            SelectObject(mem_dc, opp);
+            SelectObject(mem_dc, opb);
+            let _ = DeleteObject(pill_pen.into());
+            let _ = DeleteObject(pill_br.into());
+
+            let font = CreateFontW(
+                -(11.5 * scale).round() as i32,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(mem_dc, font.into());
+            let _ = SetBkMode(mem_dc, TRANSPARENT);
+            let _ = SetTextColor(mem_dc, rgb(226, 232, 240));
+            let mut text_rc = RECT {
+                left: pill_x,
+                top: pill_y,
+                right: pill_x + pill_w,
+                bottom: pill_y + pill_h,
+            };
+            let mut wide: Vec<u16> = footer_text.encode_utf16().collect();
+            let _ = DrawTextW(
+                mem_dc,
+                &mut wide,
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(mem_dc, old_font);
+            let _ = DeleteObject(font.into());
+        } else {
+            let bg_br = CreateSolidBrush(CARBON_MATTE_BG);
+            FillRect(mem_dc, &rc, bg_br);
+            let _ = DeleteObject(bg_br.into());
+        }
+
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(mem_bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 

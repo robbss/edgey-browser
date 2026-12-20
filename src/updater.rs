@@ -8,7 +8,7 @@ use velopack::{UpdateCheck, UpdateInfo, UpdateManager};
 
 pub const REPO_URL: &str = "https://github.com/robbss/edgey-browser";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PERIODIC_UPDATE_CHECK_SECS: u64 = 4 * 60 * 60;
+pub const PERIODIC_UPDATE_CHECK_SECS: u64 = 15 * 60;
 
 pub fn should_run_periodic_check(status: &UpdateStatus, elapsed_secs: u64) -> bool {
     elapsed_secs >= PERIODIC_UPDATE_CHECK_SECS

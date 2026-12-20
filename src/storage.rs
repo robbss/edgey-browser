@@ -71,6 +71,29 @@ pub struct WorkspaceEntry {
     pub id: i64,
     pub name: String,
     pub position: i64,
+    #[serde(default)]
+    pub isolated: bool,
+}
+
+impl WorkspaceEntry {
+    pub fn webview_profile_name(&self) -> Option<String> {
+        if self.isolated {
+            Some(format!("ws-{}", self.id))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedFlow {
+    pub id: i64,
+    pub name: String,
+    pub start_url: String,
+    pub steps_json: String,
+    pub step_count: usize,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +347,14 @@ impl Storage {
                 completed_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_download_history_started ON download_history(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS recorded_flows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                start_url TEXT NOT NULL DEFAULT '',
+                steps_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -357,6 +388,11 @@ impl Storage {
         );
         let _ = self.conn.execute(
             "ALTER TABLE site_prefs ADD COLUMN disable_js INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Safe migration for per-workspace isolated cookie container profiles
+        let _ = self.conn.execute(
+            "ALTER TABLE workspaces ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1648,7 +1684,7 @@ impl Storage {
     pub fn list_workspaces(&self) -> Vec<WorkspaceEntry> {
         let Ok(mut stmt) = self
             .conn
-            .prepare("SELECT id, name, position FROM workspaces ORDER BY position ASC, id ASC")
+            .prepare("SELECT id, name, position, isolated FROM workspaces ORDER BY position ASC, id ASC")
         else {
             return Vec::new();
         };
@@ -1657,6 +1693,7 @@ impl Storage {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 position: r.get(2)?,
+                isolated: r.get::<_, i64>(3)? != 0,
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -1675,7 +1712,7 @@ impl Storage {
             )
             .unwrap_or(0);
         let _ = self.conn.execute(
-            "INSERT INTO workspaces (name, position) VALUES (?1, ?2)",
+            "INSERT INTO workspaces (name, position, isolated) VALUES (?1, ?2, 0)",
             params![final_name, next_pos],
         );
         let id = self.conn.last_insert_rowid();
@@ -1683,7 +1720,117 @@ impl Storage {
             id,
             name: final_name.to_string(),
             position: next_pos,
+            isolated: false,
         }
+    }
+
+    pub fn set_workspace_isolated(&self, id: i64, isolated: bool) {
+        let _ = self.conn.execute(
+            "UPDATE workspaces SET isolated = ?1 WHERE id = ?2",
+            params![if isolated { 1i64 } else { 0i64 }, id],
+        );
+    }
+
+    pub fn list_recorded_flows(&self) -> Vec<RecordedFlow> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, name, start_url, steps_json, created_at FROM recorded_flows ORDER BY created_at DESC, id DESC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let steps_json: String = r.get(3)?;
+            let step_count = serde_json::from_str::<Vec<serde_json::Value>>(&steps_json)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            Ok(RecordedFlow {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                start_url: r.get(2)?,
+                steps_json,
+                step_count,
+                created_at: r.get(4)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_recorded_flow(&self, id: i64) -> Option<RecordedFlow> {
+        self.conn
+            .query_row(
+                "SELECT id, name, start_url, steps_json, created_at FROM recorded_flows WHERE id = ?1",
+                params![id],
+                |r| {
+                    let steps_json: String = r.get(3)?;
+                    let step_count = serde_json::from_str::<Vec<serde_json::Value>>(&steps_json)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    Ok(RecordedFlow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        start_url: r.get(2)?,
+                        steps_json,
+                        step_count,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn find_recorded_flow_by_name(&self, name: &str) -> Option<RecordedFlow> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT id, name, start_url, steps_json, created_at FROM recorded_flows WHERE LOWER(name) = LOWER(?1) ORDER BY id DESC LIMIT 1",
+                params![clean],
+                |r| {
+                    let steps_json: String = r.get(3)?;
+                    let step_count = serde_json::from_str::<Vec<serde_json::Value>>(&steps_json)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    Ok(RecordedFlow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        start_url: r.get(2)?,
+                        steps_json,
+                        step_count,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn save_recorded_flow(&self, name: &str, start_url: &str, steps_json: &str) -> RecordedFlow {
+        let clean = name.trim();
+        let final_name = if clean.is_empty() { "Untitled Flow" } else { clean };
+        let now = unix_now();
+        let _ = self.conn.execute(
+            "INSERT INTO recorded_flows (name, start_url, steps_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![final_name, start_url.trim(), steps_json, now],
+        );
+        let id = self.conn.last_insert_rowid();
+        let step_count = serde_json::from_str::<Vec<serde_json::Value>>(steps_json)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        RecordedFlow {
+            id,
+            name: final_name.to_string(),
+            start_url: start_url.trim().to_string(),
+            steps_json: steps_json.to_string(),
+            step_count,
+            created_at: now,
+        }
+    }
+
+    pub fn delete_recorded_flow(&self, id: i64) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM recorded_flows WHERE id = ?1", params![id]);
     }
 
     pub fn rename_workspace(&self, id: i64, name: &str) {
@@ -2388,5 +2535,57 @@ mod tests {
 
         db.delete_bookmark_url("https://rust-lang.org");
         assert!(db.search_bookmarks("", 20).is_empty());
+    }
+
+    #[test]
+    fn workspace_isolation_and_profile_name() {
+        let db = Storage::open_in_memory().unwrap();
+        let main = &db.list_workspaces()[0];
+        assert!(!main.isolated);
+        assert_eq!(main.webview_profile_name(), None);
+
+        let work = db.create_workspace("Work");
+        assert!(!work.isolated);
+        assert_eq!(work.webview_profile_name(), None);
+
+        db.set_workspace_isolated(work.id, true);
+        let refreshed = db.list_workspaces();
+        let work_after = refreshed.iter().find(|w| w.id == work.id).unwrap();
+        assert!(work_after.isolated);
+        assert_eq!(
+            work_after.webview_profile_name(),
+            Some(format!("ws-{}", work.id))
+        );
+
+        db.set_workspace_isolated(work.id, false);
+        let work_off = db
+            .list_workspaces()
+            .into_iter()
+            .find(|w| w.id == work.id)
+            .unwrap();
+        assert!(!work_off.isolated);
+        assert_eq!(work_off.webview_profile_name(), None);
+    }
+
+    #[test]
+    fn recorded_flows_crud() {
+        let db = Storage::open_in_memory().unwrap();
+        assert!(db.list_recorded_flows().is_empty());
+        let steps_json = r##"[{"action":"click","selector":"#go"},{"action":"fill","selector":"#q","text":"rust"}]"##;
+        let saved = db.save_recorded_flow("Search Rust", "https://example.com", steps_json);
+        assert_eq!(saved.name, "Search Rust");
+        assert_eq!(saved.start_url, "https://example.com");
+        assert_eq!(saved.step_count, 2);
+
+        let fetched = db.get_recorded_flow(saved.id).unwrap();
+        assert_eq!(fetched.steps_json, steps_json);
+
+        let by_name = db.find_recorded_flow_by_name("search rust").unwrap();
+        assert_eq!(by_name.id, saved.id);
+
+        assert_eq!(db.list_recorded_flows().len(), 1);
+        db.delete_recorded_flow(saved.id);
+        assert!(db.list_recorded_flows().is_empty());
+        assert!(db.get_recorded_flow(saved.id).is_none());
     }
 }

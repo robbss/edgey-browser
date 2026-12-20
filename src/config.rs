@@ -57,6 +57,10 @@ impl MotionMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -74,6 +78,8 @@ pub struct Config {
     pub agent_read_only: bool,
     pub agent_allow_eval: bool,
     pub agent_allow_file_urls: bool,
+    #[serde(default = "default_true")]
+    pub auto_format_json_md: bool,
 }
 
 impl Default for Config {
@@ -93,6 +99,7 @@ impl Default for Config {
             agent_read_only: false,
             agent_allow_eval: true,
             agent_allow_file_urls: false,
+            auto_format_json_md: true,
         }
     }
 }

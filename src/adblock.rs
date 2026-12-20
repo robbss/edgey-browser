@@ -12,6 +12,22 @@ use std::time::UNIX_EPOCH;
 const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
 const CACHE_ENGINE_FILE: &str = "engine.dat";
 const CACHE_STAMP_FILE: &str = "engine.stamp";
+const STRICT_POPUP_HOSTS: &[&str] = &[
+    "1337x.to",
+    "1337x.st",
+    "x1337x.ws",
+    "x1337x.eu",
+    "x1337x.se",
+    "x1337x.gd",
+    "x1337x.so",
+    "x1337x.tw",
+];
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let d = domain.trim().to_ascii_lowercase();
+    h == d || h.ends_with(&format!(".{d}"))
+}
 
 pub struct AdblockService {
     engine: RwLock<Engine>,
@@ -152,6 +168,49 @@ impl AdblockService {
             .read()
             .map(|e| e.check_network_request(&req).should_block())
             .unwrap_or(false)
+    }
+
+    pub fn should_block_popup(&self, popup_url: &str, source_url: &str, page_host: &str) -> bool {
+        if !self.is_host_enabled(page_host) {
+            return false;
+        }
+        let trimmed = popup_url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            return true;
+        }
+        let target_host = crate::omnibox::extract_host(trimmed);
+        if STRICT_POPUP_HOSTS
+            .iter()
+            .any(|d| host_matches_domain(page_host, d))
+            && !target_host.is_empty()
+            && !host_matches_domain(&target_host, page_host)
+            && !host_matches_domain(page_host, &target_host)
+        {
+            return true;
+        }
+        self.should_block(trimmed, source_url, "popup", page_host)
+            || self.should_block(trimmed, source_url, "document", page_host)
+    }
+
+    pub fn should_block_top_navigation(
+        &self,
+        target_url: &str,
+        source_url: &str,
+        page_host: &str,
+    ) -> bool {
+        if page_host.is_empty() || !self.is_host_enabled(page_host) {
+            return false;
+        }
+        let lower = target_url.trim().to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return false;
+        }
+        let target_host = crate::omnibox::extract_host(target_url);
+        if target_host.is_empty() || target_host.eq_ignore_ascii_case(page_host) {
+            return false;
+        }
+        self.should_block(target_url, source_url, "document", page_host)
+            || self.should_block(target_url, source_url, "popup", page_host)
     }
 
     /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
@@ -339,6 +398,18 @@ pub fn download_easylist_async(filters_dir: PathBuf) {
                 "easyprivacy.txt",
                 "https://easylist.to/easylist/easyprivacy.txt",
             ),
+            (
+                "ublock-filters.txt",
+                "https://ublockorigin.github.io/uAssetsCDN/filters/filters.min.txt",
+            ),
+            (
+                "ublock-badware.txt",
+                "https://ublockorigin.github.io/uAssetsCDN/filters/badware.min.txt",
+            ),
+            (
+                "ublock-quick-fixes.txt",
+                "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
+            ),
         ];
 
         let mut downloaded = 0usize;
@@ -369,7 +440,7 @@ pub fn download_easylist_async(filters_dir: PathBuf) {
         }
 
         let (ok, message) = if downloaded == lists.len() {
-            (true, "Updated EasyList & EasyPrivacy".to_string())
+            (true, "Updated EasyList, EasyPrivacy & uBlock lists".to_string())
         } else if downloaded > 0 {
             (
                 true,
@@ -539,5 +610,45 @@ mod tests {
         .unwrap();
         assert!(!engine.check_network_request(&req_wt).should_block());
         assert!(!engine.check_network_request(&req_pb).should_block());
+    }
+
+    #[test]
+    fn blocks_popunders_and_cross_origin_ad_redirects() {
+        let svc = AdblockService::new(None);
+        assert!(svc.should_block_popup("about:blank", "https://1337x.to/", "1337x.to"));
+        assert!(svc.should_block_popup("", "https://1337x.to/", "1337x.to"));
+        assert!(svc.should_block_popup(
+            "https://random-ad-network.example/click",
+            "https://1337x.to/torrent/123/",
+            "1337x.to"
+        ));
+        assert!(!svc.should_block_popup(
+            "https://1337x.to/torrent/456/",
+            "https://1337x.to/",
+            "1337x.to"
+        ));
+        assert!(svc.should_block_popup(
+            "https://popads.net/pop.php",
+            "https://example.com/",
+            "example.com"
+        ));
+        assert!(svc.should_block_top_navigation(
+            "https://adsterra.com/landing",
+            "https://example.com/",
+            "example.com"
+        ));
+        assert!(!svc.should_block_top_navigation(
+            "https://github.com/robbss/edgey-browser",
+            "https://example.com/",
+            "example.com"
+        ));
+
+        // Respects paused host
+        assert!(!svc.toggle_host("1337x.to"));
+        assert!(!svc.should_block_popup(
+            "https://random-ad-network.example/click",
+            "https://1337x.to/",
+            "1337x.to"
+        ));
     }
 }
