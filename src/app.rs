@@ -21,18 +21,18 @@ use crate::vault::{
     VaultService,
 };
 use crate::webview::{
-    cancel_download_op, capture_screenshot, clear_origin_site_data, create_chrome_webview,
-    create_overlay_webview, create_tab_webview, create_webview_environment, encode_base64,
-    execute_autofill, execute_find_in_page, inject_auto_dark, inject_user_css, pause_download_op,
-    post_json_to_webview, resume_download_op, resume_tab_webview, set_controller_bounds,
-    set_controller_muted, set_controller_visible, set_controller_zoom, set_mobile_user_agent,
-    set_script_enabled, show_https_interstitial, start_element_zapper, suspend_tab_webview,
-    toggle_reader_mode, webview_go_back, webview_go_forward, webview_reload, webview_stop,
+    cancel_download_op, capture_screenshot, clear_origin_site_data, create_tab_webview,
+    create_webview_environment, encode_base64, execute_autofill, execute_find_in_page,
+    inject_auto_dark, inject_user_css, pause_download_op, post_json_to_webview,
+    resume_download_op, resume_tab_webview, set_controller_bounds, set_controller_muted,
+    set_controller_visible, set_controller_zoom, set_mobile_user_agent, set_script_enabled,
+    show_https_interstitial, start_element_zapper, suspend_tab_webview, toggle_reader_mode,
+    webview_go_back, webview_go_forward, webview_reload, webview_stop,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
@@ -60,16 +60,6 @@ pub enum TabSleepState {
     Active,
     SoftSleeping,
     DeepDiscarded,
-}
-
-impl TabSleepState {
-    fn as_str(self) -> &'static str {
-        match self {
-            TabSleepState::Active => "active",
-            TabSleepState::SoftSleeping => "soft",
-            TabSleepState::DeepDiscarded => "deep",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,13 +140,6 @@ pub struct DownloadItem {
     pub last_speed_bytes: u64,
     #[serde(skip)]
     pub last_speed_at: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ActiveDownloadHud {
-    label: String,
-    percent: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +223,8 @@ pub enum OverlayAction {
     // #11 Zero-DevTools Viewport & Network HUD
     ToggleDeviceEmulation,
     SetTabViewport(Option<crate::devtools::ViewportPreset>),
+    SetTabViewportScale(crate::devtools::ViewportScaleMode),
+    SetTabDpr(f64),
     SetTabNetwork(Option<crate::devtools::NetworkPreset>),
     ToggleTabViewportRotate,
     CycleTabViewportScale,
@@ -277,9 +262,8 @@ pub struct GestureContextPayload {
 pub enum AppEvent {
     // Lifecycle
     EnvironmentReady(ICoreWebView2Environment),
-    ChromeReady(ICoreWebView2Controller, ICoreWebView2),
-    ChromeUiLoaded,
-    OverlayReady(ICoreWebView2Controller, ICoreWebView2),
+    SpareWebViewReady(crate::webview::SpareWebView),
+    SpareWebViewFailed,
     TabReady {
         tab_id: u64,
         controller: ICoreWebView2Controller,
@@ -300,6 +284,7 @@ pub enum AppEvent {
     SwitchTab(u64),
     CycleTab(isize),
     TogglePin(u64),
+    #[allow(dead_code)]
     ReorderTab {
         from_id: u64,
         to_id: u64,
@@ -530,6 +515,23 @@ pub enum AppEvent {
         from_id: i64,
         to_id: i64,
     },
+    SpeedDialReorderRoot {
+        from_tile_id: Option<i64>,
+        from_folder: Option<String>,
+        to_root_idx: usize,
+    },
+    SpeedDialMergeIntoFolder {
+        dragged_id: i64,
+        target_id: i64,
+    },
+    SpeedDialAddToFolder {
+        tile_id: i64,
+        folder_name: String,
+    },
+    SpeedDialRenameFolder {
+        old_name: String,
+        new_name: String,
+    },
     SpeedDialRemove(i64),
     // Window controls
     WindowDrag,
@@ -594,6 +596,7 @@ pub enum AppEvent {
         x: f32,
         y: f32,
     },
+    #[allow(dead_code)]
     OpenWorkspaceMenu {
         x: f32,
         y: f32,
@@ -713,6 +716,22 @@ pub enum AppEvent {
         x: f32,
         y: f32,
     },
+    OpenDevPresetMenu {
+        x: f32,
+        y: f32,
+    },
+    OpenDevZoomMenu {
+        x: f32,
+        y: f32,
+    },
+    OpenDevDprMenu {
+        x: f32,
+        y: f32,
+    },
+    OpenDevNetworkMenu {
+        x: f32,
+        y: f32,
+    },
     ToggleDeviceEmulation,
     SetTabViewport(Option<crate::devtools::ViewportPreset>),
     SetTabViewportDimensions {
@@ -728,6 +747,7 @@ pub enum AppEvent {
     ToggleTabTouchEmulation,
     CycleTabColorScheme,
     CycleTabCpuThrottle,
+    #[allow(dead_code)]
     CycleTabNetworkPreset,
     ToggleTabDisableCache,
     ResetTabDevOverrides,
@@ -827,83 +847,6 @@ pub struct Tab {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TabSnapshot {
-    id: u64,
-    title: String,
-    url: String,
-    favicon_uri: String,
-    pinned: bool,
-    group_id: i64,
-    mobile_ua: bool,
-    auto_refresh_secs: Option<u64>,
-    is_loading: bool,
-    can_go_back: bool,
-    can_go_forward: bool,
-    is_playing_audio: bool,
-    is_muted: bool,
-    blocked_count: u32,
-    shield_enabled: bool,
-    sleep_state: &'static str,
-    agent_accessible: bool,
-    split_pane: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkspaceSnapshot {
-    id: i64,
-    name: String,
-    tab_count: usize,
-    isolated: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DevStudioSnapshot {
-    viewport_key: String,
-    logical_w: u32,
-    logical_h: u32,
-    dpr: f64,
-    rotated: bool,
-    can_rotate: bool,
-    show_frame: bool,
-    touch_enabled: bool,
-    color_scheme: String,
-    cpu_throttle: u8,
-    scale_mode_key: String,
-    render_scale_pct: u32,
-    network_key: String,
-    network_active: bool,
-    disable_cache: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ChromeStateSnapshot {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    tabs: Vec<TabSnapshot>,
-    tab_groups: Vec<TabGroup>,
-    active_download: Option<ActiveDownloadHud>,
-    active_tab_id: u64,
-    workspaces: Vec<WorkspaceSnapshot>,
-    active_workspace_id: i64,
-    maximized: bool,
-    is_private: bool,
-    motion_mode: &'static str,
-    update_version_ready: String,
-    agent_connected: usize,
-    agent_paused: bool,
-    agent_status: String,
-    agent_tab_count: usize,
-    dev_hud_label: Option<String>,
-    show_dev_hud: bool,
-    dev_studio: Option<DevStudioSnapshot>,
-    recording_steps: Option<usize>,
-}
-
-#[derive(Serialize)]
 struct PasswordEntryDto {
     id: i64,
     origin: String,
@@ -984,37 +927,22 @@ struct SettingsStatusPayload {
     text: String,
 }
 
-#[derive(Serialize)]
-struct OverlayItemDto {
-    kind: &'static str,
-    title: String,
-    sub: String,
+#[derive(Debug, Clone)]
+pub struct OverlayItemDto {
+    pub kind: &'static str,
+    pub title: String,
+    pub sub: String,
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OverlayStateSnapshot {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    mode: &'static str,
-    items: Vec<OverlayItemDto>,
-    selected: usize,
-    focus_input: bool,
-    query: String,
-    title: String,
-    sub: String,
-    animate_open: bool,
-    motion_mode: &'static str,
-    first_swatch: String,
+pub struct SpeedDialSuggestion {
+    pub title: String,
+    pub url: String,
+    pub badge: String,
+    pub favicon_data: String,
 }
 
-#[derive(Serialize)]
-struct SpeedDialSuggestion {
-    title: String,
-    url: String,
-    badge: String,
-}
-
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SpeedDialPayload {
@@ -1023,74 +951,6 @@ struct SpeedDialPayload {
     tiles: Vec<SpeedDialTile>,
     recent: Vec<SpeedDialSuggestion>,
     motion_mode: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToastPayload {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    action_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    action_id: Option<String>,
-}
-
-#[derive(Serialize)]
-struct OmniboxAutocompletePayload {
-    #[serde(rename = "type")]
-    msg_type: &'static str,
-    typed: String,
-    full: String,
-}
-
-#[derive(Deserialize)]
-struct RawChromeMessage {
-    #[serde(rename = "type")]
-    msg_type: String,
-    #[serde(rename = "tabId")]
-    tab_id: Option<u64>,
-    #[serde(rename = "fromId")]
-    from_id: Option<u64>,
-    #[serde(rename = "toId")]
-    to_id: Option<u64>,
-    input: Option<String>,
-    query: Option<String>,
-    left: Option<f32>,
-    width: Option<f32>,
-    #[serde(rename = "allowAutocomplete")]
-    allow_autocomplete: Option<bool>,
-    delta: Option<isize>,
-    x: Option<f32>,
-    y: Option<f32>,
-    #[serde(rename = "groupId")]
-    group_id: Option<i64>,
-    #[serde(rename = "screenX")]
-    screen_x: Option<i32>,
-    #[serde(rename = "screenY")]
-    screen_y: Option<i32>,
-    preset: Option<String>,
-    height: Option<f32>,
-    dpr: Option<f64>,
-    scale: Option<String>,
-    action: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawOverlayMessage {
-    #[serde(rename = "type")]
-    msg_type: String,
-    query: Option<String>,
-    index: Option<usize>,
-    backwards: Option<bool>,
-    #[serde(rename = "newTab")]
-    new_tab: Option<bool>,
-    background: Option<bool>,
-    action: Option<String>,
-    value: Option<String>,
-    #[serde(rename = "workspaceId")]
-    workspace_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1207,12 +1067,15 @@ pub struct AppState {
     pub restore_existing_session: bool,
     pub preserve_session_on_close: bool,
     pub environment: Option<ICoreWebView2Environment>,
-    pub chrome_controller: Option<ICoreWebView2Controller>,
-    pub chrome_webview: Option<ICoreWebView2>,
-    pub chrome_ui_loaded: bool,
+    pub chrome_ui: crate::chrome_ui::ChromeUiState,
+    pub speed_dial_ui: crate::speed_dial_ui::SpeedDialUiState,
+    pub speed_dial_tiles: Vec<SpeedDialTile>,
+    pub speed_dial_suggestions: Vec<SpeedDialSuggestion>,
+    pub speed_dial_closed: Vec<crate::speed_dial_ui::ContinueItem>,
+    pub speed_dial_recent: Vec<crate::speed_dial_ui::ContinueItem>,
     pub overlay_hwnd: HWND,
-    pub overlay_controller: Option<ICoreWebView2Controller>,
-    pub overlay_webview: Option<ICoreWebView2>,
+    pub overlay_ui: crate::overlay_ui::OverlayUiState,
+    pub cookies_restored: bool,
     pub overlay_mode: OverlayMode,
     pub active_menu_kind: ActiveMenuKind,
     pub overlay_opened_at: Instant,
@@ -1230,7 +1093,6 @@ pub struct AppState {
     pub active_tab_id: u64,
     pub split_view: Option<SplitViewState>,
     pub tab_mru: Vec<u64>,
-    pub next_tab_id: u64,
     pub workspaces: Vec<WorkspaceEntry>,
     pub active_workspace_id: i64,
     pub tab_groups: Vec<TabGroup>,
@@ -1239,14 +1101,13 @@ pub struct AppState {
     pub download_ops: std::collections::HashMap<u64, ICoreWebView2DownloadOperation>,
     pub torrents: Vec<crate::torrent::TorrentSnapshot>,
     pub recorded_torrent_history: std::collections::HashMap<usize, i64>,
-    pub next_download_id: u64,
     pub initial_url: String,
     pub open_initial_url_after_restore: bool,
     pub save_session_enabled: bool,
     pub filters_dir: PathBuf,
     pub config: Config,
     pub config_path: PathBuf,
-    pub storage: Storage,
+    pub storage: Rc<Storage>,
     pub update_status: crate::updater::UpdateStatus,
     pub last_update_check: Instant,
     pub vault: VaultService,
@@ -1270,6 +1131,7 @@ pub struct AppState {
     pub last_blocked_chrome_push: Instant,
     pub blocked_chrome_dirty: bool,
     pub last_cookie_snapshot: Instant,
+    pub session_dirty: bool,
 }
 
 pub enum BgEvent {
@@ -1299,24 +1161,148 @@ pub enum BgEvent {
 }
 
 static BG_EVENTS: Mutex<VecDeque<BgEvent>> = Mutex::new(VecDeque::new());
-static MAIN_HWND_EVENT: AtomicIsize = AtomicIsize::new(0);
+static PRIMARY_HWND_EVENT: AtomicIsize = AtomicIsize::new(0);
+static GLOBAL_NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GLOBAL_NEXT_DOWNLOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-thread_local! {
-    static APP_STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
+pub fn next_tab_id_global() -> u64 {
+    GLOBAL_NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub fn install_app_state(state: Rc<RefCell<AppState>>) {
-    MAIN_HWND_EVENT.store(state.borrow().hwnd.0 as isize, Ordering::Relaxed);
-    APP_STATE.with(|slot| {
-        *slot.borrow_mut() = Some(state);
+thread_local! {
+    static WINDOWS: RefCell<Vec<(isize, Rc<RefCell<AppState>>)>> = const { RefCell::new(Vec::new()) };
+    static OVERLAY_TO_MAIN: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+    static CURRENT_HWND: Cell<isize> = const { Cell::new(0) };
+    static LAST_ACTIVE_HWND: Cell<isize> = const { Cell::new(0) };
+    static UI_EVENTS: RefCell<VecDeque<(isize, AppEvent)>> = const { RefCell::new(VecDeque::new()) };
+    static SHARED_ENV: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
+    static SPARE_POOL: RefCell<(Option<crate::webview::SpareWebView>, bool)> = const { RefCell::new((None, false)) };
+}
+
+pub struct WindowScopeGuard(isize);
+
+impl Drop for WindowScopeGuard {
+    fn drop(&mut self) {
+        CURRENT_HWND.with(|c| c.set(self.0));
+    }
+}
+
+pub fn enter_window_scope(hwnd: HWND) -> WindowScopeGuard {
+    let prev = CURRENT_HWND.with(|c| c.replace(hwnd.0 as isize));
+    WindowScopeGuard(prev)
+}
+
+pub fn note_active_window(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw != 0 {
+        LAST_ACTIVE_HWND.with(|c| c.set(raw));
+    }
+}
+
+pub fn get_shared_env() -> Option<ICoreWebView2Environment> {
+    SHARED_ENV.with(|s| s.borrow().clone())
+}
+
+pub fn set_shared_env(env: ICoreWebView2Environment) {
+    SHARED_ENV.with(|s| {
+        *s.borrow_mut() = Some(env);
     });
+}
+
+fn resolve_default_hwnd() -> isize {
+    let cur = CURRENT_HWND.with(|c| c.get());
+    if cur != 0 && WINDOWS.with(|w| w.borrow().iter().any(|(h, _)| *h == cur)) {
+        return cur;
+    }
+    let last = LAST_ACTIVE_HWND.with(|c| c.get());
+    if last != 0 && WINDOWS.with(|w| w.borrow().iter().any(|(h, _)| *h == last)) {
+        return last;
+    }
+    WINDOWS.with(|w| w.borrow().first().map(|(h, _)| *h).unwrap_or(0))
+}
+
+fn refresh_primary_hwnd_event() {
+    let primary = WINDOWS.with(|w| {
+        let list = w.borrow();
+        list.iter()
+            .find(|(_, rc)| rc.try_borrow().map(|s| !s.is_private).unwrap_or(false))
+            .or_else(|| list.first())
+            .map(|(h, _)| *h)
+            .unwrap_or(0)
+    });
+    PRIMARY_HWND_EVENT.store(primary, Ordering::Relaxed);
+}
+
+pub fn register_window_state(hwnd: HWND, overlay_hwnd: HWND, state: Rc<RefCell<AppState>>) {
+    let h = hwnd.0 as isize;
+    let ov = overlay_hwnd.0 as isize;
+    WINDOWS.with(|w| {
+        let mut list = w.borrow_mut();
+        list.retain(|(existing, _)| *existing != h);
+        list.push((h, state));
+    });
+    OVERLAY_TO_MAIN.with(|m| {
+        m.borrow_mut().insert(ov, h);
+    });
+    LAST_ACTIVE_HWND.with(|c| c.set(h));
+    refresh_primary_hwnd_event();
+}
+
+pub fn unregister_window_state(hwnd: HWND, overlay_hwnd: HWND) -> usize {
+    let h = hwnd.0 as isize;
+    let ov = overlay_hwnd.0 as isize;
+    OVERLAY_TO_MAIN.with(|m| {
+        m.borrow_mut().remove(&ov);
+    });
+    UI_EVENTS.with(|q| {
+        q.borrow_mut().retain(|(target, _)| *target != h);
+    });
+    let remaining = WINDOWS.with(|w| {
+        let mut list = w.borrow_mut();
+        list.retain(|(existing, _)| *existing != h);
+        list.len()
+    });
+    if LAST_ACTIVE_HWND.with(|c| c.get()) == h {
+        let next = WINDOWS.with(|w| w.borrow().first().map(|(x, _)| *x).unwrap_or(0));
+        LAST_ACTIVE_HWND.with(|c| c.set(next));
+    }
+    refresh_primary_hwnd_event();
+    remaining
+}
+
+pub fn main_hwnd_for_overlay(ov_hwnd: HWND) -> Option<HWND> {
+    OVERLAY_TO_MAIN.with(|m| {
+        m.borrow()
+            .get(&(ov_hwnd.0 as isize))
+            .copied()
+            .map(|h| HWND(h as *mut _))
+    })
+}
+
+pub fn with_window_state<R>(hwnd: HWND, f: impl FnOnce(&Rc<RefCell<AppState>>) -> R) -> Option<R> {
+    let h = hwnd.0 as isize;
+    WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .find(|(existing, _)| *existing == h)
+            .map(|(_, rc)| rc.clone())
+    })
+    .map(|rc| f(&rc))
+}
+
+pub fn all_window_states() -> Vec<Rc<RefCell<AppState>>> {
+    WINDOWS.with(|w| w.borrow().iter().map(|(_, rc)| rc.clone()).collect())
+}
+
+pub fn all_window_hwnds() -> Vec<HWND> {
+    WINDOWS.with(|w| w.borrow().iter().map(|(h, _)| HWND(*h as *mut _)).collect())
 }
 
 pub fn enqueue_bg_event(event: BgEvent) {
     if let Ok(mut q) = BG_EVENTS.lock() {
         q.push_back(event);
     }
-    let raw = MAIN_HWND_EVENT.load(Ordering::Relaxed);
+    let raw = PRIMARY_HWND_EVENT.load(Ordering::Relaxed);
     if raw != 0 {
         unsafe {
             let _ = PostMessageW(
@@ -1330,38 +1316,84 @@ pub fn enqueue_bg_event(event: BgEvent) {
 }
 
 pub fn with_app_state<R>(f: impl FnOnce(&Rc<RefCell<AppState>>) -> R) -> Option<R> {
-    APP_STATE.with(|slot| slot.borrow().as_ref().map(f))
+    let target = resolve_default_hwnd();
+    if target == 0 {
+        return None;
+    }
+    with_window_state(HWND(target as *mut _), f)
 }
 
-pub fn enqueue_event(event: AppEvent) {
-    let hwnd = with_app_state(|state_rc| {
-        if let Ok(mut st) = state_rc.try_borrow_mut() {
-            st.pending_events.push_back(event);
-            Some(st.hwnd)
-        } else {
-            None
-        }
-    })
-    .flatten();
-
-    if let Some(hwnd) = hwnd {
+pub fn enqueue_event_for(hwnd: HWND, event: AppEvent) {
+    let target = if hwnd.0 as isize != 0 {
+        hwnd.0 as isize
+    } else {
+        resolve_default_hwnd()
+    };
+    UI_EVENTS.with(|q| {
+        q.borrow_mut().push_back((target, event));
+    });
+    let wake = if target != 0 {
+        target
+    } else {
+        PRIMARY_HWND_EVENT.load(Ordering::Relaxed)
+    };
+    if wake != 0 {
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(wake as *mut _)),
+                WM_APP_DISPATCH,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
 
+pub fn enqueue_event(event: AppEvent) {
+    let target = resolve_default_hwnd();
+    enqueue_event_for(HWND(target as *mut _), event);
+}
+
 pub fn next_download_id_sync() -> u64 {
-    with_app_state(|state_rc| {
-        if let Ok(mut st) = state_rc.try_borrow_mut() {
-            let id = st.next_download_id;
-            st.next_download_id += 1;
-            id
+    GLOBAL_NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub fn maybe_prewarm_spare(host_hwnd: HWND) {
+    let Some(env) = get_shared_env() else {
+        return;
+    };
+    let should_spawn = SPARE_POOL.with(|p| {
+        let mut guard = p.borrow_mut();
+        if guard.0.is_none() && !guard.1 {
+            guard.1 = true;
+            true
         } else {
-            0
+            false
         }
-    })
-    .unwrap_or(0)
+    });
+    if !should_spawn {
+        return;
+    }
+    let adblock = with_window_state(host_hwnd, |rc| rc.borrow().adblock.clone())
+        .or_else(|| all_window_states().first().map(|rc| rc.borrow().adblock.clone()));
+    if let Some(ab) = adblock {
+        crate::webview::prewarm_spare_webview(&env, host_hwnd, ab);
+    } else {
+        SPARE_POOL.with(|p| p.borrow_mut().1 = false);
+    }
+}
+
+pub fn close_spare_webview() {
+    let spare = SPARE_POOL.with(|p| {
+        let mut g = p.borrow_mut();
+        g.1 = false;
+        g.0.take()
+    });
+    if let Some(s) = spare {
+        unsafe {
+            let _ = s.controller.Close();
+        }
+    }
 }
 
 pub fn check_https_upgrade(uri: &str) -> Option<String> {
@@ -1387,6 +1419,50 @@ pub fn check_site_disable_js(uri: &str) -> bool {
             .unwrap_or(false)
     })
     .unwrap_or(false)
+}
+
+pub fn check_site_auto_dark(uri: &str) -> bool {
+    let host = extract_host(uri);
+    if host.is_empty() {
+        return false;
+    }
+    with_app_state(|state_rc| {
+        state_rc
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.storage.get_site_prefs(&host).map(|p| p.auto_dark))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+fn list_auto_dark_hosts(st: &AppState) -> Vec<String> {
+    st.storage
+        .list_site_prefs()
+        .into_iter()
+        .filter(|p| p.auto_dark)
+        .map(|p| p.host.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+fn sync_auto_dark_preload_all_tabs(state_rc: &Rc<RefCell<AppState>>) {
+    let (hosts, tabs) = {
+        let st = state_rc.borrow();
+        let hosts = list_auto_dark_hosts(&st);
+        let tabs: Vec<(u64, String, ICoreWebView2)> = st
+            .tabs
+            .iter()
+            .filter_map(|t| t.webview.clone().map(|wv| (t.id, t.url.clone(), wv)))
+            .collect();
+        (hosts, tabs)
+    };
+    for (tab_id, url, wv) in tabs {
+        crate::webview::update_auto_dark_preload(tab_id, &wv, &hosts);
+        let h = extract_host(&url).to_ascii_lowercase();
+        let is_dark = !h.is_empty() && hosts.iter().any(|x| x == &h);
+        crate::webview::set_default_bg_override(&wv, is_dark);
+    }
 }
 
 pub fn check_strip_tracking(uri: &str) -> Option<String> {
@@ -1451,6 +1527,14 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
     loop {
         let next_bg = BG_EVENTS.lock().ok().and_then(|mut q| q.pop_front());
         if let Some(bg) = next_bg {
+            let is_broadcast = matches!(
+                bg,
+                BgEvent::AdblockListsDownloaded { .. }
+                    | BgEvent::FaviconCached { .. }
+                    | BgEvent::UpdateStatusChanged { .. }
+                    | BgEvent::FxRatesUpdated { .. }
+                    | BgEvent::TorrentsSnapshot(_)
+            );
             let ev = match bg {
                 BgEvent::VaultAuthCompleted { ok, pending_action } => {
                     AppEvent::VaultAuthCompleted { ok, pending_action }
@@ -1475,7 +1559,36 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                 BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
                 BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
             };
-            handle_event(state_rc, ev);
+            if is_broadcast {
+                let wins = all_window_states();
+                if wins.is_empty() {
+                    handle_event(state_rc, ev);
+                } else {
+                    for win_rc in wins {
+                        let h = win_rc.borrow().hwnd;
+                        let _scope = enter_window_scope(h);
+                        handle_event(&win_rc, ev.clone());
+                    }
+                }
+            } else {
+                let target_rc = with_window_state(
+                    HWND(PRIMARY_HWND_EVENT.load(Ordering::Relaxed) as *mut _),
+                    |rc| rc.clone(),
+                )
+                .unwrap_or_else(|| state_rc.clone());
+                let h = target_rc.borrow().hwnd;
+                let _scope = enter_window_scope(h);
+                handle_event(&target_rc, ev);
+            }
+            continue;
+        }
+        let next_ui = UI_EVENTS.with(|q| q.borrow_mut().pop_front());
+        if let Some((target_hwnd, event)) = next_ui {
+            let target_rc = with_window_state(HWND(target_hwnd as *mut _), |rc| rc.clone())
+                .unwrap_or_else(|| state_rc.clone());
+            let h = target_rc.borrow().hwnd;
+            let _scope = enter_window_scope(h);
+            handle_event(&target_rc, event);
             continue;
         }
         let next = state_rc.borrow_mut().pending_events.pop_front();
@@ -1492,7 +1605,6 @@ pub fn focus_active_webview(state_rc: &Rc<RefCell<AppState>>) {
             .iter()
             .find(|t| t.id == st.active_tab_id && !t.awaiting_first_load)
             .and_then(|t| t.controller.clone())
-            .or_else(|| st.chrome_controller.clone())
     });
     if let Some(ctrl) = target {
         unsafe {
@@ -1502,23 +1614,26 @@ pub fn focus_active_webview(state_rc: &Rc<RefCell<AppState>>) {
 }
 
 fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
-    let (prev_mode, main_hwnd, ov_hwnd, ov_ctrl) = {
+    let (prev_mode, main_hwnd, ov_hwnd) = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
         let prev = st.overlay_mode;
         if prev == OverlayMode::Hidden {
-            (prev, st.hwnd, HWND(std::ptr::null_mut()), None)
+            (prev, st.hwnd, HWND(std::ptr::null_mut()))
         } else {
             st.overlay_mode = OverlayMode::Hidden;
             st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
             st.overlay_selected = 0;
-            (prev, st.hwnd, st.overlay_hwnd, st.overlay_controller.clone())
+            st.overlay_ui.view = crate::overlay_ui::OverlayViewData::None;
+            st.overlay_ui.hover = None;
+            st.overlay_ui.hit_boxes.clear();
+            (prev, st.hwnd, st.overlay_hwnd)
         }
     };
     if prev_mode != OverlayMode::Hidden {
-        hide_overlay(ov_hwnd, ov_ctrl.as_ref());
+        hide_overlay(ov_hwnd);
         if restore_focus
             && matches!(
                 prev_mode,
@@ -1662,23 +1777,6 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
         let chrome_px = (effective_chrome_height_dip(&st) * scale).round() as i32;
         let chrome_h = if is_fs { 0 } else { chrome_px.min(height) };
 
-        if let Some(ref chrome) = st.chrome_controller {
-            if is_fs {
-                set_controller_visible(chrome, false);
-            } else {
-                set_controller_bounds(
-                    chrome,
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: chrome_h,
-                    },
-                );
-                set_controller_visible(chrome, st.chrome_ui_loaded);
-            }
-        }
-
         let stage_layout = active_device_stage_layout(&st, width, height);
         let split_layout = if stage_layout.is_none() {
             active_split_layout(&st, width, height)
@@ -1708,10 +1806,16 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
 
         let active_id = st.active_tab_id;
         let mut cdp_sync = None;
+        let active_is_newtab = st
+            .tabs
+            .iter()
+            .find(|t| t.id == active_id)
+            .is_some_and(|t| t.url == NEWTAB_URL);
         for tab in &mut st.tabs {
             if let Some(ref ctrl) = tab.controller {
                 if let (Some(_split), Some(sv)) = (split_layout, split_pair) {
                     if tab.id == sv.left_tab_id {
+                        let show = tab.url != NEWTAB_URL && !tab.awaiting_first_load;
                         set_controller_bounds(
                             ctrl,
                             RECT {
@@ -1721,9 +1825,10 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                                 bottom: _split.left_rect.3,
                             },
                         );
-                        set_controller_visible(ctrl, !tab.awaiting_first_load);
+                        set_controller_visible(ctrl, show);
                         continue;
                     } else if tab.id == sv.right_tab_id {
+                        let show = tab.url != NEWTAB_URL && !tab.awaiting_first_load;
                         set_controller_bounds(
                             ctrl,
                             RECT {
@@ -1733,11 +1838,11 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                                 bottom: _split.right_rect.3,
                             },
                         );
-                        set_controller_visible(ctrl, !tab.awaiting_first_load);
+                        set_controller_visible(ctrl, show);
                         continue;
                     }
                 }
-                if tab.id == active_id {
+                if tab.id == active_id && !active_is_newtab {
                     set_controller_bounds(ctrl, content_rect);
                     set_controller_visible(ctrl, !tab.awaiting_first_load);
                     if let Some(layout) = stage_layout {
@@ -1779,170 +1884,16 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
 }
 
 pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
-    let (chrome_wv, payload) = {
-        let Ok(st) = state_rc.try_borrow() else {
+    let hwnd = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
-        if !st.chrome_ui_loaded {
-            return;
-        }
-        let Some(ref chrome_wv) = st.chrome_webview else {
-            return;
-        };
-        let maximized = unsafe { IsZoomed(st.hwnd).as_bool() };
-        let tabs: Vec<TabSnapshot> = st
-            .tabs
-            .iter()
-            .filter(|t| t.workspace_id == st.active_workspace_id)
-            .map(|t| {
-                let host = extract_host(&t.url);
-                TabSnapshot {
-                    id: t.id,
-                    title: t.title.clone(),
-                    url: t.url.clone(),
-                    favicon_uri: t.favicon_uri.clone(),
-                    pinned: t.pinned,
-                    group_id: t.group_id,
-                    mobile_ua: t.mobile_ua,
-                    auto_refresh_secs: t.auto_refresh_secs,
-                    is_loading: t.is_loading,
-                    can_go_back: t.can_go_back,
-                    can_go_forward: t.can_go_forward,
-                    is_playing_audio: t.is_playing_audio,
-                    is_muted: t.is_muted,
-                    blocked_count: t.blocked_count,
-                    shield_enabled: st.adblock.is_host_enabled(&host),
-                    sleep_state: t.sleep_state.as_str(),
-                    agent_accessible: t.agent_accessible,
-                    split_pane: st.split_view.and_then(|sv| {
-                        if sv.left_tab_id == t.id {
-                            Some("left")
-                        } else if sv.right_tab_id == t.id {
-                            Some("right")
-                        } else {
-                            None
-                        }
-                    }),
-                }
-            })
-            .collect();
-
-        let workspaces: Vec<WorkspaceSnapshot> = st
-            .workspaces
-            .iter()
-            .map(|w| WorkspaceSnapshot {
-                id: w.id,
-                name: w.name.clone(),
-                tab_count: st.tabs.iter().filter(|t| t.workspace_id == w.id).count(),
-                isolated: w.isolated,
-            })
-            .collect();
-
-        let update_version_ready = match &st.update_status {
-            crate::updater::UpdateStatus::ReadyToRestart { version, .. } => version.clone(),
-            _ => String::new(),
-        };
-
-        let active_download = st
-            .downloads
-            .iter()
-            .find(|d| d.status == "Downloading")
-            .map(|d| {
-                let pct = if d.total_bytes > 0 {
-                    ((d.received_bytes as f64 / d.total_bytes as f64) * 100.0).round() as i32
-                } else {
-                    -1
-                };
-                ActiveDownloadHud {
-                    label: d.filename.clone(),
-                    percent: pct.clamp(-1, 100),
-                }
-            })
-            .or_else(|| {
-                st.torrents
-                    .iter()
-                    .find(|t| t.status == "Downloading" || t.status == "Initializing")
-                    .map(|t| {
-                        let pct = if t.total_bytes > 0 {
-                            ((t.received_bytes as f64 / t.total_bytes as f64) * 100.0).round()
-                                as i32
-                        } else {
-                            -1
-                        };
-                        ActiveDownloadHud {
-                            label: t.name.clone(),
-                            percent: pct.clamp(-1, 100),
-                        }
-                    })
-            });
-
-        let (dev_hud_label, show_dev_hud, dev_studio) = {
-            let mut rc = RECT::default();
-            unsafe {
-                let _ = GetClientRect(st.hwnd, &mut rc);
-            }
-            let cw = (rc.right - rc.left).max(1);
-            let ch = (rc.bottom - rc.top).max(1);
-            let stage_layout = active_device_stage_layout(&st, cw, ch);
-            st.tabs
-                .iter()
-                .find(|t| t.id == st.active_tab_id)
-                .map(|t| {
-                    let badge = t.dev_state.badge_text();
-                    let show = badge.is_some() || crate::devtools::is_localhost_url(&t.url);
-                    let studio = stage_layout.map(|l| DevStudioSnapshot {
-                        viewport_key: l.preset.key().to_string(),
-                        logical_w: l.logical_w,
-                        logical_h: l.logical_h,
-                        dpr: l.dpr,
-                        rotated: l.rotated,
-                        can_rotate: l.frame_kind != crate::devtools::DeviceFrameKind::Monitor,
-                        show_frame: l.show_frame,
-                        touch_enabled: t.dev_state.effective_touch(),
-                        color_scheme: t.dev_state.color_scheme.key().to_string(),
-                        cpu_throttle: t.dev_state.cpu_throttle,
-                        scale_mode_key: t.dev_state.viewport_scale_mode.key(),
-                        render_scale_pct: (l.render_scale * 100.0).round() as u32,
-                        network_key: t
-                            .dev_state
-                            .network
-                            .map(|n| n.key().to_string())
-                            .unwrap_or_else(|| "online".to_string()),
-                        network_active: t.dev_state.network.is_some(),
-                        disable_cache: t.dev_state.disable_cache,
-                    });
-                    (badge, show, studio)
-                })
-                .unwrap_or((None, false, None))
-        };
-        let recording_steps = st.recording.as_ref().map(|r| r.steps.len());
-
-        let snap = ChromeStateSnapshot {
-            msg_type: "state",
-            tabs,
-            tab_groups: st.tab_groups.clone(),
-            active_download,
-            active_tab_id: st.active_tab_id,
-            workspaces,
-            active_workspace_id: st.active_workspace_id,
-            maximized,
-            is_private: st.is_private,
-            motion_mode: st.config.motion_mode.as_str(),
-            update_version_ready,
-            agent_connected: st.agent_connected_count,
-            agent_paused: st.agent_paused,
-            agent_status: st.agent_status_text.clone(),
-            agent_tab_count: st.tabs.iter().filter(|t| t.agent_accessible).count(),
-            dev_hud_label,
-            show_dev_hud,
-            dev_studio,
-            recording_steps,
-        };
-        let json = serde_json::to_string(&snap).unwrap_or_default();
-        (chrome_wv.clone(), json)
+        st.chrome_ui.expire_toast();
+        st.hwnd
     };
-
-    post_json_to_webview(&chrome_wv, &payload);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn push_history_state(state_rc: &Rc<RefCell<AppState>>) {
@@ -2070,52 +2021,64 @@ fn open_or_focus_internal_tab(state_rc: &Rc<RefCell<AppState>>, url: &str) {
     }
 }
 
-fn build_brand_menu_payload(
+fn build_brand_menu_view(
     st: &AppState,
-    animate_open: bool,
     show_workspaces: bool,
-) -> String {
-    let workspaces: Vec<serde_json::Value> = st
+    slide_t: f32,
+    slide_from: f32,
+    slide_to: f32,
+    slide_started_at: Option<Instant>,
+) -> crate::overlay_ui::OverlayViewData {
+    let workspaces: Vec<crate::overlay_ui::BrandWorkspaceItem> = st
         .workspaces
         .iter()
         .map(|w| {
             let tab_count = st.tabs.iter().filter(|t| t.workspace_id == w.id).count();
-            serde_json::json!({
-                "id": w.id,
-                "name": w.name,
-                "isolated": w.isolated,
-                "tabCount": tab_count,
-            })
+            crate::overlay_ui::BrandWorkspaceItem {
+                id: w.id,
+                name: w.name.clone(),
+                isolated: w.isolated,
+                tab_count,
+            }
         })
         .collect();
-    serde_json::json!({
-        "type": "overlay_state",
-        "mode": "brand_menu",
-        "animateOpen": animate_open,
-        "motionMode": st.config.motion_mode.as_str(),
-        "brand": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "isPrivate": st.is_private,
-            "activeWorkspaceId": st.active_workspace_id,
-            "showWorkspaces": show_workspaces,
-            "workspaces": workspaces,
-        }
-    })
-    .to_string()
+    crate::overlay_ui::OverlayViewData::BrandMenu {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        is_private: st.is_private,
+        active_workspace_id: st.active_workspace_id,
+        show_workspaces,
+        slide_t,
+        slide_from,
+        slide_to,
+        slide_started_at,
+        workspaces,
+    }
 }
 
 fn push_brand_menu_refresh(state_rc: &Rc<RefCell<AppState>>, show_workspaces: bool) {
-    let target = {
-        let st = state_rc.borrow();
+    let ov_hwnd = {
+        let mut st = state_rc.borrow_mut();
         if st.overlay_mode != OverlayMode::BrandMenu {
             return;
         }
-        st.overlay_webview
-            .clone()
-            .map(|wv| (wv, build_brand_menu_payload(&st, false, show_workspaces)))
+        let (cur_t, from, to, started) = match &st.overlay_ui.view {
+            crate::overlay_ui::OverlayViewData::BrandMenu {
+                slide_t,
+                slide_from,
+                slide_to,
+                slide_started_at,
+                ..
+            } => (*slide_t, *slide_from, *slide_to, *slide_started_at),
+            _ => {
+                let t = if show_workspaces { 1.0 } else { 0.0 };
+                (t, t, t, None)
+            }
+        };
+        st.overlay_ui.view = build_brand_menu_view(&st, show_workspaces, cur_t, from, to, started);
+        st.overlay_hwnd
     };
-    if let Some((wv, payload)) = target {
-        post_json_to_webview(&wv, &payload);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ov_hwnd), None, false);
     }
 }
 
@@ -2124,7 +2087,7 @@ fn show_brand_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
         hide_overlay_if_open(state_rc);
         return;
     }
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         st.workspaces = st.storage.list_workspaces();
         st.overlay_mode = OverlayMode::BrandMenu;
@@ -2160,19 +2123,16 @@ fn show_brand_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        let payload = build_brand_menu_payload(&st, true, false);
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            payload,
-        )
+        st.chrome_ui.blur_all_inputs();
+        st.overlay_ui.view = build_brand_menu_view(&st, false, 0.0, 0.0, 0.0, None);
+        st.overlay_ui.hover = None;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(st.hwnd), 103);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(st.hwnd), None, false);
+        }
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, payload) = prep {
-        post_json_to_webview(&wv, &payload);
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn unix_timestamp_now() -> i64 {
@@ -2411,25 +2371,50 @@ fn push_toast_with_action(
     action_label: Option<&str>,
     action_id: Option<&str>,
 ) {
-    let chrome_wv = state_rc.borrow().chrome_webview.clone();
-    if let Some(wv) = chrome_wv {
-        let payload = ToastPayload {
-            msg_type: "toast",
-            text: text.to_string(),
-            action_label: action_label.map(str::to_string),
-            action_id: action_id.map(str::to_string),
+    let hwnd = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
         };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            post_json_to_webview(&wv, &json);
-        }
+        st.chrome_ui.show_toast(text, action_label, action_id);
+        st.hwnd
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
 pub fn save_session_now(state_rc: &Rc<RefCell<AppState>>) {
-    let st = state_rc.borrow();
+    let hwnd = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        if !st.save_session_enabled || st.is_private || st.tabs.is_empty() || st.window_id.is_empty()
+        {
+            return;
+        }
+        st.session_dirty = true;
+        st.hwnd
+    };
+    crate::window::schedule_debounced_session_save(hwnd);
+}
+
+pub fn flush_session_if_dirty(state_rc: &Rc<RefCell<AppState>>) {
+    let dirty = state_rc
+        .try_borrow()
+        .map(|st| st.session_dirty)
+        .unwrap_or(false);
+    if dirty {
+        save_session_immediate(state_rc);
+    }
+}
+
+pub fn save_session_immediate(state_rc: &Rc<RefCell<AppState>>) {
+    let mut st = state_rc.borrow_mut();
     if !st.save_session_enabled || st.is_private || st.tabs.is_empty() || st.window_id.is_empty() {
+        st.session_dirty = false;
         return;
     }
+    st.session_dirty = false;
     let placement = crate::window::capture_window_placement(st.hwnd)
         .or_else(|| st.storage.load_window_placement())
         .unwrap_or(WindowPlacement {
@@ -2468,7 +2453,26 @@ fn workspace_profile_name(st: &AppState, ws_id: i64) -> Option<String> {
 }
 
 fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
-    let args = {
+    enum LoadPlan {
+        ClaimSpare {
+            spare: crate::webview::SpareWebView,
+            hwnd: HWND,
+            url: String,
+            auto_dark_hosts: Vec<String>,
+        },
+        CreateNew {
+            env: ICoreWebView2Environment,
+            hwnd: HWND,
+            url: String,
+            adblock: Arc<AdblockService>,
+            is_private: bool,
+            profile_name: Option<String>,
+            auto_dark_hosts: Vec<String>,
+        },
+        None,
+    }
+
+    let plan = {
         let mut st = state_rc.borrow_mut();
         let env = st.environment.clone();
         let hwnd = st.hwnd;
@@ -2480,23 +2484,94 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
             .find(|t| t.id == tab_id)
             .map(|t| t.workspace_id);
         let profile_name = ws_id.and_then(|id| workspace_profile_name(&st, id));
+        let auto_dark_hosts = list_auto_dark_hosts(&st);
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
-            if tab.controller.is_none() && !tab.is_creating {
+            if tab.url == NEWTAB_URL {
+                tab.is_creating = false;
+                tab.awaiting_first_load = false;
+                tab.sleep_state = TabSleepState::Active;
+                tab.last_active_at = Instant::now();
+                LoadPlan::None
+            } else if tab.controller.is_none() && !tab.is_creating {
                 tab.is_creating = true;
                 tab.sleep_state = TabSleepState::Active;
                 tab.last_active_at = Instant::now();
                 tab.profile_name = profile_name.clone();
-                env.map(|e| (e, hwnd, tab.url.clone(), adblock, is_private, profile_name))
+                let is_default_profile = !is_private && profile_name.is_none();
+                let spare_opt = if is_default_profile {
+                    SPARE_POOL.with(|p| p.borrow_mut().0.take())
+                } else {
+                    None
+                };
+                if let Some(spare) = spare_opt {
+                    LoadPlan::ClaimSpare {
+                        spare,
+                        hwnd,
+                        url: tab.url.clone(),
+                        auto_dark_hosts,
+                    }
+                } else if let Some(e) = env {
+                    LoadPlan::CreateNew {
+                        env: e,
+                        hwnd,
+                        url: tab.url.clone(),
+                        adblock,
+                        is_private,
+                        profile_name,
+                        auto_dark_hosts,
+                    }
+                } else {
+                    LoadPlan::None
+                }
             } else {
-                None
+                LoadPlan::None
             }
         } else {
-            None
+            LoadPlan::None
         }
     };
 
-    if let Some((env, hwnd, url, adblock, is_private, profile_name)) = args {
-        create_tab_webview(&env, hwnd, tab_id, url, adblock, is_private, profile_name);
+    match plan {
+        LoadPlan::ClaimSpare {
+            spare,
+            hwnd,
+            url,
+            auto_dark_hosts,
+        } => {
+            let (controller, webview) =
+                crate::webview::claim_spare_webview(spare, hwnd, tab_id, &url, &auto_dark_hosts);
+            handle_event(
+                state_rc,
+                AppEvent::TabReady {
+                    tab_id,
+                    controller,
+                    webview,
+                    initial_url: url,
+                },
+            );
+            crate::window::schedule_spare_prewarm(hwnd);
+        }
+        LoadPlan::CreateNew {
+            env,
+            hwnd,
+            url,
+            adblock,
+            is_private,
+            profile_name,
+            auto_dark_hosts,
+        } => {
+            create_tab_webview(
+                &env,
+                hwnd,
+                tab_id,
+                url,
+                adblock,
+                is_private,
+                profile_name,
+                auto_dark_hosts,
+            );
+        }
+        LoadPlan::None => {}
     }
 }
 
@@ -2546,7 +2621,18 @@ fn collect_speed_dial_suggestions(st: &AppState, tiles: &[SpeedDialTile]) -> Vec
     for (title, url, badge) in st.storage.recent_speed_dial_suggestions(MAX_SUGGESTIONS) {
         let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
         if seen.insert(norm) {
-            out.push(SpeedDialSuggestion { title, url, badge });
+            let host = extract_host(&url);
+            let favicon_data = if !host.is_empty() {
+                st.storage.get_host_favicon(&host).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(SpeedDialSuggestion {
+                title,
+                url,
+                badge,
+                favicon_data,
+            });
         }
     }
 
@@ -2566,10 +2652,21 @@ fn collect_speed_dial_suggestions(st: &AppState, tiles: &[SpeedDialTile]) -> Vec
                 tab.title.trim().to_string()
             };
             let badge = derive_badge(&title, &tab.url);
+            let favicon_data = if !tab.favicon_uri.is_empty() {
+                tab.favicon_uri.clone()
+            } else {
+                let host = extract_host(&tab.url);
+                if !host.is_empty() {
+                    st.storage.get_host_favicon(&host).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
             out.push(SpeedDialSuggestion {
                 title,
                 url: tab.url.trim().to_string(),
                 badge,
+                favicon_data,
             });
             if out.len() >= MAX_SUGGESTIONS {
                 break;
@@ -2580,14 +2677,93 @@ fn collect_speed_dial_suggestions(st: &AppState, tiles: &[SpeedDialTile]) -> Vec
     out
 }
 
-fn push_speed_dial_to_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
-    let (wv, tiles, recent, motion_mode, uncached) = {
-        let st = state_rc.borrow();
-        let wv = st
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| t.webview.clone());
+pub fn collect_speed_dial_suggestions_public(
+    storage: &Storage,
+    tiles: &[SpeedDialTile],
+) -> Vec<SpeedDialSuggestion> {
+    const MAX_SUGGESTIONS: usize = 8;
+    let seen: std::collections::HashSet<String> = tiles
+        .iter()
+        .map(|t| t.url.trim().trim_end_matches('/').to_ascii_lowercase())
+        .collect();
+    let mut out = Vec::new();
+    for (title, url, badge) in storage.recent_speed_dial_suggestions(MAX_SUGGESTIONS) {
+        let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !seen.contains(&norm) {
+            let host = extract_host(&url);
+            let favicon_data = if !host.is_empty() {
+                storage.get_host_favicon(&host).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(SpeedDialSuggestion {
+                title,
+                url,
+                badge,
+                favicon_data,
+            });
+        }
+    }
+    out
+}
+
+pub fn collect_continue_items(
+    storage: &Storage,
+    is_private: bool,
+) -> (
+    Vec<crate::speed_dial_ui::ContinueItem>,
+    Vec<crate::speed_dial_ui::ContinueItem>,
+) {
+    if is_private {
+        return (Vec::new(), Vec::new());
+    }
+    let build = |url: String, title: String, timestamp: i64| {
+        let raw_host = extract_host(&url);
+        let host = raw_host
+            .strip_prefix("www.")
+            .unwrap_or(&raw_host)
+            .to_string();
+        let badge = crate::storage::derive_badge(&title, &url);
+        let favicon_data = if !raw_host.is_empty() {
+            storage.get_host_favicon(&raw_host).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        crate::speed_dial_ui::ContinueItem {
+            url,
+            title,
+            host,
+            badge,
+            favicon_data,
+            timestamp,
+        }
+    };
+    let mut closed_norms = std::collections::HashSet::new();
+    let mut closed = Vec::new();
+    for (url, title, ts) in storage.list_recent_closed_tabs(4) {
+        let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if !norm.is_empty() {
+            closed_norms.insert(norm);
+        }
+        closed.push(build(url, title, ts));
+    }
+    let mut recent = Vec::new();
+    for (url, title, ts) in storage.list_recent_history(12) {
+        let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if norm.is_empty() || closed_norms.contains(&norm) {
+            continue;
+        }
+        recent.push(build(url, title, ts));
+        if recent.len() >= 8 {
+            break;
+        }
+    }
+    (closed, recent)
+}
+
+pub fn refresh_speed_dial_cache(state_rc: &Rc<RefCell<AppState>>) {
+    let (hwnd, uncached) = {
+        let mut st = state_rc.borrow_mut();
         let tiles = st.storage.list_speed_dial();
         let mut uncached = Vec::new();
         for tile in &tiles {
@@ -2599,268 +2775,33 @@ fn push_speed_dial_to_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
             }
         }
         let recent = collect_speed_dial_suggestions(&st, &tiles);
-        (wv, tiles, recent, st.config.motion_mode.as_str(), uncached)
+        let (closed_items, recent_items) = collect_continue_items(&st.storage, st.is_private);
+        st.speed_dial_tiles = tiles;
+        st.speed_dial_suggestions = recent;
+        st.speed_dial_closed = closed_items;
+        st.speed_dial_recent = recent_items;
+        (st.hwnd, uncached)
     };
     for (host, url) in uncached {
         spawn_favicon_fetch(host, url);
     }
-    if let Some(wv) = wv {
-        if let Ok(json) = serde_json::to_string(&SpeedDialPayload {
-            msg_type: "speed_dial_tiles",
-            tiles,
-            recent,
-            motion_mode,
-        }) {
-            post_json_to_webview(&wv, &json);
-        }
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
+}
+
+fn push_speed_dial_to_tab(state_rc: &Rc<RefCell<AppState>>, _tab_id: u64) {
+    refresh_speed_dial_cache(state_rc);
 }
 
 fn broadcast_speed_dial(state_rc: &Rc<RefCell<AppState>>) {
-    let (targets, tiles, recent, motion_mode, uncached) = {
-        let st = state_rc.borrow();
-        let targets: Vec<ICoreWebView2> = st
-            .tabs
-            .iter()
-            .filter(|t| t.url == NEWTAB_URL)
-            .filter_map(|t| t.webview.clone())
-            .collect();
-        let tiles = st.storage.list_speed_dial();
-        let mut uncached = Vec::new();
-        for tile in &tiles {
-            if tile.favicon_data.is_empty() {
-                let host = extract_host(&tile.url);
-                if !host.is_empty() && !st.storage.has_host_favicon(&host) {
-                    uncached.push((host.clone(), format!("https://{host}/favicon.ico")));
-                }
-            }
+    let wins = all_window_states();
+    if wins.is_empty() {
+        refresh_speed_dial_cache(state_rc);
+    } else {
+        for win in wins {
+            refresh_speed_dial_cache(&win);
         }
-        let recent = collect_speed_dial_suggestions(&st, &tiles);
-        (targets, tiles, recent, st.config.motion_mode.as_str(), uncached)
-    };
-    for (host, url) in uncached {
-        spawn_favicon_fetch(host, url);
-    }
-    if let Ok(json) = serde_json::to_string(&SpeedDialPayload {
-        msg_type: "speed_dial_tiles",
-        tiles,
-        recent,
-        motion_mode,
-    }) {
-        for wv in targets {
-            post_json_to_webview(&wv, &json);
-        }
-    }
-}
-
-pub fn parse_chrome_message(raw: &str) {
-    let Ok(msg) = serde_json::from_str::<RawChromeMessage>(raw) else {
-        return;
-    };
-    let ev = match msg.msg_type.as_str() {
-        "chrome_ready" => AppEvent::ChromeUiLoaded,
-        "open_brand_menu" => AppEvent::OpenBrandMenu {
-            x: msg.x.unwrap_or(6.0),
-            y: msg.y.unwrap_or(36.0),
-        },
-        "new_tab" => AppEvent::NewTab {
-            url: NEWTAB_URL.to_string(),
-            activate: true,
-        },
-        "new_tab_bg" => AppEvent::NewTab {
-            url: NEWTAB_URL.to_string(),
-            activate: false,
-        },
-        "close_tab" => AppEvent::CloseTab(msg.tab_id),
-        "switch_tab" => {
-            let Some(id) = msg.tab_id else { return };
-            AppEvent::SwitchTab(id)
-        }
-        "toggle_pin" => {
-            let Some(id) = msg.tab_id else { return };
-            AppEvent::TogglePin(id)
-        }
-        "reorder_tab" => {
-            let (Some(from_id), Some(to_id)) = (msg.from_id, msg.to_id) else {
-                return;
-            };
-            AppEvent::ReorderTab { from_id, to_id }
-        }
-        "toggle_mute" => {
-            let Some(id) = msg.tab_id else { return };
-            AppEvent::ToggleMute(id)
-        }
-        "navigate" => {
-            let Some(input) = msg.input else { return };
-            AppEvent::NavigateInput(input)
-        }
-        "omnibox_query" => AppEvent::OmniboxQuery {
-            query: msg.query.unwrap_or_default(),
-            left: msg.left.unwrap_or(100.0),
-            width: msg.width.unwrap_or(600.0),
-            allow_autocomplete: msg.allow_autocomplete.unwrap_or(false),
-        },
-        "omnibox_move" => AppEvent::OmniboxMove(msg.delta.unwrap_or(1)),
-        "omnibox_submit" => AppEvent::OmniboxSubmit(msg.input.unwrap_or_default()),
-        "hide_overlay" => AppEvent::HideOverlay,
-        "go_back" => AppEvent::GoBack,
-        "go_forward" => AppEvent::GoForward,
-        "reload_or_stop" => AppEvent::ReloadOrStop,
-        "toggle_shield" => AppEvent::ToggleShield,
-        "start_element_zapper" => AppEvent::StartElementZapper,
-        "apply_update_restart" => AppEvent::ApplyUpdateAndRestart,
-        "agent_pill_menu" => AppEvent::AgentPillMenu {
-            x: msg.x.unwrap_or(800.0),
-            y: msg.y.unwrap_or(32.0),
-        },
-        "open_tab_menu" => {
-            let Some(tab_id) = msg.tab_id else { return };
-            AppEvent::OpenTabMenu {
-                tab_id,
-                x: msg.x.unwrap_or(100.0),
-                y: msg.y.unwrap_or(36.0),
-            }
-        }
-        "tab_hover_preview" => {
-            let Some(tab_id) = msg.tab_id else { return };
-            AppEvent::TabHoverPreview {
-                tab_id,
-                x: msg.left.unwrap_or(0.0),
-                width: msg.width.unwrap_or(140.0),
-            }
-        }
-        "tab_hover_hide" => AppEvent::TabHoverHide,
-        "open_workspace_menu" => AppEvent::OpenWorkspaceMenu {
-            x: msg.x.unwrap_or(40.0),
-            y: msg.y.unwrap_or(36.0),
-        },
-        "toggle_tab_group" => {
-            let Some(gid) = msg.group_id else { return };
-            AppEvent::ToggleTabGroupCollapse(gid)
-        }
-        "open_group_menu" => {
-            let Some(gid) = msg.group_id else { return };
-            AppEvent::OpenGroupMenu {
-                group_id: gid,
-                x: msg.x.unwrap_or(100.0),
-                y: msg.y.unwrap_or(36.0),
-            }
-        }
-        "tear_off_tab" => {
-            let Some(tid) = msg.tab_id else { return };
-            AppEvent::TearOffTab {
-                tab_id: tid,
-                x: msg.screen_x.unwrap_or(120),
-                y: msg.screen_y.unwrap_or(100),
-            }
-        }
-        "open_downloads" => {
-            enqueue_event(AppEvent::OpenDownloads);
-            return;
-        }
-        "open_dev_hud_menu" => AppEvent::OpenDevHudMenu {
-            x: msg.x.unwrap_or(800.0),
-            y: msg.y.unwrap_or(68.0),
-        },
-        "open_dev_more_menu" => AppEvent::OpenDevMoreMenu {
-            x: msg.x.unwrap_or(800.0),
-            y: msg.y.unwrap_or(106.0),
-        },
-        "dev_set_viewport" => AppEvent::SetTabViewport(
-            msg.preset
-                .as_deref()
-                .and_then(crate::devtools::ViewportPreset::from_key),
-        ),
-        "dev_set_dims" => {
-            let (Some(w), Some(h)) = (msg.width, msg.height) else {
-                return;
-            };
-            AppEvent::SetTabViewportDimensions {
-                width: w.round().clamp(200.0, 3000.0) as u32,
-                height: h.round().clamp(200.0, 2400.0) as u32,
-            }
-        }
-        "dev_set_scale" => {
-            let Some(mode) = msg
-                .scale
-                .as_deref()
-                .and_then(crate::devtools::ViewportScaleMode::from_key)
-            else {
-                return;
-            };
-            AppEvent::SetTabViewportScale(mode)
-        }
-        "dev_set_dpr" => {
-            let Some(dpr) = msg.dpr else { return };
-            AppEvent::SetTabDpr(dpr.clamp(1.0, 4.0))
-        }
-        "dev_set_network" => {
-            let np = match msg.preset.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-                None => None,
-                Some(ref s) if s.is_empty() || s == "online" || s == "none" => None,
-                Some(ref s) => crate::devtools::NetworkPreset::from_key(s),
-            };
-            AppEvent::SetTabNetwork(np)
-        }
-        "dev_rotate_viewport" => AppEvent::ToggleTabViewportRotate,
-        "dev_cycle_scale" => AppEvent::CycleTabViewportScale,
-        "dev_toggle_frame" => AppEvent::ToggleTabViewportFrame,
-        "dev_cycle_network" => AppEvent::CycleTabNetworkPreset,
-        "dev_toggle_cache" => AppEvent::ToggleTabDisableCache,
-        "dev_screenshot" => AppEvent::CaptureScreenshot {
-            full_page: false,
-            save_to_file: false,
-        },
-        "dev_exit_viewport" => AppEvent::SetTabViewport(None),
-        "toast_action" => match msg.action.as_deref() {
-            Some("allow_last_popup") => AppEvent::AllowLastBlockedPopup,
-            _ => return,
-        },
-        "stop_recording" => AppEvent::StopRecordingAndPrompt,
-        "window_drag" => AppEvent::WindowDrag,
-        "window_minimize" => AppEvent::WindowMinimize,
-        "window_toggle_maximize" => AppEvent::WindowToggleMaximize,
-        "window_close" => AppEvent::WindowClose,
-        _ => return,
-    };
-    enqueue_event(ev);
-}
-
-pub fn parse_overlay_message(raw: &str) {
-    let Ok(msg) = serde_json::from_str::<RawOverlayMessage>(raw) else {
-        return;
-    };
-    match msg.msg_type.as_str() {
-        "palette_query" => enqueue_event(AppEvent::PaletteQuery(msg.query.unwrap_or_default())),
-        "overlay_select" => {
-            if let Some(index) = msg.index {
-                enqueue_event(AppEvent::OverlaySelect {
-                    index,
-                    new_tab: msg.new_tab.unwrap_or(false),
-                    background: msg.background.unwrap_or(false),
-                });
-            }
-        }
-        "save_login_confirm" => enqueue_event(AppEvent::SaveLoginConfirm),
-        "find_query" => enqueue_event(AppEvent::FindQuery {
-            query: msg.query.unwrap_or_default(),
-            backwards: msg.backwards.unwrap_or(false),
-        }),
-        "hide_overlay" => enqueue_event(AppEvent::HideOverlay),
-        "overlay_prompt_submit" => {
-            if let (Some(action), Some(value)) = (msg.action, msg.value) {
-                enqueue_event(AppEvent::OverlayPromptSubmit { action, value });
-            }
-        }
-        "brand_action" => {
-            if let Some(action) = msg.action {
-                enqueue_event(AppEvent::BrandMenuAction {
-                    action,
-                    workspace_id: msg.workspace_id,
-                });
-            }
-        }
-        _ => {}
     }
 }
 
@@ -3299,28 +3240,34 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
 
 fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
     match event {
+        AppEvent::SpareWebViewReady(spare) => {
+            let old = SPARE_POOL.with(|p| {
+                let mut g = p.borrow_mut();
+                g.1 = false;
+                g.0.replace(spare)
+            });
+            if let Some(prev) = old {
+                unsafe {
+                    let _ = prev.controller.Close();
+                }
+            }
+        }
+
+        AppEvent::SpareWebViewFailed => {
+            SPARE_POOL.with(|p| {
+                p.borrow_mut().1 = false;
+            });
+        }
+
         AppEvent::EnvironmentReady(env) => {
-            let (hwnd, ov_hwnd) = {
-                let mut st = state_rc.borrow_mut();
-                st.environment = Some(env.clone());
-                (st.hwnd, st.overlay_hwnd)
-            };
-            create_chrome_webview(&env, hwnd);
-            create_overlay_webview(&env, ov_hwnd);
-        }
-
-        AppEvent::OverlayReady(ctrl, wv) => {
-            let mut st = state_rc.borrow_mut();
-            st.overlay_controller = Some(ctrl);
-            st.overlay_webview = Some(wv);
-        }
-
-        AppEvent::ChromeReady(controller, webview) => {
+            set_shared_env(env.clone());
             let mut pending_magnet: Option<String> = None;
             let active_to_load = {
                 let mut st = state_rc.borrow_mut();
-                st.chrome_controller = Some(controller);
-                st.chrome_webview = Some(webview);
+                if st.environment.is_some() {
+                    return;
+                }
+                st.environment = Some(env.clone());
 
                 let restored = if st.restore_existing_session
                     && st.save_session_enabled
@@ -3335,8 +3282,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if !restored.is_empty() {
                     let mut chosen_active = 0u64;
                     for saved in restored {
-                        let id = st.next_tab_id;
-                        st.next_tab_id += 1;
+                        let id = next_tab_id_global();
                         let title = if saved.title.is_empty() {
                             default_title_for_url(&saved.url)
                         } else {
@@ -3351,6 +3297,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             st.active_workspace_id
                         };
                         let mut t = make_tab(id, ws_id, saved.url, title, saved.is_pinned);
+                        let host = extract_host(&t.url);
+                        if !host.is_empty() {
+                            if let Some(cached) = st.storage.get_host_favicon(&host) {
+                                t.favicon_uri = cached;
+                            }
+                        }
                         if st.tab_groups.iter().any(|g| g.id == saved.group_id) {
                             t.group_id = saved.group_id;
                         }
@@ -3372,8 +3324,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         if crate::torrent::is_magnet_url(&st.initial_url) {
                             pending_magnet = Some(st.initial_url.clone());
                         } else {
-                            let id = st.next_tab_id;
-                            st.next_tab_id += 1;
+                            let id = next_tab_id_global();
                             let url = st.initial_url.clone();
                             let title = default_title_for_url(&url);
                             let ws_id = st.active_workspace_id;
@@ -3385,8 +3336,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     record_tab_active(&mut st.tab_mru, chosen_active);
                     chosen_active
                 } else {
-                    let id = st.next_tab_id;
-                    st.next_tab_id += 1;
+                    let id = next_tab_id_global();
                     let url = st.initial_url.clone();
                     let title = default_title_for_url(&url);
                     let ws_id = st.active_workspace_id;
@@ -3398,22 +3348,22 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
 
             layout_webviews(state_rc);
-            {
-                let (is_private, chrome_wv) = {
-                    let st = state_rc.borrow();
-                    (st.is_private, st.chrome_webview.clone())
-                };
-                if !is_private {
-                    if let Some(wv) = chrome_wv {
-                        crate::webview::restore_session_cookies(&wv);
-                    }
-                }
-            }
             ensure_tab_loaded(state_rc, active_to_load);
+            let active_is_newtab = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == active_to_load)
+                .is_some_and(|t| t.url == NEWTAB_URL);
+            if active_is_newtab {
+                refresh_speed_dial_cache(state_rc);
+                focus_omnibox_if_idle(state_rc);
+            }
             if let Some(magnet) = pending_magnet {
                 handle_event(state_rc, AppEvent::AddTorrentSource(magnet));
             }
             save_session_now(state_rc);
+            push_chrome_state(state_rc);
             let (is_private, should_check) = {
                 let st = state_rc.borrow();
                 (
@@ -3435,12 +3385,17 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .unwrap_or(0);
                 crate::converter::refresh_fx_rates_async(last_fx);
             }
-        }
-
-        AppEvent::ChromeUiLoaded => {
-            state_rc.borrow_mut().chrome_ui_loaded = true;
-            layout_webviews(state_rc);
-            push_chrome_state(state_rc);
+            let own_hwnd = state_rc.borrow().hwnd;
+            crate::window::schedule_spare_prewarm(own_hwnd);
+            for other_rc in all_window_states() {
+                let (other_hwnd, needs_env) = {
+                    let s = other_rc.borrow();
+                    (s.hwnd, s.environment.is_none())
+                };
+                if other_hwnd.0 != own_hwnd.0 && needs_env {
+                    enqueue_event_for(other_hwnd, AppEvent::EnvironmentReady(env.clone()));
+                }
+            }
         }
 
         AppEvent::TabReady {
@@ -3450,7 +3405,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             initial_url,
         } => {
             let wv_for_nav = webview.clone();
-            let (activate, awaiting_first_load, attach_agent, dev_to_apply) = {
+            let (activate, awaiting_first_load, attach_agent, dev_to_apply, restore_cookies) = {
                 let mut st = state_rc.borrow_mut();
                 let awaiting = is_internal_url(&initial_url);
                 let (attach, dev_opt) = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -3475,8 +3430,15 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     return;
                 };
-                (st.active_tab_id == tab_id, awaiting, attach, dev_opt)
+                let do_restore = !st.is_private && !st.cookies_restored;
+                if do_restore {
+                    st.cookies_restored = true;
+                }
+                (st.active_tab_id == tab_id, awaiting, attach, dev_opt, do_restore)
             };
+            if restore_cookies {
+                crate::webview::restore_session_cookies(&wv_for_nav);
+            }
             if attach_agent {
                 crate::webview::attach_agent_cdp(&wv_for_nav, tab_id);
             }
@@ -3532,14 +3494,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 };
                 let resolved = resolve_input_with_keywords(&url, &st.search_keywords);
                 let focus_url = activate && resolved == NEWTAB_URL;
-                let id = st.next_tab_id;
-                st.next_tab_id += 1;
+                let id = next_tab_id_global();
                 let title = default_title_for_url(&resolved);
                 let ws_id = st.active_workspace_id;
                 st.tabs.push(make_tab(id, ws_id, resolved, title, false));
                 if activate {
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
+                    st.speed_dial_ui.dismiss_transient_overlays();
                 }
                 (id, focus_url, prev_id)
             };
@@ -3548,10 +3510,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             ensure_tab_loaded(state_rc, tab_id);
             if activate {
+                layout_webviews(state_rc);
                 update_pdf_mouse_hook(state_rc);
             }
             push_chrome_state(state_rc);
             if focus_url_bar {
+                refresh_speed_dial_cache(state_rc);
                 handle_event(state_rc, AppEvent::FocusOmnibox);
             }
             push_history_state(state_rc);
@@ -3560,16 +3524,26 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::NewWindow => {
             hide_overlay_if_open(state_rc);
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).arg("--new-window").spawn();
-            }
+            let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
+                initial_url: NEWTAB_URL.to_string(),
+                has_explicit_url: false,
+                is_private: false,
+                force_new_window: true,
+                restore_window_id: None,
+                initial_pos: None,
+            });
         }
 
         AppEvent::NewPrivateWindow => {
             hide_overlay_if_open(state_rc);
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = Command::new(exe).arg("--private").spawn();
-            }
+            let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
+                initial_url: NEWTAB_URL.to_string(),
+                has_explicit_url: false,
+                is_private: true,
+                force_new_window: true,
+                restore_window_id: None,
+                initial_pos: None,
+            });
         }
 
         AppEvent::CloseAllWindows => {
@@ -3588,14 +3562,15 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .map(|t| t.url.clone())
             };
             if let Some(url) = url {
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut cmd = Command::new(exe);
-                    cmd.arg("--new-window");
-                    if url != NEWTAB_URL {
-                        cmd.arg(&url);
-                    }
-                    let _ = cmd.spawn();
-                }
+                let has_explicit = url != NEWTAB_URL;
+                let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
+                    initial_url: url,
+                    has_explicit_url: has_explicit,
+                    is_private: false,
+                    force_new_window: true,
+                    restore_window_id: None,
+                    initial_pos: None,
+                });
                 handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
             }
         }
@@ -3632,8 +3607,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             let _ = ctrl.Close();
                         }
                     }
-                    let id = st.next_tab_id;
-                    st.next_tab_id += 1;
+                    let id = next_tab_id_global();
                     st.tabs.push(make_tab(
                         id,
                         removed_ws,
@@ -3643,6 +3617,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     ));
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
+                    st.speed_dial_ui.dismiss_transient_overlays();
                     (Some(id), true)
                 } else {
                     if st.html_fullscreen_tab_id == Some(target_id) {
@@ -3680,8 +3655,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             )
                         } else {
                             // Keep user in their workspace by spawning a fresh Speed Dial tab
-                            let id = st.next_tab_id;
-                            st.next_tab_id += 1;
+                            let id = next_tab_id_global();
                             st.tabs.push(make_tab(
                                 id,
                                 removed_ws,
@@ -3693,6 +3667,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         };
                         st.active_tab_id = next_id;
                         record_tab_active(&mut st.tab_mru, next_id);
+                        st.speed_dial_ui.dismiss_transient_overlays();
                         if let Some(t) = st.tabs.iter_mut().find(|t| t.id == next_id) {
                             t.last_active_at = Instant::now();
                             if t.sleep_state == TabSleepState::SoftSleeping {
@@ -3720,6 +3695,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 focus_active_webview(state_rc);
             }
             push_chrome_state(state_rc);
+            refresh_speed_dial_cache(state_rc);
             if spawned_newtab {
                 handle_event(state_rc, AppEvent::FocusOmnibox);
             }
@@ -3760,6 +3736,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         st.active_workspace_id = target_ws;
                         st.active_tab_id = tab_id;
                         record_tab_active(&mut st.tab_mru, tab_id);
+                        st.speed_dial_ui.dismiss_transient_overlays();
                         let resume_wv = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                             tab.last_active_at = Instant::now();
                             match tab.sleep_state {
@@ -3789,6 +3766,14 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     resume_tab_webview(&wv);
                 }
                 ensure_tab_loaded(state_rc, tab_id);
+                let is_nt = state_rc
+                    .borrow()
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == tab_id && t.url == NEWTAB_URL);
+                if is_nt {
+                    refresh_speed_dial_cache(state_rc);
+                }
                 sync_fullscreen_state(state_rc);
                 update_pdf_mouse_hook(state_rc);
                 focus_active_webview(state_rc);
@@ -3873,11 +3858,12 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::NavigateInput(raw) => {
             hide_overlay_if_open(state_rc);
+            state_rc.borrow_mut().speed_dial_ui.dismiss_transient_overlays();
             if crate::torrent::is_magnet_url(&raw) {
                 handle_event(state_rc, AppEvent::AddTorrentSource(raw));
                 return;
             }
-            let (wv_opt, target, active_id) = {
+            let (wv_opt, old_ctrl_to_close, target, active_id) = {
                 let mut st = state_rc.borrow_mut();
                 let target = resolve_input_with_keywords(&raw, &st.search_keywords);
                 let active_id = st.active_tab_id;
@@ -3888,16 +3874,37 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.favicon_uri.clear();
                 tab.upgraded_from_http = None;
                 tab.last_active_at = Instant::now();
-                if is_internal_url(&target) {
+                if target == NEWTAB_URL {
                     tab.title = default_title_for_url(&target);
                     tab.blocked_count = 0;
+                    tab.is_loading = false;
+                    tab.can_go_back = false;
+                    tab.can_go_forward = false;
+                    tab.awaiting_first_load = false;
+                    tab.webview = None;
+                    let old_ctrl = tab.controller.take();
+                    (None, old_ctrl, target, active_id)
+                } else {
+                    if is_internal_url(&target) {
+                        tab.title = default_title_for_url(&target);
+                        tab.blocked_count = 0;
+                    }
+                    (tab.webview.clone(), None, target, active_id)
                 }
-                (tab.webview.clone(), target, active_id)
             };
-            if let Some(wv) = wv_opt {
+            if let Some(ctrl) = old_ctrl_to_close {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            if target == NEWTAB_URL {
+                refresh_speed_dial_cache(state_rc);
+                layout_webviews(state_rc);
+            } else if let Some(wv) = wv_opt {
                 crate::webview::navigate_tab(&wv, &target);
             } else {
                 ensure_tab_loaded(state_rc, active_id);
+                layout_webviews(state_rc);
             }
             push_chrome_state(state_rc);
             push_history_state(state_rc);
@@ -5089,16 +5096,15 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .map(|t| t.url.clone())
             };
             if let Some(url) = url {
-                if let Ok(exe) = std::env::current_exe() {
-                    let mut cmd = Command::new(exe);
-                    cmd.arg("--new-window")
-                        .arg("--pos")
-                        .arg(format!("{x},{y}"));
-                    if url != NEWTAB_URL {
-                        cmd.arg(&url);
-                    }
-                    let _ = cmd.spawn();
-                }
+                let has_explicit = url != NEWTAB_URL;
+                let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
+                    initial_url: url,
+                    has_explicit_url: has_explicit,
+                    is_private: false,
+                    force_new_window: true,
+                    restore_window_id: None,
+                    initial_pos: Some((x, y)),
+                });
                 handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
             }
         }
@@ -5133,6 +5139,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 for wv in wvs {
                     inject_auto_dark(&wv, next);
                 }
+                sync_auto_dark_preload_all_tabs(state_rc);
                 broadcast_settings_state(state_rc);
                 push_toast(
                     state_rc,
@@ -5205,6 +5212,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             for wv in wvs {
                 inject_auto_dark(&wv, next);
             }
+            sync_auto_dark_preload_all_tabs(state_rc);
             broadcast_settings_state(state_rc);
         }
 
@@ -5462,17 +5470,21 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::FocusOmnibox => {
             hide_overlay_without_focus(state_rc);
-            let (chrome_ctrl, chrome_wv) = {
-                let st = state_rc.borrow();
-                (st.chrome_controller.clone(), st.chrome_webview.clone())
+            let hwnd = {
+                let mut st = state_rc.borrow_mut();
+                let active_url = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
+                st.chrome_ui.focus_omnibox(&active_url, false);
+                st.hwnd
             };
-            if let Some(ctrl) = chrome_ctrl {
-                unsafe {
-                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-                }
-            }
-            if let Some(wv) = chrome_wv {
-                post_json_to_webview(&wv, r#"{"type":"focus_omnibox"}"#);
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 103, 530, None);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
         }
 
@@ -5486,38 +5498,31 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::OmniboxMove(delta) => {
-            let push = {
+            let ov_hwnd = {
                 let mut st = state_rc.borrow_mut();
                 if st.overlay_mode != OverlayMode::Omnibox || st.overlay_items.is_empty() {
                     return;
                 }
                 let len = st.overlay_items.len() as isize;
                 let cur = st.overlay_selected as isize;
-                st.overlay_selected = (cur + delta).rem_euclid(len) as usize;
-                let query = st.overlay_query.clone();
-                let selected = st.overlay_selected;
-                let dtos = build_current_dtos(&st);
-                (
-                    st.overlay_webview.clone(),
-                    dtos,
-                    selected,
-                    query,
-                    st.config.motion_mode.as_str(),
-                )
+                let next = (cur + delta).rem_euclid(len) as usize;
+                st.overlay_selected = next;
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(st.overlay_hwnd, &mut rc);
+                }
+                let scale = (st.dpi.max(96) as f32) / 96.0;
+                let view_h_dip = (rc.bottom - rc.top).max(1) as f32 / scale;
+                if let crate::overlay_ui::OverlayViewData::List { selected, .. } =
+                    &mut st.overlay_ui.view
+                {
+                    *selected = next;
+                }
+                st.overlay_ui.ensure_selected_visible(view_h_dip);
+                st.overlay_hwnd
             };
-            if let (Some(wv), items, selected, query, motion_mode) = push {
-                send_overlay_state(
-                    &wv,
-                    "omnibox",
-                    items,
-                    selected,
-                    false,
-                    &query,
-                    "",
-                    "",
-                    false,
-                    motion_mode,
-                );
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ov_hwnd), None, false);
             }
         }
 
@@ -5764,8 +5769,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let next_id = if !same_ws.is_empty() {
                         pick_next_active_tab(&same_ws, 0, &st.tab_mru).unwrap()
                     } else {
-                        let id = st.next_tab_id;
-                        st.next_tab_id += 1;
+                        let id = next_tab_id_global();
                         st.tabs.push(make_tab(
                             id,
                             old_ws,
@@ -5803,8 +5807,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some((url, ws_id)) = info {
                 let new_id = {
                     let mut st = state_rc.borrow_mut();
-                    let id = st.next_tab_id;
-                    st.next_tab_id += 1;
+                    let id = next_tab_id_global();
                     let title = default_title_for_url(&url);
                     st.tabs.push(make_tab(id, ws_id, url, title, false));
                     st.active_workspace_id = ws_id;
@@ -5999,6 +6002,67 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             broadcast_speed_dial(state_rc);
         }
 
+        AppEvent::SpeedDialReorderRoot {
+            from_tile_id,
+            from_folder,
+            to_root_idx,
+        } => {
+            state_rc.borrow().storage.reorder_speed_dial_root(
+                from_tile_id,
+                from_folder.as_deref(),
+                to_root_idx,
+            );
+            broadcast_speed_dial(state_rc);
+        }
+
+        AppEvent::SpeedDialMergeIntoFolder {
+            dragged_id,
+            target_id,
+        } => {
+            let (folder, _) = state_rc
+                .borrow()
+                .storage
+                .merge_speed_dial_into_folder(dragged_id, target_id);
+            broadcast_speed_dial(state_rc);
+            if !folder.is_empty() {
+                push_toast(state_rc, &format!("Created folder \"{folder}\""));
+            }
+        }
+
+        AppEvent::SpeedDialAddToFolder {
+            tile_id,
+            folder_name,
+        } => {
+            state_rc
+                .borrow()
+                .storage
+                .add_speed_dial_to_folder(tile_id, &folder_name);
+            broadcast_speed_dial(state_rc);
+            push_toast(state_rc, &format!("Added to {folder_name}"));
+        }
+
+        AppEvent::SpeedDialRenameFolder { old_name, new_name } => {
+            state_rc
+                .borrow()
+                .storage
+                .rename_speed_dial_folder(&old_name, &new_name);
+            {
+                let mut st = state_rc.borrow_mut();
+                if st.speed_dial_ui.open_folder.as_deref() == Some(old_name.as_str()) {
+                    st.speed_dial_ui.open_folder = Some(new_name.clone());
+                }
+                if st.speed_dial_ui.rendered_folder.as_deref() == Some(old_name.as_str()) {
+                    st.speed_dial_ui.rendered_folder = Some(new_name.clone());
+                }
+                let old_key = crate::speed_dial_ui::SdEntryKey::Folder(old_name);
+                let new_key = crate::speed_dial_ui::SdEntryKey::Folder(new_name);
+                if let Some(pos) = st.speed_dial_ui.entry_anim_pos.remove(&old_key) {
+                    st.speed_dial_ui.entry_anim_pos.insert(new_key, pos);
+                }
+            }
+            broadcast_speed_dial(state_rc);
+        }
+
         AppEvent::SpeedDialRemove(id) => {
             state_rc.borrow().storage.remove_speed_dial(id);
             broadcast_speed_dial(state_rc);
@@ -6140,7 +6204,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 show_https_interstitial(&wv, &orig_http);
             }
             if let Some((url, title, wv_opt)) = visit {
-                state_rc.borrow().storage.record_visit(&url, &title);
+                state_rc.borrow().storage.record_visit_async(&url, &title);
                 if let Some(wv) = wv_opt {
                     crate::webview::extract_page_text_for_index(&wv);
                 }
@@ -6150,9 +6214,6 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             if is_settings {
                 broadcast_settings_state(state_rc);
-            }
-            if success && is_active {
-                maybe_capture_tab_preview(state_rc, tab_id, 2);
             }
             if became_visible {
                 layout_webviews(state_rc);
@@ -6257,6 +6318,18 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     tab.can_go_back = can_go_back;
                     tab.can_go_forward = can_go_forward;
                 }
+                if !url.starts_with("data:") && url != "about:blank" {
+                    let host = extract_host(&url);
+                    if !host.is_empty() {
+                        if let Some(cached) = st.storage.get_host_favicon(&host) {
+                            if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                if !tab.favicon_uri.starts_with("data:image/") {
+                                    tab.favicon_uri = cached;
+                                }
+                            }
+                        }
+                    }
+                }
                 if url.starts_with("http://") || url.starts_with("https://") {
                     if let Some(ref mut rec) = st.recording {
                         if rec.tab_id == tab_id && url != rec.start_url {
@@ -6330,7 +6403,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             };
             if let Some((url, title)) = visit {
-                state_rc.borrow().storage.record_visit(&url, &title);
+                state_rc.borrow().storage.record_visit_async(&url, &title);
             }
             push_chrome_state(state_rc);
             push_history_state(state_rc);
@@ -6343,19 +6416,32 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let mut target = None;
                 let tab_url = st
                     .tabs
-                    .iter_mut()
+                    .iter()
                     .find(|t| t.id == tab_id)
-                    .map(|t| {
+                    .map(|t| t.url.clone());
+                let host = tab_url.as_deref().map(extract_host).unwrap_or_default();
+                if uri.starts_with("data:image/") {
+                    if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                         t.favicon_uri = uri.clone();
-                        t.url.clone()
-                    });
-                if let Some(url) = tab_url {
-                    let host = extract_host(&url);
-                    if !host.is_empty()
-                        && (uri.starts_with("http://") || uri.starts_with("https://"))
-                        && !st.storage.has_host_favicon(&host)
-                    {
+                    }
+                    if !st.is_private && !host.is_empty() {
+                        st.storage.upsert_host_favicon_async(&host, &uri);
+                    }
+                } else if uri.starts_with("http://") || uri.starts_with("https://") {
+                    if let Some(cached) = if !host.is_empty() {
+                        st.storage.get_host_favicon(&host)
+                    } else {
+                        None
+                    } {
+                        if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            t.favicon_uri = cached;
+                        }
+                    } else if !host.is_empty() {
                         target = Some((host, uri));
+                    }
+                } else if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if !uri.is_empty() {
+                        t.favicon_uri = uri;
                     }
                 }
                 target
@@ -6565,8 +6651,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
                 if let Some(wv) = wv_opt {
                     inject_user_css(&wv, "");
+                    inject_auto_dark(&wv, false);
                 }
             }
+            sync_auto_dark_preload_all_tabs(state_rc);
             broadcast_settings_state(state_rc);
             push_toast(state_rc, &format!("Reset site preferences for {clean_host}"));
         }
@@ -6762,7 +6850,17 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::FaviconCached { host, data_uri } => {
-            state_rc.borrow().storage.upsert_host_favicon(&host, &data_uri);
+            {
+                let mut st = state_rc.borrow_mut();
+                st.storage.upsert_host_favicon_async(&host, &data_uri);
+                let host_lc = host.trim().to_ascii_lowercase();
+                for t in &mut st.tabs {
+                    if extract_host(&t.url).to_ascii_lowercase() == host_lc {
+                        t.favicon_uri = data_uri.clone();
+                    }
+                }
+            }
+            push_chrome_state(state_rc);
             broadcast_speed_dial(state_rc);
         }
 
@@ -7140,6 +7238,120 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             show_dev_more_menu(state_rc, x, y);
         }
 
+        AppEvent::OpenDevPresetMenu { x, y } => {
+            let (dtos, actions) = {
+                let st = state_rc.borrow();
+                let cur_vp = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| t.dev_state.viewport);
+                let mut dtos = Vec::new();
+                let mut actions = Vec::new();
+                for &vp in crate::devtools::ViewportPreset::ALL {
+                    let (w, h, dpr, _) = vp.dimensions();
+                    let active = cur_vp == Some(vp);
+                    let sub = if vp == crate::devtools::ViewportPreset::Responsive {
+                        "Resizable viewport".to_string()
+                    } else {
+                        format!("{w}×{h} · DPR {dpr:.0}")
+                    };
+                    dtos.push(OverlayItemDto {
+                        kind: if active { "●" } else { "" },
+                        title: vp.display_label().to_string(),
+                        sub,
+                    });
+                    actions.push(OverlayAction::SetTabViewport(Some(vp)));
+                }
+                (dtos, actions)
+            };
+            show_context_menu_overlay(state_rc, x, y, dtos, actions);
+        }
+
+        AppEvent::OpenDevZoomMenu { x, y } => {
+            let (dtos, actions) = {
+                let st = state_rc.borrow();
+                let cur_mode = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .map(|t| t.dev_state.viewport_scale_mode)
+                    .unwrap_or(crate::devtools::ViewportScaleMode::Fit);
+                let modes = [
+                    crate::devtools::ViewportScaleMode::Fit,
+                    crate::devtools::ViewportScaleMode::Percent(50),
+                    crate::devtools::ViewportScaleMode::Percent(75),
+                    crate::devtools::ViewportScaleMode::Percent(100),
+                    crate::devtools::ViewportScaleMode::Percent(125),
+                    crate::devtools::ViewportScaleMode::Percent(150),
+                ];
+                let mut dtos = Vec::new();
+                let mut actions = Vec::new();
+                for mode in modes {
+                    dtos.push(OverlayItemDto {
+                        kind: if cur_mode == mode { "●" } else { "" },
+                        title: mode.label(),
+                        sub: String::new(),
+                    });
+                    actions.push(OverlayAction::SetTabViewportScale(mode));
+                }
+                (dtos, actions)
+            };
+            show_context_menu_overlay(state_rc, x, y, dtos, actions);
+        }
+
+        AppEvent::OpenDevDprMenu { x, y } => {
+            let (dtos, actions) = {
+                let st = state_rc.borrow();
+                let cur_dpr = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| t.dev_state.effective_viewport_dims().map(|(_, _, d, _)| d))
+                    .unwrap_or(1.0);
+                let mut dtos = Vec::new();
+                let mut actions = Vec::new();
+                for dpr in [1.0f64, 1.5, 2.0, 3.0] {
+                    let active = (cur_dpr - dpr).abs() < 0.05;
+                    dtos.push(OverlayItemDto {
+                        kind: if active { "●" } else { "" },
+                        title: format!("DPR {dpr:.1}"),
+                        sub: String::new(),
+                    });
+                    actions.push(OverlayAction::SetTabDpr(dpr));
+                }
+                (dtos, actions)
+            };
+            show_context_menu_overlay(state_rc, x, y, dtos, actions);
+        }
+
+        AppEvent::OpenDevNetworkMenu { x, y } => {
+            let (dtos, actions) = {
+                let st = state_rc.borrow();
+                let cur_net = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| t.dev_state.network);
+                let mut dtos = vec![OverlayItemDto {
+                    kind: if cur_net.is_none() { "●" } else { "" },
+                    title: "Online (No throttling)".to_string(),
+                    sub: String::new(),
+                }];
+                let mut actions = vec![OverlayAction::SetTabNetwork(None)];
+                for &np in crate::devtools::NetworkPreset::ALL {
+                    dtos.push(OverlayItemDto {
+                        kind: if cur_net == Some(np) { "●" } else { "" },
+                        title: np.short_label().to_string(),
+                        sub: np.display_label().to_string(),
+                    });
+                    actions.push(OverlayAction::SetTabNetwork(Some(np)));
+                }
+                (dtos, actions)
+            };
+            show_context_menu_overlay(state_rc, x, y, dtos, actions);
+        }
+
         AppEvent::ToggleDeviceEmulation => {
             let next_vp = {
                 let mut st = state_rc.borrow_mut();
@@ -7488,8 +7700,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if let Some(t) = st.tabs.iter_mut().find(|t| t.id == left) {
                         t.dev_state.viewport = None;
                     }
-                    let id = st.next_tab_id;
-                    st.next_tab_id += 1;
+                    let id = next_tab_id_global();
                     st.tabs.push(make_tab(
                         id,
                         ws,
@@ -7595,7 +7806,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::IndexPageText { url, title, text } => {
             let st = state_rc.borrow();
             if !st.is_private {
-                st.storage.upsert_page_text(&url, &title, &text);
+                st.storage.upsert_page_text_async(&url, &title, &text);
             }
         }
 
@@ -7748,6 +7959,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 });
                 post_json_to_webview(&wv, &payload.to_string());
             }
+            sync_auto_dark_preload_all_tabs(state_rc);
             broadcast_settings_state(state_rc);
             push_chrome_state(state_rc);
             push_toast(state_rc, "Backup import finished");
@@ -8136,6 +8348,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 hide_overlay_if_open(state_rc);
                 handle_event(state_rc, AppEvent::OpenSettings);
             }
+            "check_updates" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::CheckForUpdates { manual: true });
+            }
             "close_all_windows" => {
                 hide_overlay_if_open(state_rc);
                 handle_event(state_rc, AppEvent::CloseAllWindows);
@@ -8207,36 +8423,62 @@ fn default_title_for_url(url: &str) -> String {
     }
 }
 
+pub fn swap_adjacent_tabs_in_state(st: &mut AppState, id_a: u64, id_b: u64) -> bool {
+    if id_a == id_b {
+        return false;
+    }
+    let Some(ia) = st.tabs.iter().position(|t| t.id == id_a) else {
+        return false;
+    };
+    let Some(ib) = st.tabs.iter().position(|t| t.id == id_b) else {
+        return false;
+    };
+    if st.tabs[ia].workspace_id != st.tabs[ib].workspace_id
+        || st.tabs[ia].pinned != st.tabs[ib].pinned
+    {
+        return false;
+    }
+    st.tabs.swap(ia, ib);
+    true
+}
+
 fn sort_pinned_tabs(tabs: &mut [Tab]) {
     tabs.sort_by_key(|t| !t.pinned);
 }
 
 fn blur_chrome_omnibox(state_rc: &Rc<RefCell<AppState>>) {
-    let chrome_wv = state_rc.borrow().chrome_webview.clone();
-    if let Some(wv) = chrome_wv {
-        post_json_to_webview(&wv, r#"{"type":"blur_omnibox"}"#);
+    let hwnd = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.chrome_ui.blur_all_inputs();
+        st.hwnd
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
 fn focus_omnibox_if_idle(state_rc: &Rc<RefCell<AppState>>) {
-    let (overlay_mode, chrome_ctrl, chrome_wv) = {
-        let st = state_rc.borrow();
-        (
-            st.overlay_mode,
-            st.chrome_controller.clone(),
-            st.chrome_webview.clone(),
-        )
+    let (overlay_mode, hwnd) = {
+        let mut st = state_rc.borrow_mut();
+        let active_url = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let ov_mode = st.overlay_mode;
+        st.chrome_ui.focus_omnibox(&active_url, true);
+        (ov_mode, st.hwnd)
     };
     if overlay_mode != OverlayMode::Omnibox {
         hide_overlay_without_focus(state_rc);
     }
-    if let Some(ctrl) = chrome_ctrl {
-        unsafe {
-            let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-        }
-    }
-    if let Some(wv) = chrome_wv {
-        post_json_to_webview(&wv, r#"{"type":"focus_omnibox_if_idle"}"#);
+    unsafe {
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 103, 530, None);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -8396,11 +8638,6 @@ fn build_omnibox_entries(
     }
 
     (dtos, actions, inline_match)
-}
-
-fn build_palette_entries(st: &AppState, query: &str) -> (Vec<OverlayItemDto>, Vec<OverlayAction>) {
-    let (dtos, actions, _) = build_palette_entries_ex(st, query);
-    (dtos, actions)
 }
 
 fn build_palette_entries_ex(
@@ -8900,76 +9137,10 @@ fn build_palette_entries_ex(
     (dtos, actions, first_swatch)
 }
 
-fn build_current_dtos(st: &AppState) -> Vec<OverlayItemDto> {
-    if st.overlay_mode == OverlayMode::Omnibox {
-        build_omnibox_entries(st, &st.overlay_query, st.overlay_allow_autocomplete).0
-    } else {
-        build_palette_entries(st, &st.overlay_query).0
-    }
-}
-
-fn send_overlay_state(
-    wv: &ICoreWebView2,
-    mode: &'static str,
-    items: Vec<OverlayItemDto>,
-    selected: usize,
-    focus_input: bool,
-    query: &str,
-    title: &str,
-    sub: &str,
-    animate_open: bool,
-    motion_mode: &'static str,
-) {
-    send_overlay_state_ex(
-        wv,
-        mode,
-        items,
-        selected,
-        focus_input,
-        query,
-        title,
-        sub,
-        animate_open,
-        motion_mode,
-        "",
-    );
-}
-
-fn send_overlay_state_ex(
-    wv: &ICoreWebView2,
-    mode: &'static str,
-    items: Vec<OverlayItemDto>,
-    selected: usize,
-    focus_input: bool,
-    query: &str,
-    title: &str,
-    sub: &str,
-    animate_open: bool,
-    motion_mode: &'static str,
-    first_swatch: &str,
-) {
-    let payload = OverlayStateSnapshot {
-        msg_type: "overlay_state",
-        mode,
-        items,
-        selected,
-        focus_input,
-        query: query.to_string(),
-        title: title.to_string(),
-        sub: sub.to_string(),
-        animate_open,
-        motion_mode,
-        first_swatch: first_swatch.to_string(),
-    };
-    if let Ok(json) = serde_json::to_string(&payload) {
-        post_json_to_webview(wv, &json);
-    }
-}
-
 fn show_find_overlay(state_rc: &Rc<RefCell<AppState>>) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
-        let animate_open = st.overlay_mode != OverlayMode::Find;
+        let was_find = st.overlay_mode == OverlayMode::Find;
         st.overlay_mode = OverlayMode::Find;
         st.overlay_opened_at = Instant::now();
         let mut rc = RECT::default();
@@ -8993,36 +9164,21 @@ fn show_find_overlay(state_rc: &Rc<RefCell<AppState>>) {
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            animate_open,
-            st.config.motion_mode.as_str(),
-        )
+        if !was_find || !matches!(st.overlay_ui.view, crate::overlay_ui::OverlayViewData::Find { .. }) {
+            let mut input = crate::d2d::NativeTextInput::new("Find in page…");
+            input.focused = true;
+            input.caret_visible = true;
+            st.overlay_ui.view = crate::overlay_ui::OverlayViewData::Find { input };
+        }
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, animate_open, motion_mode) = prep {
-        send_overlay_state(
-            &wv,
-            "find",
-            Vec::new(),
-            0,
-            true,
-            "",
-            "",
-            "",
-            animate_open,
-            motion_mode,
-        );
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn show_save_login_overlay(state_rc: &Rc<RefCell<AppState>>, origin: &str, username: &str) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
-        let animate_open = st.overlay_mode != OverlayMode::SaveLogin;
         st.overlay_mode = OverlayMode::SaveLogin;
         st.overlay_opened_at = Instant::now();
         let mut rc = RECT::default();
@@ -9055,33 +9211,11 @@ fn show_save_login_overlay(state_rc: &Rc<RefCell<AppState>>, origin: &str, usern
         } else {
             format!("Username: {username}")
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            title,
-            sub,
-            animate_open,
-            st.config.motion_mode.as_str(),
-        )
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::SaveLogin { title, sub };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, title, sub, animate_open, motion_mode) = prep {
-        send_overlay_state(
-            &wv,
-            "save_login",
-            Vec::new(),
-            0,
-            false,
-            "",
-            &title,
-            &sub,
-            animate_open,
-            motion_mode,
-        );
-        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
-    }
+    show_omnibox_dropdown(ov_hwnd, rect);
 }
 
 fn show_or_update_omnibox_overlay(
@@ -9091,14 +9225,17 @@ fn show_or_update_omnibox_overlay(
     width_dip: f32,
     allow_autocomplete: bool,
 ) {
-    let prep = {
+    let (ov_hwnd, main_hwnd, rect, repaint_main) = {
         let mut st = state_rc.borrow_mut();
         st.omnibox_rect_dip = Some((left_dip, width_dip, CHROME_HEIGHT_DIP));
         if query.trim().is_empty() {
             st.overlay_mode = OverlayMode::Hidden;
             st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
-            return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+            st.overlay_ui.view = crate::overlay_ui::OverlayViewData::None;
+            st.overlay_ui.hover = None;
+            st.overlay_ui.hit_boxes.clear();
+            return hide_overlay(st.overlay_hwnd);
         }
         let (dtos, actions, inline_match) =
             build_omnibox_entries(&st, &query, allow_autocomplete);
@@ -9106,7 +9243,10 @@ fn show_or_update_omnibox_overlay(
             st.overlay_mode = OverlayMode::Hidden;
             st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
-            return hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+            st.overlay_ui.view = crate::overlay_ui::OverlayViewData::None;
+            st.overlay_ui.hover = None;
+            st.overlay_ui.hit_boxes.clear();
+            return hide_overlay(st.overlay_hwnd);
         }
         let animate_open = st.overlay_mode != OverlayMode::Omnibox;
         st.overlay_mode = OverlayMode::Omnibox;
@@ -9117,6 +9257,16 @@ fn show_or_update_omnibox_overlay(
         st.overlay_allow_autocomplete = allow_autocomplete;
         st.overlay_selected = 0;
         st.overlay_items = actions;
+        let mut repaint_main = false;
+        if let Some((inline_full, _)) = inline_match {
+            if st
+                .chrome_ui
+                .omnibox
+                .apply_inline_autocomplete(&query, &inline_full)
+            {
+                repaint_main = true;
+            }
+        }
         let scale = (st.dpi.max(96) as f32) / 96.0;
         let h_px = ((dtos.len() as f32 * 44.0 + 10.0) * scale).round() as i32;
         let mut pt = POINT {
@@ -9133,60 +9283,28 @@ fn show_or_update_omnibox_overlay(
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            st.chrome_webview.clone(),
-            rect,
-            dtos,
-            inline_match,
-            animate_open,
-            st.config.motion_mode.as_str(),
-        )
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::List {
+            kind: crate::overlay_ui::OverlayListKind::Omnibox,
+            items: dtos,
+            selected: 0,
+            scroll_y: 0.0,
+            first_swatch: String::new(),
+            input: None,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, st.hwnd, rect, repaint_main)
     };
 
-    if let (
-        ov_hwnd,
-        Some(ctrl),
-        Some(wv),
-        chrome_wv,
-        rect,
-        dtos,
-        inline_match,
-        animate_open,
-        motion_mode,
-    ) = prep
-    {
-        if let (Some(c_wv), Some((inline_full, _))) = (chrome_wv, inline_match) {
-            if inline_full.starts_with(&query) && inline_full.len() > query.len() {
-                if let Ok(json) = serde_json::to_string(&OmniboxAutocompletePayload {
-                    msg_type: "omnibox_autocomplete",
-                    typed: query.clone(),
-                    full: inline_full,
-                }) {
-                    post_json_to_webview(&c_wv, &json);
-                }
-            }
+    if repaint_main {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(main_hwnd), None, false);
         }
-        send_overlay_state(
-            &wv,
-            "omnibox",
-            dtos,
-            0,
-            false,
-            &query,
-            "",
-            "",
-            animate_open,
-            motion_mode,
-        );
-        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
     }
+    show_omnibox_dropdown(ov_hwnd, rect);
 }
 
 fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus_input: bool) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         let (dtos, actions, first_swatch) = build_palette_entries_ex(&st, &query);
         let animate_open = st.overlay_mode != OverlayMode::Palette;
@@ -9221,34 +9339,47 @@ fn show_or_update_palette(state_rc: &Rc<RefCell<AppState>>, query: String, focus
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            dtos,
-            animate_open,
-            st.config.motion_mode.as_str(),
+        let existing_input = if !focus_input {
+            if let crate::overlay_ui::OverlayViewData::List {
+                kind: crate::overlay_ui::OverlayListKind::Palette,
+                input: Some(inp),
+                ..
+            } = &mut st.overlay_ui.view
+            {
+                Some(inp.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let input = existing_input.unwrap_or_else(|| {
+            let mut inp = crate::d2d::NativeTextInput::new(
+                "Search tabs, history, workspaces, commands…",
+            );
+            inp.set_text(&query);
+            inp.focused = true;
+            inp.caret_visible = true;
+            inp
+        });
+        st.chrome_ui.blur_all_inputs();
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::List {
+            kind: crate::overlay_ui::OverlayListKind::Palette,
+            items: dtos,
+            selected: 0,
+            scroll_y: 0.0,
             first_swatch,
-        )
+            input: Some(input),
+        };
+        st.overlay_ui.hover = None;
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(st.hwnd), 103);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(st.hwnd), None, false);
+        }
+        (st.overlay_hwnd, rect)
     };
 
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode, first_swatch) = prep {
-        send_overlay_state_ex(
-            &wv,
-            "palette",
-            dtos,
-            0,
-            focus_input,
-            &query,
-            "",
-            "",
-            animate_open,
-            motion_mode,
-            &first_swatch,
-        );
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn execute_overlay_action(
@@ -9509,6 +9640,12 @@ fn execute_overlay_action(
         }
         OverlayAction::SetTabViewport(vp) => {
             handle_event(state_rc, AppEvent::SetTabViewport(vp));
+        }
+        OverlayAction::SetTabViewportScale(mode) => {
+            handle_event(state_rc, AppEvent::SetTabViewportScale(mode));
+        }
+        OverlayAction::SetTabDpr(dpr) => {
+            handle_event(state_rc, AppEvent::SetTabDpr(dpr));
         }
         OverlayAction::SetTabNetwork(np) => {
             handle_event(state_rc, AppEvent::SetTabNetwork(np));
@@ -9913,7 +10050,7 @@ fn show_dev_hud_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
 }
 
 fn refresh_active_dev_menu_overlay(state_rc: &Rc<RefCell<AppState>>, selected_index: usize) {
-    let prep = {
+    let ov_hwnd = {
         let mut st = state_rc.borrow_mut();
         if st.overlay_mode != OverlayMode::Menu {
             return;
@@ -9936,15 +10073,22 @@ fn refresh_active_dev_menu_overlay(state_rc: &Rc<RefCell<AppState>>, selected_in
         let sel = selected_index.min(dtos.len().saturating_sub(1));
         st.overlay_items = actions;
         st.overlay_selected = sel;
-        (
-            st.overlay_webview.clone(),
-            dtos,
-            sel,
-            st.config.motion_mode.as_str(),
-        )
+        let prev_scroll = match &st.overlay_ui.view {
+            crate::overlay_ui::OverlayViewData::List { scroll_y, .. } => *scroll_y,
+            _ => 0.0,
+        };
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::List {
+            kind: crate::overlay_ui::OverlayListKind::Menu,
+            items: dtos,
+            selected: sel,
+            scroll_y: prev_scroll,
+            first_swatch: String::new(),
+            input: None,
+        };
+        st.overlay_hwnd
     };
-    if let (Some(wv), dtos, sel, motion_mode) = prep {
-        send_overlay_state(&wv, "menu", dtos, sel, false, "", "", "", false, motion_mode);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ov_hwnd), None, false);
     }
 }
 
@@ -10204,8 +10348,7 @@ fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
         let chosen = if !ws_ids.is_empty() {
             pick_next_active_tab(&ws_ids, 0, &st.tab_mru).unwrap()
         } else {
-            let id = st.next_tab_id;
-            st.next_tab_id += 1;
+            let id = next_tab_id_global();
             st.tabs.push(make_tab(
                 id,
                 ws_id,
@@ -10217,6 +10360,7 @@ fn switch_to_workspace(state_rc: &Rc<RefCell<AppState>>, ws_id: i64) {
         };
         st.active_tab_id = chosen;
         record_tab_active(&mut st.tab_mru, chosen);
+        st.speed_dial_ui.dismiss_transient_overlays();
         chosen
     };
     ensure_tab_loaded(state_rc, next_tab_id);
@@ -10237,7 +10381,7 @@ fn show_context_menu_overlay(
     if dtos.is_empty() {
         return;
     }
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         st.overlay_mode = OverlayMode::Menu;
         st.active_menu_kind = ActiveMenuKind::None;
@@ -10274,18 +10418,18 @@ fn show_context_menu_overlay(
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            st.config.motion_mode.as_str(),
-        )
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::List {
+            kind: crate::overlay_ui::OverlayListKind::Menu,
+            items: dtos,
+            selected: 0,
+            scroll_y: 0.0,
+            first_swatch: String::new(),
+            input: None,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, motion_mode) = prep {
-        send_overlay_state(&wv, "menu", dtos, 0, false, "", "", "", true, motion_mode);
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn show_prompt_overlay(
@@ -10294,7 +10438,7 @@ fn show_prompt_overlay(
     action: &str,
     initial: &str,
 ) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         st.overlay_mode = OverlayMode::Prompt;
         st.overlay_opened_at = Instant::now();
@@ -10322,29 +10466,20 @@ fn show_prompt_overlay(
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            st.config.motion_mode.as_str(),
-        )
+        let mut input = crate::d2d::NativeTextInput::new("");
+        input.set_text(initial);
+        input.select_all();
+        input.focused = true;
+        input.caret_visible = true;
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::Prompt {
+            title: title.to_string(),
+            action: action.to_string(),
+            input,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, motion_mode) = prep {
-        send_overlay_state(
-            &wv,
-            "prompt",
-            Vec::new(),
-            0,
-            true,
-            initial,
-            title,
-            action,
-            true,
-            motion_mode,
-        );
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, x_dip: f32, y_dip: f32) {
@@ -10604,7 +10739,7 @@ fn show_autofill_overlay(
     bottom_css: f32,
     is_password: bool,
 ) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         if st.is_private || tab_id != st.active_tab_id {
             return;
@@ -10630,7 +10765,10 @@ fn show_autofill_overlay(
                 st.overlay_mode = OverlayMode::Hidden;
                 st.overlay_items.clear();
                 st.overlay_selected = 0;
-                hide_overlay(st.overlay_hwnd, st.overlay_controller.as_ref());
+                st.overlay_ui.view = crate::overlay_ui::OverlayViewData::None;
+                st.overlay_ui.hover = None;
+                st.overlay_ui.hit_boxes.clear();
+                hide_overlay(st.overlay_hwnd);
             }
             return;
         }
@@ -10718,32 +10856,19 @@ fn show_autofill_overlay(
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            dtos,
-            animate_open,
-            st.config.motion_mode.as_str(),
-        )
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::List {
+            kind: crate::overlay_ui::OverlayListKind::Autofill,
+            items: dtos,
+            selected: 0,
+            scroll_y: 0.0,
+            first_swatch: String::new(),
+            input: None,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
 
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, dtos, animate_open, motion_mode) = prep {
-        send_overlay_state(
-            &wv,
-            "omnibox",
-            dtos,
-            0,
-            false,
-            "",
-            "",
-            "",
-            animate_open,
-            motion_mode,
-        );
-        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
-    }
+    show_omnibox_dropdown(ov_hwnd, rect);
 }
 
 fn execute_gesture_action(
@@ -10789,12 +10914,14 @@ fn execute_gesture_action(
         }
         GestureAction::OpenLinkNewWindow => {
             if !context.url.is_empty() {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe)
-                        .arg("--new-window")
-                        .arg(&context.url)
-                        .spawn();
-                }
+                let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
+                    initial_url: context.url,
+                    has_explicit_url: true,
+                    is_private: false,
+                    force_new_window: true,
+                    restore_window_id: None,
+                    initial_pos: None,
+                });
             }
         }
         GestureAction::SearchTextTab => {
@@ -11049,7 +11176,7 @@ fn copy_to_clipboard(text: &str) {
 }
 
 fn show_qr_overlay(state_rc: &Rc<RefCell<AppState>>) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         let url = st
             .tabs
@@ -11064,12 +11191,12 @@ fn show_qr_overlay(state_rc: &Rc<RefCell<AppState>>) {
         let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
             return;
         };
-        let svg = code
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(200, 200)
-            .dark_color(qrcode::render::svg::Color("#0c0e13"))
-            .light_color(qrcode::render::svg::Color("#f8fafc"))
-            .build();
+        let grid_size = code.width();
+        let modules: Vec<bool> = code
+            .to_colors()
+            .into_iter()
+            .map(|c| c == qrcode::Color::Dark)
+            .collect();
         st.overlay_mode = OverlayMode::QrCode;
         st.overlay_opened_at = Instant::now();
         st.overlay_items.clear();
@@ -11094,20 +11221,16 @@ fn show_qr_overlay(state_rc: &Rc<RefCell<AppState>>) {
             right: pt.x + w_px,
             bottom: pt.y + h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::QrCode {
+            title: "Scan QR Code".to_string(),
             url,
-            svg,
-            st.config.motion_mode.as_str(),
-        )
+            grid_size,
+            modules,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, url, svg, motion_mode) = prep {
-        send_overlay_state(&wv, "qrcode", Vec::new(), 0, false, &url, "Scan QR Code", &svg, true, motion_mode);
-        show_command_palette(ov_hwnd, &ctrl, rect);
-    }
+    show_command_palette(ov_hwnd, rect);
 }
 
 fn show_group_menu(state_rc: &Rc<RefCell<AppState>>, gid: i64, x_dip: f32, y_dip: f32) {
@@ -11648,7 +11771,7 @@ fn show_tab_preview_overlay(
     x_dip: f32,
     width_dip: f32,
 ) {
-    let prep = {
+    let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         if !matches!(st.overlay_mode, OverlayMode::Hidden | OverlayMode::TabPreview) {
             return;
@@ -11671,35 +11794,6 @@ fn show_tab_preview_overlay(
         };
         let image = tab.preview_data_url.clone().unwrap_or_default();
         let has_image = !image.is_empty();
-        let mut badges: Vec<&'static str> = Vec::new();
-        if tab.pinned {
-            badges.push("Pinned");
-        }
-        if tab.agent_accessible {
-            badges.push("AI");
-        }
-        if tab.sleep_state != TabSleepState::Active {
-            badges.push("Sleeping");
-        }
-        if tab.is_muted {
-            badges.push("Muted");
-        } else if tab.is_playing_audio {
-            badges.push("Playing");
-        }
-        let payload = serde_json::json!({
-            "type": "overlay_state",
-            "mode": "tab_preview",
-            "motionMode": st.config.motion_mode.as_str(),
-            "preview": {
-                "title": title,
-                "url": tab.url,
-                "host": host,
-                "image": image,
-                "badges": badges,
-            }
-        })
-        .to_string();
-
         let animate_open = st.overlay_mode != OverlayMode::TabPreview;
         st.overlay_mode = OverlayMode::TabPreview;
         st.preview_tab_id = Some(tab_id);
@@ -11734,18 +11828,15 @@ fn show_tab_preview_overlay(
             right: pt.x + card_w_px,
             bottom: pt.y + card_h_px,
         };
-        (
-            st.overlay_hwnd,
-            st.overlay_controller.clone(),
-            st.overlay_webview.clone(),
-            rect,
-            payload,
-        )
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::TabPreview {
+            title,
+            host,
+            image_data_uri: image,
+        };
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect)
     };
-    if let (ov_hwnd, Some(ctrl), Some(wv), rect, payload) = prep {
-        post_json_to_webview(&wv, &payload);
-        show_omnibox_dropdown(ov_hwnd, &ctrl, rect);
-    }
+    show_omnibox_dropdown(ov_hwnd, rect);
 }
 
 fn run_agent_act(
@@ -12149,8 +12240,7 @@ fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::agent::AgentRp
                         return;
                     }
                 };
-                let id = st.next_tab_id;
-                st.next_tab_id += 1;
+                let id = next_tab_id_global();
                 let title = default_title_for_url(&url);
                 let mut tab = make_tab(id, ws_id, url.clone(), title, false);
                 tab.agent_accessible = true;
@@ -12631,7 +12721,7 @@ fn maybe_snapshot_session_cookies(state_rc: &Rc<RefCell<AppState>>, min_interval
             return;
         }
         st.last_cookie_snapshot = Instant::now();
-        st.chrome_webview.clone()
+        st.tabs.iter().find_map(|t| t.webview.clone())
     };
     if let Some(wv) = target {
         crate::webview::snapshot_session_cookies_async(&wv);
@@ -12791,6 +12881,36 @@ mod tests {
         assert!(!action_transitions_overlay(&OverlayAction::SwitchWorkspace(1)));
         assert!(!action_transitions_overlay(&OverlayAction::NewTab));
         assert!(!action_transitions_overlay(&OverlayAction::CopyText("x".into())));
+    }
+
+    #[test]
+    fn multi_window_scope_and_event_routing() {
+        let h1 = HWND(0x1111 as *mut _);
+        let h2 = HWND(0x2222 as *mut _);
+        let ov1 = HWND(0x3333 as *mut _);
+        OVERLAY_TO_MAIN.with(|m| {
+            m.borrow_mut().insert(ov1.0 as isize, h1.0 as isize);
+        });
+        assert_eq!(main_hwnd_for_overlay(ov1).map(|h| h.0 as isize), Some(h1.0 as isize));
+
+        {
+            let _g1 = enter_window_scope(h1);
+            assert_eq!(CURRENT_HWND.with(|c| c.get()), h1.0 as isize);
+            {
+                let _g2 = enter_window_scope(h2);
+                assert_eq!(CURRENT_HWND.with(|c| c.get()), h2.0 as isize);
+            }
+            assert_eq!(CURRENT_HWND.with(|c| c.get()), h1.0 as isize);
+        }
+        assert_eq!(CURRENT_HWND.with(|c| c.get()), 0);
+
+        let id_a = next_tab_id_global();
+        let id_b = next_tab_id_global();
+        assert_ne!(id_a, id_b);
+
+        OVERLAY_TO_MAIN.with(|m| {
+            m.borrow_mut().remove(&(ov1.0 as isize));
+        });
     }
 
     #[test]

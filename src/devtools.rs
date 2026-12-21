@@ -25,6 +25,7 @@ pub enum ColorSchemeOverride {
 }
 
 impl ColorSchemeOverride {
+    #[allow(dead_code)]
     pub fn key(self) -> &'static str {
         match self {
             ColorSchemeOverride::Auto => "auto",
@@ -58,6 +59,7 @@ pub enum ViewportScaleMode {
 }
 
 impl ViewportScaleMode {
+    #[allow(dead_code)]
     pub fn key(self) -> String {
         match self {
             ViewportScaleMode::Fit => "fit".to_string(),
@@ -65,6 +67,7 @@ impl ViewportScaleMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn from_key(key: &str) -> Option<Self> {
         let trimmed = key.trim().trim_end_matches('%').to_ascii_lowercase();
         if trimmed == "fit" || trimmed == "auto" {
@@ -118,6 +121,7 @@ impl ViewportPreset {
         ViewportPreset::Desktop1440p,
     ];
 
+    #[allow(dead_code)]
     pub fn key(self) -> &'static str {
         match self {
             ViewportPreset::Responsive => "responsive",
@@ -263,6 +267,7 @@ impl NetworkPreset {
         NetworkPreset::Offline,
     ];
 
+    #[allow(dead_code)]
     pub fn key(self) -> &'static str {
         match self {
             NetworkPreset::Fast4G => "fast_4g",

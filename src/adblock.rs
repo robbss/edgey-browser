@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
 const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
@@ -34,10 +35,14 @@ pub struct AdblockService {
     filters_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     paused_hosts: RwLock<HashSet<String>>,
+    has_paused_hosts: AtomicBool,
     loaded_from_cache: RwLock<bool>,
+    pending_engine: Arc<Mutex<Option<(Vec<u8>, bool)>>>,
+    has_pending_engine: Arc<AtomicBool>,
 }
 
 impl AdblockService {
+    #[cfg(test)]
     pub fn new(filters_dir: Option<&Path>) -> Self {
         let cache_dir = filters_dir.and_then(|d| d.parent().map(|p| p.to_path_buf()));
         let (engine, from_cache) = load_or_build_engine(filters_dir, cache_dir.as_deref());
@@ -46,11 +51,69 @@ impl AdblockService {
             filters_dir: filters_dir.map(|p| p.to_path_buf()),
             cache_dir,
             paused_hosts: RwLock::new(HashSet::new()),
+            has_paused_hosts: AtomicBool::new(false),
             loaded_from_cache: RwLock::new(from_cache),
+            pending_engine: Arc::new(Mutex::new(None)),
+            has_pending_engine: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn new_async(filters_dir: Option<&Path>) -> Arc<Self> {
+        let fdir = filters_dir.map(|p| p.to_path_buf());
+        let cache_dir = fdir.as_ref().and_then(|d| d.parent().map(|p| p.to_path_buf()));
+        let pending_engine = Arc::new(Mutex::new(None));
+        let has_pending_engine = Arc::new(AtomicBool::new(false));
+        let pending_bg = pending_engine.clone();
+        let flag_bg = has_pending_engine.clone();
+        let fdir_bg = fdir.clone();
+        let cdir_bg = cache_dir.clone();
+        std::thread::Builder::new()
+            .name("edgey-adblock-init".to_string())
+            .spawn(move || {
+                let payload = load_or_build_engine_bytes(fdir_bg.as_deref(), cdir_bg.as_deref());
+                if let Ok(mut pending) = pending_bg.lock() {
+                    *pending = Some(payload);
+                    flag_bg.store(true, Ordering::Release);
+                }
+            })
+            .ok();
+        Arc::new(Self {
+            engine: RwLock::new(Engine::default()),
+            filters_dir: fdir,
+            cache_dir,
+            paused_hosts: RwLock::new(HashSet::new()),
+            has_paused_hosts: AtomicBool::new(false),
+            loaded_from_cache: RwLock::new(false),
+            pending_engine,
+            has_pending_engine,
+        })
+    }
+
+    fn apply_pending_engine(&self) {
+        if !self.has_pending_engine.load(Ordering::Acquire) {
+            return;
+        }
+        let payload = self
+            .pending_engine
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((bytes, from_cache)) = payload {
+            self.has_pending_engine.store(false, Ordering::Release);
+            let mut engine = Engine::default();
+            if engine.deserialize(&bytes).is_ok() {
+                if let Ok(mut guard) = self.engine.write() {
+                    *guard = engine;
+                }
+                if let Ok(mut flag) = self.loaded_from_cache.write() {
+                    *flag = from_cache;
+                }
+            }
         }
     }
 
     pub fn loaded_from_cache(&self) -> bool {
+        self.apply_pending_engine();
         self.loaded_from_cache.read().map(|b| *b).unwrap_or(false)
     }
 
@@ -110,10 +173,10 @@ impl AdblockService {
     }
 
     pub fn is_host_enabled(&self, host: &str) -> bool {
-        let h = host.to_ascii_lowercase();
-        if h.is_empty() {
+        if !self.has_paused_hosts.load(Ordering::Relaxed) || host.is_empty() {
             return true;
         }
+        let h = host.to_ascii_lowercase();
         self.paused_hosts
             .read()
             .map(|set| !set.contains(&h))
@@ -127,11 +190,14 @@ impl AdblockService {
             return true;
         }
         if let Ok(mut set) = self.paused_hosts.write() {
-            if !set.insert(h.clone()) {
+            let enabled = if !set.insert(h.clone()) {
                 set.remove(&h);
-                return true;
-            }
-            return false;
+                true
+            } else {
+                false
+            };
+            self.has_paused_hosts.store(!set.is_empty(), Ordering::Relaxed);
+            return enabled;
         }
         true
     }
@@ -143,6 +209,7 @@ impl AdblockService {
         resource_type: &str,
         page_host: &str,
     ) -> bool {
+        self.apply_pending_engine();
         if !self.is_host_enabled(page_host) {
             return false;
         }
@@ -321,6 +388,31 @@ impl AdblockService {
     }
 }
 
+fn load_or_build_engine_bytes(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Vec<u8>, bool) {
+    let stamp = compute_filters_stamp(filters_dir);
+
+    if let Some(cdir) = cache_dir {
+        let dat_path = cdir.join(CACHE_ENGINE_FILE);
+        let stamp_path = cdir.join(CACHE_STAMP_FILE);
+        if let (Ok(saved_stamp), Ok(bytes)) = (fs::read_to_string(&stamp_path), fs::read(&dat_path))
+        {
+            if saved_stamp == stamp {
+                return (bytes, true);
+            }
+        }
+    }
+
+    let (engine, _) = build_engine_from_disk(filters_dir);
+    let bytes = engine.serialize();
+    if let Some(cdir) = cache_dir {
+        let _ = fs::create_dir_all(cdir);
+        let _ = fs::write(cdir.join(CACHE_ENGINE_FILE), &bytes);
+        let _ = fs::write(cdir.join(CACHE_STAMP_FILE), &stamp);
+    }
+    (bytes, false)
+}
+
+#[cfg(test)]
 fn load_or_build_engine(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Engine, bool) {
     let stamp = compute_filters_stamp(filters_dir);
 
@@ -675,5 +767,21 @@ mod tests {
             "https://1337x.to/",
             "1337x.to"
         ));
+    }
+
+    #[test]
+    fn paused_hosts_fast_path_toggles_cleanly() {
+        let svc = AdblockService::new(None);
+        assert!(!svc.has_paused_hosts.load(Ordering::Relaxed));
+        assert!(svc.is_host_enabled("Example.COM"));
+
+        assert!(!svc.toggle_host("Example.COM"));
+        assert!(svc.has_paused_hosts.load(Ordering::Relaxed));
+        assert!(!svc.is_host_enabled("example.com"));
+        assert!(svc.is_host_enabled("other.com"));
+
+        assert!(svc.toggle_host("example.com"));
+        assert!(!svc.has_paused_hosts.load(Ordering::Relaxed));
+        assert!(svc.is_host_enabled("example.com"));
     }
 }

@@ -1,6 +1,6 @@
 # Edgey
 
-A Windows 11 web browser built with Rust and WebView2.
+A Windows 11 web browser built with Rust, Direct2D, and WebView2.
 
 ## Screenshots
 
@@ -19,7 +19,10 @@ Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-b
 
 ## Features
 
+- Native Direct2D and DirectWrite browser chrome, menus, command palette, and Speed Dial (no HTML/WebView chrome processes).
+- Single-process multi-window runtime with a pre-warmed WebView2 tab pool, async ad-block initialization, and background SQLite writes.
 - Tabs with Split View (`Ctrl+Alt+S`), workspaces, optional per-workspace isolated cookie profiles, tab groups, MRU tab closing, idle tab hibernation, and multi-window session restore.
+- Speed Dial with responsive scaling, local clock/date, workspace switcher/creator popover, Recently Closed and Recent rail, drag-and-drop tile/folder reordering, drag-to-folder grouping, animated pop-out folders with inline rename, and `1`–`9` tile shortcuts.
 - Right-click mouse gestures configured via `gestures.toml`.
 - `Ctrl+K` command palette for searching tabs, bookmarks, history (including full-text page search via SQLite FTS5), workspaces, and browser actions, with an inline calculator and unit/currency/timezone converter.
 - Built-in ad blocker (`adblock-rust` with EasyList, EasyPrivacy, and uBlock Origin lists), element zapper, popunder blocking, tracking parameter stripping, HTTPS-Only mode, and DNS-over-HTTPS presets.
@@ -27,13 +30,14 @@ Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-b
 - Local password vault encrypted with AES-256-GCM and Windows DPAPI, unlocked via Windows Hello, with login autofill and a password generator.
 - Full setup export/import (JSON backup of settings, gestures, macros, bookmarks, Speed Dial, keywords, workspaces, site prefs, zapper rules, and recorded flows).
 - Device emulation toolbar (`Ctrl+Shift+M`) with responsive drag handles, device presets, DPR, touch, color-scheme, CPU and network throttling, JSON/Markdown auto-formatting, macros (`macros.toml`), action recorder, and an MCP server (`edgey.exe --mcp`).
-- Reader mode, per-site zoom and custom CSS, screenshot capture, and Speed Dial folders.
+- Reader mode, per-site zoom and custom CSS, and screenshot capture.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+T` | New tab (Speed Dial) |
+| `1`–`9` | Launch Speed Dial tile or open folder (on Speed Dial) |
 | `Ctrl+W` | Close tab (last tab returns to Speed Dial) |
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+N` / `Ctrl+Shift+N` | New window / New private window |

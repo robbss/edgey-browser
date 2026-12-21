@@ -4,6 +4,23 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CLOSED_TABS: usize = 100;
+const SCHEMA_VERSION: i32 = 8;
+
+enum BgDbOp {
+    RecordVisit {
+        url: String,
+        title: String,
+    },
+    RecordPageText {
+        url: String,
+        title: String,
+        body_text: String,
+    },
+    UpsertHostFavicon {
+        host: String,
+        data_uri: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageTextHit {
@@ -153,6 +170,114 @@ pub struct SavedSessionWindow {
 
 pub struct Storage {
     conn: Connection,
+    bg_tx: Option<std::sync::mpsc::Sender<BgDbOp>>,
+}
+
+fn spawn_bg_db_writer(db_path: &Path) -> Option<std::sync::mpsc::Sender<BgDbOp>> {
+    let path = db_path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel::<BgDbOp>();
+    let spawned = std::thread::Builder::new()
+        .name("edgey-db-writer".to_string())
+        .spawn(move || {
+            let Ok(conn) = Connection::open(&path) else {
+                return;
+            };
+            let _ = conn.execute_batch(
+                "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+            );
+            while let Ok(op) = rx.recv() {
+                match op {
+                    BgDbOp::RecordVisit { url, title } => {
+                        record_visit_on_conn(&conn, &url, &title);
+                    }
+                    BgDbOp::RecordPageText {
+                        url,
+                        title,
+                        body_text,
+                    } => {
+                        upsert_page_text_on_conn(&conn, &url, &title, &body_text);
+                    }
+                    BgDbOp::UpsertHostFavicon { host, data_uri } => {
+                        upsert_host_favicon_on_conn(&conn, &host, &data_uri);
+                    }
+                }
+            }
+        });
+    if spawned.is_ok() {
+        Some(tx)
+    } else {
+        None
+    }
+}
+
+fn record_visit_on_conn(conn: &Connection, url: &str, title: &str) {
+    if !is_trackable_url(url) {
+        return;
+    }
+    let now = unix_now();
+    let clean_title = if title.trim().is_empty() {
+        url.trim()
+    } else {
+        title.trim()
+    };
+    let _ = conn.execute(
+        r#"
+        INSERT INTO history (url, title, visit_count, last_visited)
+        VALUES (?1, ?2, 1, ?3)
+        ON CONFLICT(url) DO UPDATE SET
+            title = CASE WHEN length(excluded.title) > 0 THEN excluded.title ELSE history.title END,
+            visit_count = history.visit_count + 1,
+            last_visited = excluded.last_visited
+        "#,
+        params![url.trim(), clean_title, now],
+    );
+}
+
+fn upsert_page_text_on_conn(conn: &Connection, url: &str, title: &str, body_text: &str) {
+    let clean_url = url.trim();
+    if !is_trackable_url(clean_url) {
+        return;
+    }
+    let collapsed: String = body_text
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ");
+    if collapsed.chars().count() < 40 {
+        return;
+    }
+    let clipped: String = collapsed.chars().take(12_000).collect();
+    let clean_title = if title.trim().is_empty() {
+        clean_url
+    } else {
+        title.trim()
+    };
+    let now = unix_now();
+    let _ = conn.execute(
+        r#"
+        INSERT INTO history_pages (url, title, body_text, indexed_at)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(url) DO UPDATE SET
+            title = excluded.title,
+            body_text = excluded.body_text,
+            indexed_at = excluded.indexed_at
+        "#,
+        params![clean_url, clean_title, clipped, now],
+    );
+    let _ = conn.execute(
+        "DELETE FROM history_pages WHERE id NOT IN (SELECT id FROM history_pages ORDER BY indexed_at DESC LIMIT 3000)",
+        [],
+    );
+}
+
+fn upsert_host_favicon_on_conn(conn: &Connection, host: &str, data_uri: &str) {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || !data_uri.starts_with("data:image/") {
+        return;
+    }
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO host_favicons (host, data_uri, updated_at) VALUES (?1, ?2, ?3)",
+        params![h, data_uri, unix_now()],
+    );
 }
 
 impl Storage {
@@ -161,15 +286,22 @@ impl Storage {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
-        let storage = Self { conn };
+        let storage = Self {
+            conn,
+            bg_tx: None,
+        };
         storage.init()?;
-        Ok(storage)
+        let bg_tx = spawn_bg_db_writer(path);
+        Ok(Self {
+            conn: storage.conn,
+            bg_tx,
+        })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let storage = Self { conn };
+        let storage = Self { conn, bg_tx: None };
         storage.init()?;
         Ok(storage)
     }
@@ -181,7 +313,19 @@ impl Storage {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            "#,
+        )?;
+        let user_ver: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_ver == SCHEMA_VERSION {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            r#"
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -434,6 +578,9 @@ impl Storage {
 
         self.seed_defaults()?;
         self.migrate_legacy_session();
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
         Ok(())
     }
 
@@ -656,26 +803,21 @@ impl Storage {
     }
 
     pub fn record_visit(&self, url: &str, title: &str) {
+        record_visit_on_conn(&self.conn, url, title);
+    }
+
+    pub fn record_visit_async(&self, url: &str, title: &str) {
         if !is_trackable_url(url) {
             return;
         }
-        let now = unix_now();
-        let clean_title = if title.trim().is_empty() {
-            url.trim()
+        if let Some(ref tx) = self.bg_tx {
+            let _ = tx.send(BgDbOp::RecordVisit {
+                url: url.to_string(),
+                title: title.to_string(),
+            });
         } else {
-            title.trim()
-        };
-        let _ = self.conn.execute(
-            r#"
-            INSERT INTO history (url, title, visit_count, last_visited)
-            VALUES (?1, ?2, 1, ?3)
-            ON CONFLICT(url) DO UPDATE SET
-                title = CASE WHEN length(excluded.title) > 0 THEN excluded.title ELSE history.title END,
-                visit_count = history.visit_count + 1,
-                last_visited = excluded.last_visited
-            "#,
-            params![url.trim(), clean_title, now],
-        );
+            self.record_visit(url, title);
+        }
     }
 
     pub fn search_history(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
@@ -741,40 +883,24 @@ impl Storage {
             .execute("DELETE FROM history_pages WHERE url = ?1", params![clean]);
     }
 
+    #[allow(dead_code)]
     pub fn upsert_page_text(&self, url: &str, title: &str, body_text: &str) {
-        let clean_url = url.trim();
-        if !is_trackable_url(clean_url) {
+        upsert_page_text_on_conn(&self.conn, url, title, body_text);
+    }
+
+    pub fn upsert_page_text_async(&self, url: &str, title: &str, body_text: &str) {
+        if !is_trackable_url(url.trim()) {
             return;
         }
-        let collapsed: String = body_text
-            .split_whitespace()
-            .collect::<Vec<&str>>()
-            .join(" ");
-        if collapsed.chars().count() < 40 {
-            return;
-        }
-        let clipped: String = collapsed.chars().take(12_000).collect();
-        let clean_title = if title.trim().is_empty() {
-            clean_url
+        if let Some(ref tx) = self.bg_tx {
+            let _ = tx.send(BgDbOp::RecordPageText {
+                url: url.to_string(),
+                title: title.to_string(),
+                body_text: body_text.to_string(),
+            });
         } else {
-            title.trim()
-        };
-        let now = unix_now();
-        let _ = self.conn.execute(
-            r#"
-            INSERT INTO history_pages (url, title, body_text, indexed_at)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(url) DO UPDATE SET
-                title = excluded.title,
-                body_text = excluded.body_text,
-                indexed_at = excluded.indexed_at
-            "#,
-            params![clean_url, clean_title, clipped, now],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM history_pages WHERE id NOT IN (SELECT id FROM history_pages ORDER BY indexed_at DESC LIMIT 3000)",
-            [],
-        );
+            upsert_page_text_on_conn(&self.conn, url, title, body_text);
+        }
     }
 
     pub fn search_page_text(&self, query: &str, limit: usize) -> Vec<PageTextHit> {
@@ -1182,15 +1308,178 @@ impl Storage {
         self.list_speed_dial()
     }
 
+    pub fn reorder_speed_dial_root(
+        &self,
+        from_tile_id: Option<i64>,
+        from_folder: Option<&str>,
+        to_root_idx: usize,
+    ) -> Vec<SpeedDialTile> {
+        let tiles = self.list_speed_dial();
+        let mut entries: Vec<(Option<i64>, Option<String>, Vec<SpeedDialTile>)> = Vec::new();
+        let mut folder_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for t in tiles {
+            let fname = t.folder_name.trim();
+            if !fname.is_empty() {
+                if let Some(&idx) = folder_idx.get(fname) {
+                    entries[idx].2.push(t);
+                } else {
+                    let idx = entries.len();
+                    folder_idx.insert(fname.to_string(), idx);
+                    entries.push((None, Some(fname.to_string()), vec![t]));
+                }
+            } else {
+                let tid = t.id;
+                entries.push((Some(tid), None, vec![t]));
+            }
+        }
+        let from_idx = entries.iter().position(|(tid, fname, _)| {
+            if let Some(target_tid) = from_tile_id {
+                *tid == Some(target_tid)
+            } else if let Some(target_f) = from_folder {
+                fname.as_deref() == Some(target_f.trim())
+            } else {
+                false
+            }
+        });
+        let Some(from_idx) = from_idx else {
+            return self.list_speed_dial();
+        };
+        let item = entries.remove(from_idx);
+        let insert_idx = to_root_idx.min(entries.len());
+        entries.insert(insert_idx, item);
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let mut pos: i64 = 0;
+            for (_, _, group) in entries {
+                for t in group {
+                    let _ = tx.execute(
+                        "UPDATE speed_dial SET position = ?1 WHERE id = ?2",
+                        params![pos, t.id],
+                    );
+                    pos += 1;
+                }
+            }
+            let _ = tx.commit();
+        }
+        self.list_speed_dial()
+    }
+
+    pub fn add_speed_dial_to_folder(&self, tile_id: i64, folder_name: &str) -> Vec<SpeedDialTile> {
+        let clean = folder_name.trim();
+        if clean.is_empty() {
+            return self.list_speed_dial();
+        }
+        let mut tiles = self.list_speed_dial();
+        let Some(from_idx) = tiles.iter().position(|t| t.id == tile_id) else {
+            return tiles;
+        };
+        let mut moved = tiles.remove(from_idx);
+        moved.folder_name = clean.to_string();
+        let insert_idx = tiles
+            .iter()
+            .rposition(|t| t.folder_name.trim() == clean)
+            .map(|i| i + 1)
+            .unwrap_or(tiles.len());
+        tiles.insert(insert_idx, moved);
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for (pos, t) in tiles.iter().enumerate() {
+                let _ = tx.execute(
+                    "UPDATE speed_dial SET position = ?1, folder_name = ?2 WHERE id = ?3",
+                    params![pos as i64, t.folder_name.trim(), t.id],
+                );
+            }
+            let _ = tx.commit();
+        }
+        self.list_speed_dial()
+    }
+
+    pub fn merge_speed_dial_into_folder(
+        &self,
+        dragged_id: i64,
+        target_id: i64,
+    ) -> (String, Vec<SpeedDialTile>) {
+        if dragged_id == target_id {
+            return (String::new(), self.list_speed_dial());
+        }
+        let mut tiles = self.list_speed_dial();
+        let Some(target_pos) = tiles.iter().position(|t| t.id == target_id) else {
+            return (String::new(), tiles);
+        };
+        if !tiles.iter().any(|t| t.id == dragged_id) {
+            return (String::new(), tiles);
+        }
+        let existing_target_folder = tiles[target_pos].folder_name.trim().to_string();
+        if !existing_target_folder.is_empty() {
+            let updated = self.add_speed_dial_to_folder(dragged_id, &existing_target_folder);
+            return (existing_target_folder, updated);
+        }
+
+        let used: std::collections::HashSet<String> = tiles
+            .iter()
+            .map(|t| t.folder_name.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut chosen = "Folder".to_string();
+        if used.contains("folder") {
+            for n in 2..1000 {
+                let cand = format!("Folder {n}");
+                if !used.contains(&cand.to_ascii_lowercase()) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+
+        let from_idx = tiles.iter().position(|t| t.id == dragged_id).unwrap();
+        let mut dragged = tiles.remove(from_idx);
+        dragged.folder_name = chosen.clone();
+        let new_target_idx = tiles.iter().position(|t| t.id == target_id).unwrap();
+        tiles[new_target_idx].folder_name = chosen.clone();
+        tiles.insert(new_target_idx + 1, dragged);
+
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for (pos, t) in tiles.iter().enumerate() {
+                let _ = tx.execute(
+                    "UPDATE speed_dial SET position = ?1, folder_name = ?2 WHERE id = ?3",
+                    params![pos as i64, t.folder_name.trim(), t.id],
+                );
+            }
+            let _ = tx.commit();
+        }
+        (chosen, self.list_speed_dial())
+    }
+
+    pub fn rename_speed_dial_folder(&self, old_name: &str, new_name: &str) -> Vec<SpeedDialTile> {
+        let old_clean = old_name.trim();
+        let new_clean = new_name.trim();
+        if old_clean.is_empty() || new_clean.is_empty() || old_clean == new_clean {
+            return self.list_speed_dial();
+        }
+        let _ = self.conn.execute(
+            "UPDATE speed_dial SET folder_name = ?1 WHERE TRIM(folder_name) = ?2",
+            params![new_clean, old_clean],
+        );
+        self.list_speed_dial()
+    }
+
+    #[allow(dead_code)]
     pub fn upsert_host_favicon(&self, host: &str, data_uri: &str) {
-        let h = host.trim().to_ascii_lowercase();
+        upsert_host_favicon_on_conn(&self.conn, host, data_uri);
+    }
+
+    pub fn upsert_host_favicon_async(&self, host: &str, data_uri: &str) {
+        let h = host.trim();
         if h.is_empty() || !data_uri.starts_with("data:image/") {
             return;
         }
-        let _ = self.conn.execute(
-            "INSERT OR REPLACE INTO host_favicons (host, data_uri, updated_at) VALUES (?1, ?2, ?3)",
-            params![h, data_uri, unix_now()],
-        );
+        if let Some(ref tx) = self.bg_tx {
+            let _ = tx.send(BgDbOp::UpsertHostFavicon {
+                host: h.to_string(),
+                data_uri: data_uri.to_string(),
+            });
+        } else {
+            upsert_host_favicon_on_conn(&self.conn, h, data_uri);
+        }
     }
 
     pub fn has_host_favicon(&self, host: &str) -> bool {
@@ -1198,6 +1487,21 @@ impl Storage {
         self.conn
             .query_row("SELECT 1 FROM host_favicons WHERE host = ?1", params![h], |_| Ok(()))
             .is_ok()
+    }
+
+    pub fn get_host_favicon(&self, host: &str) -> Option<String> {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT data_uri FROM host_favicons WHERE host = ?1",
+                params![h],
+                |r| r.get(0),
+            )
+            .ok()
+            .filter(|s: &String| s.starts_with("data:image/"))
     }
 
     pub fn get_site_prefs(&self, host: &str) -> Option<SitePref> {
@@ -2124,6 +2428,63 @@ impl Storage {
             .unwrap_or(0)
             .max(0) as usize
     }
+
+    pub fn list_recent_closed_tabs(&self, limit: usize) -> Vec<(String, String, i64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let fetch = (limit.saturating_mul(3)).max(limit) as i64;
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT url, title, closed_at FROM closed_tabs ORDER BY id DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![fetch], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (url, title, closed_at) in rows.flatten() {
+            let norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if norm.is_empty() || !seen.insert(norm) {
+                continue;
+            }
+            out.push((url, title, closed_at));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn list_recent_history(&self, limit: usize) -> Vec<(String, String, i64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT url, title, last_visited FROM history ORDER BY last_visited DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
 }
 
 fn unix_now() -> i64 {
@@ -2158,8 +2519,60 @@ fn build_fts_query(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_unread_prefix(title: &str) -> &str {
+    let mut s = title.trim();
+    loop {
+        let rest = if let Some(after) = s.strip_prefix('(') {
+            after
+                .split_once(')')
+                .filter(|(inner, _)| {
+                    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '+')
+                })
+                .map(|(_, r)| r.trim_start())
+        } else if let Some(after) = s.strip_prefix('[') {
+            after
+                .split_once(']')
+                .filter(|(inner, _)| {
+                    !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '+')
+                })
+                .map(|(_, r)| r.trim_start())
+        } else {
+            None
+        };
+        match rest {
+            Some(next) if !next.is_empty() => s = next,
+            _ => break,
+        }
+    }
+    s
+}
+
 pub(crate) fn derive_badge(title: &str, url: &str) -> String {
-    let words: Vec<&str> = title
+    let cleaned = strip_unread_prefix(title);
+    let alpha_words: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphabetic()))
+        .collect();
+    if alpha_words.len() >= 2 {
+        let a = alpha_words[0].chars().find(|c| c.is_alphabetic());
+        let b = alpha_words[1].chars().find(|c| c.is_alphabetic());
+        if let (Some(a), Some(b)) = (a, b) {
+            return format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase());
+        }
+    }
+    if let Some(first) = alpha_words.first() {
+        let chars: String = first
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .take(2)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if !chars.is_empty() {
+            return chars;
+        }
+    }
+
+    let words: Vec<&str> = cleaned
         .split_whitespace()
         .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
         .collect();
@@ -2435,6 +2848,78 @@ mod tests {
     }
 
     #[test]
+    fn derive_badge_strips_unread_and_numeric_prefixes() {
+        assert_eq!(derive_badge("(9) Twitch hired a real one.. - YouTube", "https://youtube.com/watch?v=1"), "TH");
+        assert_eq!(derive_badge("[12+] Inbox - Mail", "https://mail.example"), "IM");
+        assert_eq!(derive_badge("0.11 → 0.12 Upgrade guide | Wiki", "https://wiki.example"), "UG");
+        assert_eq!(derive_badge("Docs.rs", "https://docs.rs"), "DO");
+        assert_eq!(derive_badge("123 456", "https://example.com"), "14");
+    }
+
+    #[test]
+    fn recent_closed_and_history_for_speed_dial() {
+        let db = Storage::open_in_memory().unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO closed_tabs (url, title, closed_at) VALUES (?1, ?2, ?3)",
+                params!["https://old.example/", "Old Closed", 100],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO closed_tabs (url, title, closed_at) VALUES (?1, ?2, ?3)",
+                params!["https://dup.example/", "Dup Older", 200],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO closed_tabs (url, title, closed_at) VALUES (?1, ?2, ?3)",
+                params!["https://dup.example", "Dup Newer", 300],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO closed_tabs (url, title, closed_at) VALUES (?1, ?2, ?3)",
+                params!["https://latest.example/page", "Latest Closed", 400],
+            )
+            .unwrap();
+
+        let closed = db.list_recent_closed_tabs(2);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[0].0, "https://latest.example/page");
+        assert_eq!(closed[0].1, "Latest Closed");
+        assert_eq!(closed[1].0, "https://dup.example");
+        assert_eq!(closed[1].1, "Dup Newer");
+
+        let closed_all = db.list_recent_closed_tabs(5);
+        assert_eq!(closed_all.len(), 3);
+        assert_eq!(closed_all[2].0, "https://old.example/");
+
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, 150)",
+                params!["https://h1.example", "H1"],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, 350)",
+                params!["https://h2.example", "H2"],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (url, title, visit_count, last_visited) VALUES (?1, ?2, 1, 250)",
+                params!["https://h3.example", "H3"],
+            )
+            .unwrap();
+        let hist = db.list_recent_history(2);
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].0, "https://h2.example");
+        assert_eq!(hist[1].0, "https://h3.example");
+    }
+
+    #[test]
     fn window_placement_round_trip() {
         let db = Storage::open_in_memory().unwrap();
         assert_eq!(db.load_window_placement(), None);
@@ -2524,6 +3009,76 @@ mod tests {
         let first_id = refreshed[0].id;
         let reordered = db.reorder_speed_dial(added.id, first_id);
         assert_eq!(reordered[0].id, added.id);
+    }
+
+    #[test]
+    fn speed_dial_root_reorder_and_folder_merge() {
+        let db = Storage::open_in_memory().unwrap();
+        let initial = db.list_speed_dial();
+        assert!(initial.len() >= 4);
+        let a = initial[0].id;
+        let b = initial[1].id;
+        let c = initial[2].id;
+        let d = initial[3].id;
+
+        // Merge a onto b -> creates "Folder" at b's slot (index 0)
+        let (f1, after1) = db.merge_speed_dial_into_folder(a, b);
+        assert_eq!(f1, "Folder");
+        assert_eq!(after1[0].id, b);
+        assert_eq!(after1[0].folder_name, "Folder");
+        assert_eq!(after1[1].id, a);
+        assert_eq!(after1[1].folder_name, "Folder");
+
+        // Merge c onto d -> creates "Folder 2"
+        let (f2, after2) = db.merge_speed_dial_into_folder(c, d);
+        assert_eq!(f2, "Folder 2");
+        assert!(after2.iter().any(|t| t.id == c && t.folder_name == "Folder 2"));
+        assert!(after2.iter().any(|t| t.id == d && t.folder_name == "Folder 2"));
+
+        // Add an extra tile e at end, then add e into "Folder" -> stays after a/b without jumping Folder 2
+        let with_e = db.add_speed_dial_with_folder("Extra", "https://extra.example", "");
+        let e = with_e.iter().find(|t| t.title == "Extra").unwrap().id;
+        let after_add = db.add_speed_dial_to_folder(e, "Folder");
+        let f1_ids: Vec<i64> = after_add
+            .iter()
+            .filter(|t| t.folder_name == "Folder")
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(f1_ids, vec![b, a, e]);
+
+        // Reorder "Folder" to root index 1 (after "Folder 2")
+        let after_move = db.reorder_speed_dial_root(None, Some("Folder"), 1);
+        assert_eq!(after_move[0].folder_name, "Folder 2");
+        assert_eq!(after_move[1].folder_name, "Folder 2");
+        assert_eq!(after_move[2].folder_name, "Folder");
+        assert_eq!(after_move[3].folder_name, "Folder");
+        assert_eq!(after_move[4].folder_name, "Folder");
+    }
+
+    #[test]
+    fn rename_speed_dial_folder_updates_all_tiles() {
+        let db = Storage::open_in_memory().unwrap();
+        let initial = db.list_speed_dial();
+        let a = initial[0].id;
+        let b = initial[1].id;
+        let c = initial[2].id;
+        let d = initial[3].id;
+        db.merge_speed_dial_into_folder(a, b);
+        db.merge_speed_dial_into_folder(c, d);
+
+        let renamed = db.rename_speed_dial_folder("Folder", "Work");
+        assert_eq!(
+            renamed.iter().filter(|t| t.folder_name == "Work").count(),
+            2
+        );
+        assert_eq!(
+            renamed.iter().filter(|t| t.folder_name == "Folder").count(),
+            0
+        );
+        assert_eq!(
+            renamed.iter().filter(|t| t.folder_name == "Folder 2").count(),
+            2
+        );
     }
 
     #[test]
@@ -2831,5 +3386,37 @@ mod tests {
         assert_eq!(db.search_page_text("indexed", 10).len(), 1);
         db.clear_history();
         assert!(db.search_page_text("indexed", 10).is_empty());
+    }
+
+    #[test]
+    fn schema_user_version_fast_path_reopens_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "edgey_schema_ver_{}_{}.db",
+            std::process::id(),
+            unix_now()
+        ));
+        {
+            let db = Storage::open(&tmp).unwrap();
+            let ver: i32 = db
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+            db.record_visit("https://fastpath.example/", "FastPath");
+        }
+        {
+            let db2 = Storage::open(&tmp).unwrap();
+            let ver2: i32 = db2
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver2, SCHEMA_VERSION);
+            let hist = db2.search_history("fastpath", 5);
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0].title, "FastPath");
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 }
