@@ -354,6 +354,7 @@ pub enum AppEvent {
     AdblockListsDownloaded {
         ok: bool,
         message: String,
+        manual: bool,
     },
     SettingsImportBookmarks(String),
     SettingsImportCsv(String),
@@ -1110,6 +1111,7 @@ pub struct AppState {
     pub storage: Rc<Storage>,
     pub update_status: crate::updater::UpdateStatus,
     pub last_update_check: Instant,
+    pub last_filter_check: Instant,
     pub vault: VaultService,
     pub search_keywords: Vec<SearchKeyword>,
     pub gestures: GestureConfig,
@@ -1142,6 +1144,7 @@ pub enum BgEvent {
     AdblockListsDownloaded {
         ok: bool,
         message: String,
+        manual: bool,
     },
     FaviconCached {
         host: String,
@@ -1539,9 +1542,15 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                 BgEvent::VaultAuthCompleted { ok, pending_action } => {
                     AppEvent::VaultAuthCompleted { ok, pending_action }
                 }
-                BgEvent::AdblockListsDownloaded { ok, message } => {
-                    AppEvent::AdblockListsDownloaded { ok, message }
-                }
+                BgEvent::AdblockListsDownloaded {
+                    ok,
+                    message,
+                    manual,
+                } => AppEvent::AdblockListsDownloaded {
+                    ok,
+                    message,
+                    manual,
+                },
                 BgEvent::FaviconCached { host, data_uri } => {
                     AppEvent::FaviconCached { host, data_uri }
                 }
@@ -3375,14 +3384,15 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 crate::agent::start_agent_pipe_server();
             }
             if should_check {
-                state_rc.borrow_mut().last_update_check = Instant::now();
+                let (filters_dir, adblock, last_fx) = {
+                    let mut st = state_rc.borrow_mut();
+                    st.last_update_check = Instant::now();
+                    st.last_filter_check = Instant::now();
+                    let ts = st.storage.load_fx_rates().map(|(_, ts)| ts).unwrap_or(0);
+                    (st.filters_dir.clone(), st.adblock.clone(), ts)
+                };
                 crate::updater::check_for_updates_async(false, 4);
-                let last_fx = state_rc
-                    .borrow()
-                    .storage
-                    .load_fx_rates()
-                    .map(|(_, ts)| ts)
-                    .unwrap_or(0);
+                crate::adblock::maybe_update_filters_async(filters_dir, adblock, 3);
                 crate::converter::refresh_fx_rates_async(last_fx);
             }
             let own_hwnd = state_rc.borrow().hwnd;
@@ -4289,16 +4299,25 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::SettingsUpdateFilters => {
-            let dir = state_rc.borrow().filters_dir.clone();
-            download_easylist_async(dir);
+            let (dir, adblock) = {
+                let st = state_rc.borrow();
+                (st.filters_dir.clone(), st.adblock.clone())
+            };
+            download_easylist_async(dir, adblock, true);
         }
 
-        AppEvent::AdblockListsDownloaded { ok, message } => {
+        AppEvent::AdblockListsDownloaded {
+            ok,
+            message,
+            manual,
+        } => {
             if ok {
-                state_rc.borrow().adblock.reload();
+                state_rc.borrow().adblock.apply_pending_engine_now();
             }
             broadcast_settings_state(state_rc);
-            broadcast_settings_status(state_rc, "adblockStatus", &message);
+            if manual || ok {
+                broadcast_settings_status(state_rc, "adblockStatus", &message);
+            }
         }
 
         AppEvent::SettingsImportBookmarks(browser_id) => {
@@ -4908,7 +4927,10 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::DownloadOpenFile(path) => {
             if !path.is_empty() {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = Command::new("cmd.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["/C", "start", "", &path])
                     .spawn();
             }
@@ -5377,7 +5399,7 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- Maintenance ---
         AppEvent::MaintenanceTick => {
-            let (vault_locked_now, any_tab_changed, run_update_check, is_primary) = {
+            let (vault_locked_now, any_tab_changed, run_update_check, filter_check, is_primary) = {
                 let mut st = state_rc.borrow_mut();
                 let auto_lock = st.config.vault_auto_lock_minutes;
                 let locked_now = st.vault.check_auto_lock(auto_lock);
@@ -5426,10 +5448,20 @@ fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if do_update {
                     st.last_update_check = Instant::now();
                 }
-                (locked_now, changed, do_update, is_primary)
+                let filter_check = if is_primary && st.last_filter_check.elapsed().as_secs() >= 3600
+                {
+                    st.last_filter_check = Instant::now();
+                    Some((st.filters_dir.clone(), st.adblock.clone()))
+                } else {
+                    None
+                };
+                (locked_now, changed, do_update, filter_check, is_primary)
             };
             if run_update_check {
                 crate::updater::check_for_updates_async(false, 0);
+            }
+            if let Some((filters_dir, adblock)) = filter_check {
+                crate::adblock::maybe_update_filters_async(filters_dir, adblock, 0);
             }
             if is_primary {
                 maybe_snapshot_session_cookies(state_rc, 25);

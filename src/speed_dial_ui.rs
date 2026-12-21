@@ -104,6 +104,17 @@ pub struct SdGridLayout {
 }
 
 #[derive(Debug, Clone)]
+pub struct SdGestureState {
+    pub last_x: f32,
+    pub last_y: f32,
+    pub stroke: String,
+    pub moved: bool,
+    pub shift: bool,
+    pub context_kind: String,
+    pub context_url: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct SdDragState {
     pub kind: SdDragKind,
     pub grab_offset_x: f32,
@@ -330,6 +341,7 @@ pub struct SpeedDialUiState {
     pub max_scroll_y: f32,
     pub last_rect: (f32, f32, f32, f32),
     pub drag_tile: Option<SdDragState>,
+    pub gesture: Option<SdGestureState>,
     pub grid_layout: SdGridLayout,
     pub root_keys: Vec<SdEntryKey>,
     pub entry_anim_pos: std::collections::HashMap<SdEntryKey, (f32, f32)>,
@@ -364,6 +376,7 @@ impl Default for SpeedDialUiState {
             max_scroll_y: 0.0,
             last_rect: (0.0, 0.0, 0.0, 0.0),
             drag_tile: None,
+            gesture: None,
             grid_layout: SdGridLayout::default(),
             root_keys: Vec::new(),
             entry_anim_pos: std::collections::HashMap::new(),
@@ -538,7 +551,60 @@ impl SpeedDialUiState {
         self.ws_menu_open = false;
         self.ws_anim.snap_to(0.0);
         self.drag_tile = None;
+        self.gesture = None;
         self.blur_form();
+    }
+
+    pub fn begin_gesture(&mut self, x_dip: f32, y_dip: f32, shift: bool) {
+        let (context_kind, context_url) = match self.hit_test(x_dip, y_dip) {
+            Some(SdHitAction::Tile(_, url)) | Some(SdHitAction::ContinueItem(url)) => {
+                ("link".to_string(), url)
+            }
+            _ => ("page".to_string(), String::new()),
+        };
+        self.gesture = Some(SdGestureState {
+            last_x: x_dip,
+            last_y: y_dip,
+            stroke: String::new(),
+            moved: false,
+            shift,
+            context_kind,
+            context_url,
+        });
+    }
+
+    pub fn update_gesture(&mut self, x_dip: f32, y_dip: f32) {
+        const DEADZONE: f32 = 18.0;
+        let Some(ref mut g) = self.gesture else {
+            return;
+        };
+        let dx = x_dip - g.last_x;
+        let dy = y_dip - g.last_y;
+        if dx.hypot(dy) < DEADZONE {
+            return;
+        }
+        g.moved = true;
+        let dir = if dx.abs() >= dy.abs() {
+            if dx > 0.0 { 'R' } else { 'L' }
+        } else if dy > 0.0 {
+            'D'
+        } else {
+            'U'
+        };
+        if !g.stroke.ends_with(dir) {
+            g.stroke.push(dir);
+        }
+        g.last_x = x_dip;
+        g.last_y = y_dip;
+    }
+
+    pub fn finish_gesture(&mut self, shift_now: bool) -> Option<(String, bool, String, String)> {
+        let g = self.gesture.take()?;
+        if g.moved && !g.stroke.is_empty() {
+            Some((g.stroke, g.shift || shift_now, g.context_kind, g.context_url))
+        } else {
+            None
+        }
     }
 
     pub fn begin_root_drag(&mut self, kind: SdDragKind, x_dip: f32, y_dip: f32) {
@@ -3141,6 +3207,49 @@ mod tests {
         }
         assert!(!ui.needs_animation());
         assert_eq!(ui.entry_anim_pos.get(&SdEntryKey::Tile(1)), Some(&(300.0, 100.0)));
+    }
+
+    #[test]
+    fn native_speed_dial_gesture_tracking() {
+        let mut ui = SpeedDialUiState::default();
+        ui.hit_boxes.push(SdHitBox {
+            rect: (100.0, 100.0, 260.0, 190.0),
+            action: SdHitAction::Tile(1, "https://github.com".to_string()),
+        });
+        ui.hit_boxes.push(SdHitBox {
+            rect: (400.0, 100.0, 640.0, 142.0),
+            action: SdHitAction::ContinueItem("https://docs.rs".to_string()),
+        });
+
+        // Page gesture: down then right -> "DR"
+        ui.begin_gesture(50.0, 50.0, false);
+        ui.update_gesture(50.0, 80.0);
+        ui.update_gesture(85.0, 80.0);
+        assert_eq!(
+            ui.finish_gesture(false),
+            Some(("DR".to_string(), false, "page".to_string(), String::new()))
+        );
+
+        // Tile gesture: down -> "D" with "link" context
+        ui.begin_gesture(150.0, 140.0, true);
+        ui.update_gesture(150.0, 170.0);
+        assert_eq!(
+            ui.finish_gesture(false),
+            Some(("D".to_string(), true, "link".to_string(), "https://github.com".to_string()))
+        );
+
+        // Continue rail gesture: down -> "D" with "link" context
+        ui.begin_gesture(450.0, 120.0, false);
+        ui.update_gesture(450.0, 150.0);
+        assert_eq!(
+            ui.finish_gesture(false),
+            Some(("D".to_string(), false, "link".to_string(), "https://docs.rs".to_string()))
+        );
+
+        // Below 18 DIP deadzone -> None
+        ui.begin_gesture(50.0, 50.0, false);
+        ui.update_gesture(58.0, 58.0);
+        assert_eq!(ui.finish_gesture(false), None);
     }
 
     #[test]

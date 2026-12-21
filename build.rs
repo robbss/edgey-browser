@@ -13,7 +13,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/edgey.ico");
         res.set("ProductName", "Edgey");
-        res.set("FileDescription", "Edgey Personal Web Browser");
+        res.set("FileDescription", "Edgey Browser");
         res.compile().expect("failed to compile Windows icon resource");
     }
 }

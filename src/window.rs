@@ -626,6 +626,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         storage,
         update_status: crate::updater::default_status(),
         last_update_check: std::time::Instant::now(),
+        last_filter_check: std::time::Instant::now(),
         vault: VaultService::new(),
         search_keywords,
         gestures,
@@ -1784,13 +1785,61 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
+        WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+            let handled = with_app_state(|st| {
+                let Ok(mut s) = st.try_borrow_mut() else {
+                    return false;
+                };
+                let scale = (s.dpi.max(96) as f32) / 96.0;
+                let x_dip = x as f32 / scale;
+                let y_dip = y as f32 / scale;
+                if y_dip >= effective_chrome_height_dip(&s)
+                    && !s.speed_dial_ui.hit_boxes.is_empty()
+                    && crate::d2d::pt_in_rect(x_dip, y_dip, s.speed_dial_ui.last_rect)
+                {
+                    s.speed_dial_ui.begin_gesture(x_dip, y_dip, shift);
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if handled {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
             let handled = with_app_state(|st| {
-                let Ok(s) = st.try_borrow() else {
+                let Ok(mut s) = st.try_borrow_mut() else {
                     return false;
                 };
+                if s.speed_dial_ui.gesture.is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if let Some((stroke, shift, kind, url)) = s.speed_dial_ui.finish_gesture(shift) {
+                        enqueue_event(AppEvent::Gesture {
+                            stroke,
+                            shift,
+                            context: GestureContextPayload {
+                                kind,
+                                url,
+                                text: String::new(),
+                            },
+                        });
+                    }
+                    return true;
+                }
                 let scale = (s.dpi.max(96) as f32) / 96.0;
                 let x_dip = x as f32 / scale;
                 let y_dip = y as f32 / scale;
@@ -1968,6 +2017,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     return dirty;
                 }
 
+                if s.speed_dial_ui.gesture.is_some() {
+                    if (wparam.0 & 0x0002) != 0 {
+                        s.speed_dial_ui.update_gesture(x_dip, y_dip);
+                    } else {
+                        s.speed_dial_ui.gesture = None;
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    return false;
+                }
+
                 if s.speed_dial_ui.drag_tile.is_some() {
                     s.speed_dial_ui.update_drag_position(x_dip, y_dip);
                     if s.speed_dial_ui
@@ -2099,8 +2160,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return false;
                 };
+                if msg == WM_CAPTURECHANGED {
+                    s.speed_dial_ui.gesture = None;
+                }
                 let Some(d) = s.speed_dial_ui.drag_tile.take() else {
-                    return false;
+                    return msg == WM_CAPTURECHANGED;
                 };
                 if msg == WM_LBUTTONUP {
                     let scale = (s.dpi.max(96) as f32) / 96.0;

@@ -4,15 +4,46 @@ use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use std::collections::HashSet;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
 const CACHE_ENGINE_FILE: &str = "engine.dat";
 const CACHE_STAMP_FILE: &str = "engine.stamp";
+const FILTER_LAST_UPDATE_FILE: &str = "filters.updated";
+pub const FILTER_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
+    (
+        "ublock-filters.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/filters.min.txt",
+    ),
+    (
+        "ublock-badware.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/badware.min.txt",
+    ),
+    (
+        "ublock-quick-fixes.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
+    ),
+];
+static FILTER_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightGuard;
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        FILTER_DOWNLOAD_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 const STRICT_POPUP_HOSTS: &[&str] = &[
     "1337x.to",
     "1337x.st",
@@ -109,6 +140,18 @@ impl AdblockService {
                     *flag = from_cache;
                 }
             }
+        }
+    }
+
+    pub fn apply_pending_engine_now(&self) {
+        self.apply_pending_engine();
+    }
+
+    fn reload_handle(&self) -> ReloadHandle {
+        ReloadHandle {
+            cache_dir: self.cache_dir.clone(),
+            pending_engine: self.pending_engine.clone(),
+            has_pending_engine: self.has_pending_engine.clone(),
         }
     }
 
@@ -505,69 +548,176 @@ fn compute_filters_stamp(filters_dir: Option<&Path>) -> String {
     parts.join("|")
 }
 
-/// Downloads EasyList + EasyPrivacy into `filters_dir` in the background using Windows `curl.exe`.
-pub fn download_easylist_async(filters_dir: PathBuf) {
-    std::thread::spawn(move || {
-        let _ = fs::create_dir_all(&filters_dir);
-        let lists = [
-            ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
-            (
-                "easyprivacy.txt",
-                "https://easylist.to/easylist/easyprivacy.txt",
-            ),
-            (
-                "ublock-filters.txt",
-                "https://ublockorigin.github.io/uAssetsCDN/filters/filters.min.txt",
-            ),
-            (
-                "ublock-badware.txt",
-                "https://ublockorigin.github.io/uAssetsCDN/filters/badware.min.txt",
-            ),
-            (
-                "ublock-quick-fixes.txt",
-                "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
-            ),
-        ];
+/// Returns `true` when any default filter list is missing/empty or older than `max_age_secs`.
+pub fn filters_need_update(filters_dir: &Path, now_unix: u64, max_age_secs: u64) -> bool {
+    let mut oldest_mtime: Option<u64> = None;
+    for (name, _) in DEFAULT_FILTER_LISTS {
+        let path = filters_dir.join(name);
+        let Ok(meta) = fs::metadata(&path) else {
+            return true;
+        };
+        if meta.len() == 0 {
+            return true;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        oldest_mtime = Some(match oldest_mtime {
+            Some(prev) => prev.min(mtime),
+            None => mtime,
+        });
+    }
 
-        let mut downloaded = 0usize;
-        let mut errors = Vec::new();
-        for (name, url) in lists {
-            let dest = filters_dir.join(name);
-            let tmp = filters_dir.join(format!("{name}.tmp"));
-            let status = Command::new("curl.exe")
-                .args(["-fsSL", "--max-time", "45", "-o"])
-                .arg(&tmp)
-                .arg(url)
-                .status();
+    let last_updated = fs::read_to_string(filters_dir.join(FILTER_LAST_UPDATE_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(oldest_mtime)
+        .unwrap_or(0);
+    now_unix.saturating_sub(last_updated) >= max_age_secs
+}
 
-            match status {
-                Ok(s) if s.success() => {
-                    let _ = fs::rename(&tmp, &dest);
-                    downloaded += 1;
-                }
-                Ok(s) => {
-                    let _ = fs::remove_file(&tmp);
-                    errors.push(format!("{name} (exit {s})"));
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp);
-                    errors.push(format!("{name} ({e})"));
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct ReloadHandle {
+    cache_dir: Option<PathBuf>,
+    pending_engine: Arc<Mutex<Option<(Vec<u8>, bool)>>>,
+    has_pending_engine: Arc<AtomicBool>,
+}
+
+/// Checks whether default filter lists are missing (first launch) or stale (> 24h)
+/// and silently downloads + rebuilds them in the background if needed.
+pub fn maybe_update_filters_async(filters_dir: PathBuf, adblock: Arc<AdblockService>, delay_secs: u64) {
+    if !filters_need_update(&filters_dir, unix_now_secs(), FILTER_UPDATE_INTERVAL_SECS) {
+        return;
+    }
+    let handle = adblock.reload_handle();
+    if delay_secs == 0 {
+        download_easylist_with_handle(filters_dir, handle, false);
+        return;
+    }
+    std::thread::Builder::new()
+        .name("edgey-filter-auto-update".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+            download_easylist_with_handle(filters_dir, handle, false);
+        })
+        .ok();
+}
+
+/// Downloads EasyList, EasyPrivacy & uBlock lists into `filters_dir` silently in the background
+/// (no console window), rebuilds the serialized engine off the UI thread, and signals completion.
+pub fn download_easylist_async(filters_dir: PathBuf, adblock: Arc<AdblockService>, manual: bool) {
+    download_easylist_with_handle(filters_dir, adblock.reload_handle(), manual);
+}
+
+fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, manual: bool) {
+    if FILTER_DOWNLOAD_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        if manual {
+            enqueue_bg_event(BgEvent::AdblockListsDownloaded {
+                ok: false,
+                message: "Filter list update already in progress".to_string(),
+                manual: true,
+            });
+        }
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("edgey-filter-download".to_string())
+        .spawn(move || {
+            let _guard = InFlightGuard;
+            let _ = fs::create_dir_all(&filters_dir);
+
+            let mut downloaded = 0usize;
+            let mut errors = Vec::new();
+            for &(name, url) in DEFAULT_FILTER_LISTS {
+                let dest = filters_dir.join(name);
+                let tmp = filters_dir.join(format!("{name}.tmp"));
+                let status = Command::new("curl.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-fsSL", "--max-time", "45", "-o"])
+                    .arg(&tmp)
+                    .arg(url)
+                    .status();
+
+                match status {
+                    Ok(s) if s.success() => {
+                        let _ = fs::rename(&tmp, &dest);
+                        downloaded += 1;
+                    }
+                    Ok(s) => {
+                        let _ = fs::remove_file(&tmp);
+                        errors.push(format!("{name} (exit {s})"));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        errors.push(format!("{name} ({e})"));
+                    }
                 }
             }
-        }
 
-        let (ok, message) = if downloaded == lists.len() {
-            (true, "Updated EasyList, EasyPrivacy & uBlock lists".to_string())
-        } else if downloaded > 0 {
-            (
-                true,
-                format!("Updated {downloaded}/{} lists (failed: {})", lists.len(), errors.join(", ")),
-            )
-        } else {
-            (false, format!("Download failed: {}", errors.join(", ")))
-        };
-        enqueue_bg_event(BgEvent::AdblockListsDownloaded { ok, message });
-    });
+            if downloaded > 0 {
+                let all_present = DEFAULT_FILTER_LISTS
+                    .iter()
+                    .all(|(name, _)| fs::metadata(filters_dir.join(name)).map(|m| m.len() > 0).unwrap_or(false));
+                if downloaded == DEFAULT_FILTER_LISTS.len() || all_present {
+                    let _ = fs::write(
+                        filters_dir.join(FILTER_LAST_UPDATE_FILE),
+                        unix_now_secs().to_string(),
+                    );
+                }
+
+                // Rebuild engine + disk cache right on this background thread so UI never stalls.
+                let (engine, _) = build_engine_from_disk(Some(&filters_dir));
+                let stamp = compute_filters_stamp(Some(&filters_dir));
+                let bytes = engine.serialize();
+                if let Some(ref cdir) = handle.cache_dir {
+                    let _ = fs::create_dir_all(cdir);
+                    let _ = fs::write(cdir.join(CACHE_ENGINE_FILE), &bytes);
+                    let _ = fs::write(cdir.join(CACHE_STAMP_FILE), &stamp);
+                }
+                if let Ok(mut pending) = handle.pending_engine.lock() {
+                    *pending = Some((bytes, false));
+                    handle.has_pending_engine.store(true, Ordering::Release);
+                }
+            }
+
+            let (ok, message) = if downloaded == DEFAULT_FILTER_LISTS.len() {
+                (true, "Updated EasyList, EasyPrivacy & uBlock lists".to_string())
+            } else if downloaded > 0 {
+                (
+                    true,
+                    format!(
+                        "Updated {downloaded}/{} lists (failed: {})",
+                        DEFAULT_FILTER_LISTS.len(),
+                        errors.join(", ")
+                    ),
+                )
+            } else {
+                (false, format!("Download failed: {}", errors.join(", ")))
+            };
+            enqueue_bg_event(BgEvent::AdblockListsDownloaded {
+                ok,
+                message,
+                manual,
+            });
+        });
+
+    if spawned.is_err() {
+        FILTER_DOWNLOAD_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -783,5 +933,41 @@ mod tests {
         assert!(svc.toggle_host("example.com"));
         assert!(!svc.has_paused_hosts.load(Ordering::Relaxed));
         assert!(svc.is_host_enabled("example.com"));
+    }
+
+    #[test]
+    fn filters_need_update_checks_missing_and_age() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_update_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_800_000_000u64;
+        // Empty dir -> first launch must update
+        assert!(filters_need_update(&dir, now, FILTER_UPDATE_INTERVAL_SECS));
+
+        // Partial lists (4/5 present) -> must update
+        for &(name, _) in &DEFAULT_FILTER_LISTS[..DEFAULT_FILTER_LISTS.len() - 1] {
+            fs::write(dir.join(name), "! test\n").unwrap();
+        }
+        assert!(filters_need_update(&dir, now, FILTER_UPDATE_INTERVAL_SECS));
+
+        // All 5 present + fresh stamp -> up to date
+        let last_name = DEFAULT_FILTER_LISTS[DEFAULT_FILTER_LISTS.len() - 1].0;
+        fs::write(dir.join(last_name), "! test\n").unwrap();
+        fs::write(dir.join(FILTER_LAST_UPDATE_FILE), (now - 3600).to_string()).unwrap();
+        assert!(!filters_need_update(&dir, now, FILTER_UPDATE_INTERVAL_SECS));
+
+        // All 5 present + stale stamp (>= 24h) -> must update
+        fs::write(
+            dir.join(FILTER_LAST_UPDATE_FILE),
+            (now - FILTER_UPDATE_INTERVAL_SECS).to_string(),
+        )
+        .unwrap();
+        assert!(filters_need_update(&dir, now, FILTER_UPDATE_INTERVAL_SECS));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

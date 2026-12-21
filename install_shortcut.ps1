@@ -14,7 +14,7 @@ $sc = $wsh.CreateShortcut($startMenu)
 $sc.TargetPath = $exePath
 $sc.WorkingDirectory = $PSScriptRoot
 $sc.IconLocation = "$exePath,0"
-$sc.Description = "Edgey Personal Web Browser"
+$sc.Description = "Edgey Browser"
 $sc.Save()
 Write-Host "Created Start Menu shortcut: $startMenu"
 
@@ -24,7 +24,7 @@ if ($Desktop) {
     $dsc.TargetPath = $exePath
     $dsc.WorkingDirectory = $PSScriptRoot
     $dsc.IconLocation = "$exePath,0"
-    $dsc.Description = "Edgey Personal Web Browser"
+    $dsc.Description = "Edgey Browser"
     $dsc.Save()
     Write-Host "Created Desktop shortcut: $desktopPath"
 }
