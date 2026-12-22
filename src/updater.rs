@@ -73,7 +73,9 @@ pub fn check_for_updates_async(manual: bool, delay_secs: u64) {
         return;
     }
 
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new()
+        .name("edgey-updater".to_string())
+        .spawn(move || {
         let _guard = CheckGuard;
         if delay_secs > 0 {
             std::thread::sleep(Duration::from_secs(delay_secs));
@@ -117,7 +119,9 @@ pub fn check_for_updates_async(manual: bool, delay_secs: u64) {
                 let (tx, rx) = std::sync::mpsc::channel::<i16>();
                 let cur_p = current.clone();
                 let ver_p = version.clone();
-                std::thread::spawn(move || {
+                let _ = std::thread::Builder::new()
+                    .name("edgey-updater-progress".to_string())
+                    .spawn(move || {
                     let mut last_sent = -10i16;
                     while let Ok(pct) = rx.recv() {
                         let clamped = pct.clamp(0, 100);
@@ -181,6 +185,9 @@ pub fn check_for_updates_async(manual: bool, delay_secs: u64) {
             }
         }
     });
+    if spawned.is_err() {
+        CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Stages Velopack to wait for this process to exit, apply the downloaded update,

@@ -126,7 +126,7 @@ fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
     if err != ERROR_SUCCESS || cb == 0 {
         return None;
     }
-    let mut buf: Vec<u16> = vec![0; (cb as usize + 1) / 2];
+    let mut buf: Vec<u16> = vec![0; (cb as usize).div_ceil(2)];
     let err = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,

@@ -25,15 +25,6 @@ pub enum ColorSchemeOverride {
 }
 
 impl ColorSchemeOverride {
-    #[allow(dead_code)]
-    pub fn key(self) -> &'static str {
-        match self {
-            ColorSchemeOverride::Auto => "auto",
-            ColorSchemeOverride::Dark => "dark",
-            ColorSchemeOverride::Light => "light",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             ColorSchemeOverride::Auto => "Auto",
@@ -59,24 +50,6 @@ pub enum ViewportScaleMode {
 }
 
 impl ViewportScaleMode {
-    #[allow(dead_code)]
-    pub fn key(self) -> String {
-        match self {
-            ViewportScaleMode::Fit => "fit".to_string(),
-            ViewportScaleMode::Percent(p) => p.to_string(),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn from_key(key: &str) -> Option<Self> {
-        let trimmed = key.trim().trim_end_matches('%').to_ascii_lowercase();
-        if trimmed == "fit" || trimmed == "auto" {
-            return Some(ViewportScaleMode::Fit);
-        }
-        let pct = trimmed.parse::<u16>().ok()?;
-        Some(ViewportScaleMode::Percent(pct.clamp(25, 200)))
-    }
-
     pub fn next(self) -> Self {
         match self {
             ViewportScaleMode::Fit => ViewportScaleMode::Percent(50),
@@ -120,21 +93,6 @@ impl ViewportPreset {
         ViewportPreset::Desktop1080p,
         ViewportPreset::Desktop1440p,
     ];
-
-    #[allow(dead_code)]
-    pub fn key(self) -> &'static str {
-        match self {
-            ViewportPreset::Responsive => "responsive",
-            ViewportPreset::IPhoneSE => "iphone_se",
-            ViewportPreset::IPhone15Pro => "iphone",
-            ViewportPreset::Pixel8 => "pixel",
-            ViewportPreset::GalaxyS24 => "galaxy_s24",
-            ViewportPreset::IPadAir => "ipad",
-            ViewportPreset::IPadPro => "ipad_pro",
-            ViewportPreset::Desktop1080p => "1080p",
-            ViewportPreset::Desktop1440p => "1440p",
-        }
-    }
 
     pub fn frame_kind(self) -> DeviceFrameKind {
         match self {
@@ -267,17 +225,6 @@ impl NetworkPreset {
         NetworkPreset::Offline,
     ];
 
-    #[allow(dead_code)]
-    pub fn key(self) -> &'static str {
-        match self {
-            NetworkPreset::Fast4G => "fast_4g",
-            NetworkPreset::Slow4G => "slow_4g",
-            NetworkPreset::Fast3G => "fast_3g",
-            NetworkPreset::Slow3G => "slow_3g",
-            NetworkPreset::Offline => "offline",
-        }
-    }
-
     pub fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
             "fast_4g" | "fast4g" | "4g" => Some(NetworkPreset::Fast4G),
@@ -385,15 +332,22 @@ impl TabDevState {
 
     pub fn effective_viewport_dims(&self) -> Option<(u32, u32, f64, bool)> {
         let vp = self.viewport?;
+        let sanitize_dpr = |d: f64| {
+            if d.is_finite() {
+                d.clamp(0.5, 4.0)
+            } else {
+                1.0
+            }
+        };
         if vp == ViewportPreset::Responsive {
             let w = self.custom_width.clamp(200, 3000);
             let h = self.custom_height.clamp(200, 2400);
-            let dpr = self.dpr_override.unwrap_or(1.0);
+            let dpr = sanitize_dpr(self.dpr_override.unwrap_or(1.0));
             let touch = self.touch_override.unwrap_or(false);
             return Some((w, h, dpr, touch));
         }
         let (w, h, dpr, mobile) = vp.dimensions();
-        let eff_dpr = self.dpr_override.unwrap_or(dpr);
+        let eff_dpr = sanitize_dpr(self.dpr_override.unwrap_or(dpr));
         let eff_touch = self.touch_override.unwrap_or(mobile);
         if self.viewport_rotated && vp.frame_kind() != DeviceFrameKind::Monitor {
             Some((h, w, eff_dpr, eff_touch))
@@ -553,7 +507,7 @@ pub fn compute_device_stage_layout(
 
     let render_scale = match dev.viewport_scale_mode {
         ViewportScaleMode::Fit => max_fit.min(1.0),
-        ViewportScaleMode::Percent(p) => (p as f32 / 100.0).min(1.25).max(0.15),
+        ViewportScaleMode::Percent(p) => (p as f32 / 100.0).clamp(0.15, 1.25),
     } as f64;
 
     let screen_w_px = (logical_w as f32 * render_scale as f32 * scale)

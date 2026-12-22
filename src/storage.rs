@@ -152,6 +152,16 @@ pub struct DownloadHistoryRecord {
     pub completed_at: i64,
 }
 
+pub struct NewDownloadHistory<'a> {
+    pub filename: &'a str,
+    pub path: &'a str,
+    pub source_url: &'a str,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+    pub status: &'a str,
+    pub is_torrent: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowPlacement {
     pub x: i32,
@@ -883,7 +893,7 @@ impl Storage {
             .execute("DELETE FROM history_pages WHERE url = ?1", params![clean]);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn upsert_page_text(&self, url: &str, title: &str, body_text: &str) {
         upsert_page_text_on_conn(&self.conn, url, title, body_text);
     }
@@ -1462,7 +1472,7 @@ impl Storage {
         self.list_speed_dial()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn upsert_host_favicon(&self, host: &str, data_uri: &str) {
         upsert_host_favicon_on_conn(&self.conn, host, data_uri);
     }
@@ -1842,18 +1852,9 @@ impl Storage {
             .ok()
     }
 
-    pub fn insert_download_history(
-        &self,
-        filename: &str,
-        path: &str,
-        source_url: &str,
-        total_bytes: u64,
-        received_bytes: u64,
-        status: &str,
-        is_torrent: bool,
-    ) -> i64 {
+    pub fn insert_download_history(&self, item: &NewDownloadHistory<'_>) -> i64 {
         let now = unix_now();
-        let completed_at = if status == "Complete" || status == "Interrupted" {
+        let completed_at = if item.status == "Complete" || item.status == "Interrupted" {
             now
         } else {
             0
@@ -1863,13 +1864,13 @@ impl Storage {
             .execute(
                 "INSERT INTO download_history (filename, path, source_url, total_bytes, received_bytes, status, is_torrent, started_at, completed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
-                    filename,
-                    path,
-                    source_url,
-                    total_bytes as i64,
-                    received_bytes as i64,
-                    status,
-                    if is_torrent { 1i64 } else { 0i64 },
+                    item.filename,
+                    item.path,
+                    item.source_url,
+                    item.total_bytes as i64,
+                    item.received_bytes as i64,
+                    item.status,
+                    if item.is_torrent { 1i64 } else { 0i64 },
                     now,
                     completed_at
                 ],
@@ -3234,36 +3235,36 @@ mod tests {
     #[test]
     fn download_history_crud_and_clear_completed() {
         let db = Storage::open_in_memory().unwrap();
-        let id1 = db.insert_download_history(
-            "setup.exe",
-            "C:\\Downloads\\setup.exe",
-            "https://example.com/setup.exe",
-            1024,
-            0,
-            "Downloading",
-            false,
-        );
+        let id1 = db.insert_download_history(&NewDownloadHistory {
+            filename: "setup.exe",
+            path: "C:\\Downloads\\setup.exe",
+            source_url: "https://example.com/setup.exe",
+            total_bytes: 1024,
+            received_bytes: 0,
+            status: "Downloading",
+            is_torrent: false,
+        });
         assert!(id1 > 0);
         db.update_download_history(id1, 1024, 1024, "Complete", true);
 
-        let id2 = db.insert_download_history(
-            "ubuntu.iso",
-            "C:\\Downloads\\ubuntu.iso",
-            "magnet:?xt=urn:btih:123",
-            4096,
-            2048,
-            "Downloading",
-            true,
-        );
-        let id3 = db.insert_download_history(
-            "broken.zip",
-            "C:\\Downloads\\broken.zip",
-            "https://example.com/broken.zip",
-            2048,
-            100,
-            "Interrupted",
-            false,
-        );
+        let id2 = db.insert_download_history(&NewDownloadHistory {
+            filename: "ubuntu.iso",
+            path: "C:\\Downloads\\ubuntu.iso",
+            source_url: "magnet:?xt=urn:btih:123",
+            total_bytes: 4096,
+            received_bytes: 2048,
+            status: "Downloading",
+            is_torrent: true,
+        });
+        let id3 = db.insert_download_history(&NewDownloadHistory {
+            filename: "broken.zip",
+            path: "C:\\Downloads\\broken.zip",
+            source_url: "https://example.com/broken.zip",
+            total_bytes: 2048,
+            received_bytes: 100,
+            status: "Interrupted",
+            is_torrent: false,
+        });
 
         let list = db.list_download_history(20);
         assert_eq!(list.len(), 3);

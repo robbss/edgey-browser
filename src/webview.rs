@@ -1,19 +1,23 @@
 use crate::adblock::AdblockService;
 use crate::app::{enqueue_event, enqueue_event_for, enter_window_scope, parse_content_message, AppEvent};
 use crate::omnibox::{
-    extract_host, BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, NEWTAB_URL, PASSWORDS_URL,
-    SETTINGS_URL,
+    extract_host, BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL, NEWTAB_URL,
+    PASSWORDS_URL, SETTINGS_URL,
 };
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Settings2, ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3,
-    ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_2, ICoreWebView2CookieList, COREWEBVIEW2_COLOR,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
+    ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
+    ICoreWebView2Environment10, ICoreWebView2Profile7, ICoreWebView2Settings2,
+    ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
-    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -27,6 +31,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CoreWebView2EnvironmentOptions,
@@ -36,14 +41,17 @@ use webview2_com::{
     FocusChangedEventHandler, GetCookiesCompletedHandler, GetFaviconCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_F, VK_F11, VK_F5, VK_H, VK_J, VK_K, VK_L,
-    VK_LEFT, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_R, VK_RIGHT, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
+    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_ESCAPE, VK_F, VK_F11, VK_F5, VK_H, VK_J,
+    VK_K, VK_L,
+    VK_LEFT, VK_LMENU, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_R, VK_RIGHT, VK_RMENU, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
@@ -55,6 +63,7 @@ const DOWNLOADS_HTML: &str = include_str!("../assets/downloads.html");
 const HISTORY_HTML: &str = include_str!("../assets/history.html");
 const BOOKMARKS_HTML: &str = include_str!("../assets/bookmarks.html");
 const PASSWORDS_HTML: &str = include_str!("../assets/passwords.html");
+const EXTENSIONS_HTML: &str = include_str!("../assets/extensions.html");
 const GESTURE_JS: &str = include_str!("../assets/gesture_inject.js");
 const AUTOFILL_JS: &str = include_str!("../assets/autofill_inject.js");
 const ZAPPER_JS: &str = include_str!("../assets/zapper_inject.js");
@@ -62,15 +71,62 @@ const READER_JS: &str = include_str!("../assets/reader_inject.js");
 const FORMAT_JS: &str = include_str!("../assets/format_inject.js");
 const RECORDER_JS: &str = include_str!("../assets/recorder_inject.js");
 const POPUP_SHIELD_JS: &str = include_str!("../assets/popup_shield_inject.js");
+const CWS_INJECT_JS: &str = include_str!("../assets/cws_inject.js");
 
-pub fn create_webview_environment(
-    _hwnd: HWND,
-    user_data_dir: &Path,
-    doh_template_url: Option<&str>,
-) {
-    let _ = std::fs::create_dir_all(user_data_dir);
-    let user_data_h = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
+static EXTENSIONS_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(true);
+static USING_ALT_UDF: AtomicBool = AtomicBool::new(false);
+static PRIMARY_UDF_RETRY_COUNT: AtomicU8 = AtomicU8::new(0);
+const MAX_WEBVIEW_LOG_BYTES: u64 = 256 * 1024;
 
+pub fn extensions_runtime_enabled() -> bool {
+    EXTENSIONS_RUNTIME_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn is_using_alt_udf() -> bool {
+    USING_ALT_UDF.load(Ordering::Acquire)
+}
+
+pub fn log_webview_error(msg: &str) {
+    eprintln!("[edgey] {msg}");
+    let log_dir = crate::gestures::default_config_dir();
+    let _ = std::fs::create_dir_all(&log_dir);
+    let path = log_dir.join("webview_errors.log");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{ts}] [pid={}] {msg}\r\n", std::process::id());
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > MAX_WEBVIEW_LOG_BYTES)
+        .unwrap_or(false);
+    if truncate {
+        let _ = std::fs::write(&path, line);
+    } else if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn guard_com_callback<F: FnOnce() -> windows_core::Result<()>>(
+    label: &'static str,
+    f: F,
+) -> windows_core::Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => {
+            log_webview_error(&format!(
+                "Recovered from panic in WebView2 COM callback '{label}' (see panic hook entry above)"
+            ));
+            Ok(())
+        }
+    }
+}
+
+pub fn build_webview_args(doh_template_url: Option<&str>) -> String {
     let mut args = String::from(
         "--disable-background-networking \
          --disable-component-update \
@@ -85,33 +141,166 @@ pub fn create_webview_environment(
             " --dns-over-https-mode=secure --dns-over-https-templates={tpl}"
         ));
     }
+    args
+}
 
+pub fn default_webview_profile_dir() -> std::path::PathBuf {
+    let base = crate::gestures::default_config_dir();
+    if crate::window::has_other_process_edgey_window() {
+        USING_ALT_UDF.store(true, Ordering::Release);
+        base.join("profile_sidebyside")
+    } else {
+        USING_ALT_UDF.store(false, Ordering::Release);
+        base.join("profile")
+    }
+}
+
+pub fn next_primary_udf_recovery(
+    doh_template_url: Option<&str>,
+) -> Option<(std::path::PathBuf, String, bool, bool, u64)> {
+    let base = crate::gestures::default_config_dir();
+    let args = build_webview_args(doh_template_url);
+    let has_other = crate::window::has_other_process_edgey_window();
+    let already_alt = USING_ALT_UDF.load(Ordering::Acquire);
+    let (dir_opt, delay_ms) = select_recovery_udf(&base, has_other, already_alt, &PRIMARY_UDF_RETRY_COUNT, std::process::id());
+    dir_opt.map(|dir| {
+        if dir != base.join("profile") {
+            USING_ALT_UDF.store(true, Ordering::Release);
+        }
+        (dir, args, true, true, delay_ms)
+    })
+}
+
+fn select_recovery_udf(
+    base: &Path,
+    has_other_edgey: bool,
+    already_alt: bool,
+    retry_counter: &AtomicU8,
+    pid: u32,
+) -> (Option<std::path::PathBuf>, u64) {
+    if has_other_edgey && !already_alt {
+        retry_counter.store(2, Ordering::Release);
+        return (Some(base.join("profile_sidebyside")), 0);
+    }
+    let attempt = retry_counter.fetch_add(1, Ordering::AcqRel);
+    match attempt {
+        0 | 1 => {
+            let dir = if already_alt {
+                base.join("profile_sidebyside")
+            } else {
+                base.join("profile")
+            };
+            (Some(dir), 750)
+        }
+        2 => (Some(base.join(format!("profile_sidebyside_{pid}"))), 0),
+        _ => (None, 0),
+    }
+}
+
+pub fn create_webview_environment(
+    hwnd: HWND,
+    user_data_dir: &Path,
+    doh_template_url: Option<&str>,
+) {
+    PRIMARY_UDF_RETRY_COUNT.store(0, Ordering::Release);
+    let _ = std::fs::create_dir_all(user_data_dir);
+    let args = build_webview_args(doh_template_url);
+    create_webview_environment_attempt(hwnd, user_data_dir.to_path_buf(), args, true, true);
+}
+
+pub(crate) fn create_webview_environment_attempt(
+    hwnd: HWND,
+    user_data_dir: std::path::PathBuf,
+    args: String,
+    enable_extensions: bool,
+    retry_without_args: bool,
+) {
+    let user_data_h = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe {
-        let _ = options.set_additional_browser_arguments(args);
+        if !args.is_empty() {
+            options.set_additional_browser_arguments(args.clone());
+        }
+        options.set_are_browser_extensions_enabled(enable_extensions);
     }
 
+    let hwnd_raw = hwnd.0 as isize;
+    let dir_cb = user_data_dir.clone();
+    let args_cb = args.clone();
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-        |result, env| {
+        move |result, env| {
+        guard_com_callback("CreateCoreWebView2EnvironmentCompletedHandler", || {
+            let target_hwnd = HWND(hwnd_raw as *mut _);
             if result.is_ok() {
                 if let Some(env) = env {
-                    enqueue_event(AppEvent::EnvironmentReady(env));
+                    EXTENSIONS_RUNTIME_ENABLED.store(enable_extensions, Ordering::Release);
+                    if target_hwnd.0.is_null() {
+                        enqueue_event(AppEvent::EnvironmentReady(env));
+                    } else {
+                        enqueue_event_for(target_hwnd, AppEvent::EnvironmentReady(env));
+                    }
+                    return Ok(());
                 }
+            }
+            if enable_extensions {
+                log_webview_error(&format!(
+                    "WebView2 env failed with extensions enabled ({result:?}); scheduling retry without extensions"
+                ));
+                EXTENSIONS_RUNTIME_ENABLED.store(false, Ordering::Release);
+                enqueue_event_for(
+                    target_hwnd,
+                    AppEvent::RetryWebViewEnvironment {
+                        user_data_dir: dir_cb.clone(),
+                        args: args_cb.clone(),
+                        enable_extensions: false,
+                        retry_without_args,
+                    },
+                );
+            } else if retry_without_args {
+                log_webview_error(&format!(
+                    "WebView2 env failed with custom args ({result:?}); scheduling retry with default options"
+                ));
+                enqueue_event_for(
+                    target_hwnd,
+                    AppEvent::RetryWebViewEnvironment {
+                        user_data_dir: dir_cb.clone(),
+                        args: String::new(),
+                        enable_extensions: false,
+                        retry_without_args: false,
+                    },
+                );
             } else {
-                eprintln!("[edgey] Failed to create WebView2 environment: {result:?}");
+                log_webview_error(&format!("Failed to create WebView2 environment: {result:?}"));
             }
             Ok(())
-        },
+                })
+    },
     ));
 
-    unsafe {
+    let sync_res = unsafe {
         let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(options);
-        let _ = CreateCoreWebView2EnvironmentWithOptions(
+        CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             &user_data_h,
             &opts_iface,
             &handler,
-        );
+        )
+    };
+    if sync_res.is_err() {
+        if enable_extensions {
+            log_webview_error(&format!(
+                "Sync WebView2 env creation failed with extensions enabled ({sync_res:?}); retrying without extensions"
+            ));
+            EXTENSIONS_RUNTIME_ENABLED.store(false, Ordering::Release);
+            create_webview_environment_attempt(hwnd, user_data_dir, args, false, retry_without_args);
+        } else if retry_without_args {
+            log_webview_error(&format!(
+                "Sync WebView2 env creation failed with custom args ({sync_res:?}); retrying with default options"
+            ));
+            create_webview_environment_attempt(hwnd, user_data_dir, String::new(), false, false);
+        } else {
+            log_webview_error(&format!("Failed to create WebView2 environment (sync): {sync_res:?}"));
+        }
     }
 }
 
@@ -136,25 +325,42 @@ impl std::fmt::Debug for SpareWebView {
 pub fn prewarm_spare_webview(
     env: &ICoreWebView2Environment,
     host_hwnd: HWND,
-    adblock: Arc<AdblockService>,
+    adblock: Rc<AdblockService>,
 ) {
     let env_for_block = env.clone();
     let owner_raw = host_hwnd.0 as isize;
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |result, controller| {
-            if result.is_err() {
-                enqueue_event_for(HWND(owner_raw as *mut _), AppEvent::SpareWebViewFailed);
+        guard_com_callback("CreateCoreWebView2ControllerCompletedHandler", || {
+            if let Err(err) = result {
+                let code = err.code().0;
+                log_webview_error(&format!(
+                    "SpareWebView async controller creation failed: {err:?} (0x{:08X})",
+                    code as u32
+                ));
+                enqueue_event_for(
+                    HWND(owner_raw as *mut _),
+                    AppEvent::SpareWebViewFailed { hresult: code },
+                );
                 return Ok(());
             }
             let Some(controller) = controller else {
-                enqueue_event_for(HWND(owner_raw as *mut _), AppEvent::SpareWebViewFailed);
+                log_webview_error("SpareWebView async controller returned None");
+                enqueue_event_for(
+                    HWND(owner_raw as *mut _),
+                    AppEvent::SpareWebViewFailed { hresult: 0 },
+                );
                 return Ok(());
             };
             let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
                 unsafe {
                     let _ = controller.Close();
                 }
-                enqueue_event_for(HWND(owner_raw as *mut _), AppEvent::SpareWebViewFailed);
+                log_webview_error("SpareWebView CoreWebView2() failed");
+                enqueue_event_for(
+                    HWND(owner_raw as *mut _),
+                    AppEvent::SpareWebViewFailed { hresult: 0 },
+                );
                 return Ok(());
             };
             let tab_id_cell = Arc::new(AtomicU64::new(0));
@@ -181,10 +387,17 @@ pub fn prewarm_spare_webview(
                 }),
             );
             Ok(())
-        },
+                })
+    },
     ));
-    unsafe {
-        let _ = env.CreateCoreWebView2Controller(host_hwnd, &handler);
+    let sync_res = unsafe { env.CreateCoreWebView2Controller(host_hwnd, &handler) };
+    if let Err(err) = sync_res {
+        let code = err.code().0;
+        log_webview_error(&format!(
+            "SpareWebView sync controller creation failed: {err:?} (0x{:08X})",
+            code as u32
+        ));
+        enqueue_event_for(host_hwnd, AppEvent::SpareWebViewFailed { hresult: code });
     }
 }
 
@@ -222,7 +435,7 @@ fn attach_webview_handlers(
     tab_id_cell: Arc<AtomicU64>,
     owner_hwnd_cell: Arc<AtomicIsize>,
     cached_source: Arc<std::sync::RwLock<(String, String)>>,
-    adblock: Arc<AdblockService>,
+    adblock: Rc<AdblockService>,
     is_private: bool,
 ) {
     set_controller_visible(controller, false);
@@ -235,6 +448,7 @@ fn attach_webview_handlers(
         let tid_c = tab_id_cell.clone();
         let own_c = owner_hwnd_cell.clone();
         let focus_handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            guard_com_callback("FocusChangedEventHandler", || {
             let tab_id = tid_c.load(Ordering::Acquire);
             if tab_id == 0 {
                 return Ok(());
@@ -242,6 +456,7 @@ fn attach_webview_handlers(
             let owner = HWND(own_c.load(Ordering::Acquire) as *mut _);
             enqueue_event_for(owner, AppEvent::ContentFocused(tab_id));
             Ok(())
+                    })
         }));
         unsafe {
             let mut focus_token = 0i64;
@@ -259,12 +474,15 @@ fn attach_webview_handlers(
             let _ = webview.AddScriptToExecuteOnDocumentCreated(&a_script, None);
             let v_script = HSTRING::from(VIDEO_RESUME_JS);
             let _ = webview.AddScriptToExecuteOnDocumentCreated(&v_script, None);
+            let cws_script = HSTRING::from(CWS_INJECT_JS);
+            let _ = webview.AddScriptToExecuteOnDocumentCreated(&cws_script, None);
         }
     }
 
     let tid_msg = tab_id_cell.clone();
     let own_msg = owner_hwnd_cell.clone();
     let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("WebMessageReceivedEventHandler", || {
         let tab_id = tid_msg.load(Ordering::Acquire);
         if tab_id == 0 {
             return Ok(());
@@ -279,6 +497,7 @@ fn attach_webview_handlers(
             }
         }
         Ok(())
+            })
     }));
 
     let tid_nav = tab_id_cell.clone();
@@ -286,6 +505,7 @@ fn attach_webview_handlers(
     let cached_src_nav = cached_source.clone();
     let adblock_nav = adblock.clone();
     let nav_start = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+        guard_com_callback("NavigationStartingEventHandler", || {
         let tab_id = tid_nav.load(Ordering::Acquire);
         if tab_id == 0 {
             return Ok(());
@@ -336,7 +556,9 @@ fn attach_webview_handlers(
                         .map(|g| (g.0.clone(), g.1.clone()))
                         .unwrap_or_default();
                     if !prev_host.is_empty()
+                        && !prev_src.starts_with("chrome-extension://")
                         && !crate::app::consume_allowed_popup_url(&uri)
+                        && !adblock_nav.is_tab_paused(tab_id)
                         && adblock_nav.should_block_top_navigation(&uri, &prev_src, &prev_host)
                     {
                         unsafe {
@@ -360,11 +582,13 @@ fn attach_webview_handlers(
         }
         enqueue_event_for(owner, AppEvent::TabNavigationStarting { tab_id });
         Ok(())
+            })
     }));
 
     let tid_done = tab_id_cell.clone();
     let own_done = owner_hwnd_cell.clone();
     let nav_done = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("NavigationCompletedEventHandler", || {
         let tab_id = tid_done.load(Ordering::Acquire);
         if tab_id == 0 {
             return Ok(());
@@ -384,12 +608,14 @@ fn attach_webview_handlers(
             },
         );
         Ok(())
+            })
     }));
 
     let tid_sc = tab_id_cell.clone();
     let own_sc = owner_hwnd_cell.clone();
     let cached_src_sc = cached_source.clone();
     let src_changed = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+        guard_com_callback("SourceChangedEventHandler", || {
         let tab_id = tid_sc.load(Ordering::Acquire);
         if tab_id == 0 {
             return Ok(());
@@ -422,12 +648,14 @@ fn attach_webview_handlers(
             );
         }
         Ok(())
+            })
     }));
 
     let tid_title = tab_id_cell.clone();
     let own_title = owner_hwnd_cell.clone();
     let title_changed =
         DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+            guard_com_callback("DocumentTitleChangedEventHandler", || {
             let tab_id = tid_title.load(Ordering::Acquire);
             if tab_id == 0 {
                 return Ok(());
@@ -443,6 +671,7 @@ fn attach_webview_handlers(
                 enqueue_event_for(owner, AppEvent::TabTitleChanged { tab_id, title });
             }
             Ok(())
+                    })
         }));
 
     let tid_nw = tab_id_cell.clone();
@@ -451,6 +680,7 @@ fn attach_webview_handlers(
     let cached_src_nw = cached_source.clone();
     let last_cross_popup_at = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
     let new_win = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("NewWindowRequestedEventHandler", || {
         let tab_id = tid_nw.load(Ordering::Acquire);
         if tab_id == 0 {
             return Ok(());
@@ -474,7 +704,7 @@ fn attach_webview_handlers(
                 .read()
                 .map(|g| (g.0.clone(), g.1.clone()))
                 .unwrap_or_default();
-            let shield_on = adblock_nw.is_host_enabled(&page_host);
+            let shield_on = adblock_nw.is_enabled_for(tab_id, &page_host);
             let target_host = extract_host(&uri);
             let is_cross_site = !page_host.is_empty()
                 && !target_host.is_empty()
@@ -492,7 +722,10 @@ fn attach_webview_handlers(
                 false
             };
 
-            let allowed_override = !uri.is_empty() && crate::app::consume_allowed_popup_url(&uri);
+            let is_ext_origin = uri.starts_with("chrome-extension://")
+                || source_url.starts_with("chrome-extension://");
+            let allowed_override =
+                is_ext_origin || (!uri.is_empty() && crate::app::consume_allowed_popup_url(&uri));
             if !allowed_override
                 && shield_on
                 && (!user_init.as_bool()
@@ -521,6 +754,7 @@ fn attach_webview_handlers(
             }
         }
         Ok(())
+            })
     }));
 
     let tid_res = tab_id_cell.clone();
@@ -528,8 +762,11 @@ fn attach_webview_handlers(
     let adblock_ref = adblock.clone();
     let env_ref = env_for_block.clone();
     let cached_src_res = cached_source.clone();
+    let blocked_status = HSTRING::from("Blocked");
+    let blocked_headers = HSTRING::from("Content-Type: text/plain");
     let res_handler = WebResourceRequestedEventHandler::create(Box::new(
         move |_sender, args| {
+        guard_com_callback("WebResourceRequestedEventHandler", || {
             let tab_id = tid_res.load(Ordering::Acquire);
             if tab_id == 0 {
                 return Ok(());
@@ -546,10 +783,16 @@ fn attach_webview_handlers(
                 return Ok(());
             }
             let req_url = take_pwstr(uri_pw);
-            let (source_url, page_host) = cached_src_res
-                .read()
-                .map(|g| (g.0.clone(), g.1.clone()))
-                .unwrap_or_default();
+            let src_guard = cached_src_res.read().ok();
+            let (source_url, page_host) = match src_guard.as_deref() {
+                Some((s, h)) => (s.as_str(), h.as_str()),
+                None => ("", ""),
+            };
+            if req_url.starts_with("chrome-extension://")
+                || source_url.starts_with("chrome-extension://")
+            {
+                return Ok(());
+            }
 
             let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
             unsafe {
@@ -557,26 +800,35 @@ fn attach_webview_handlers(
             }
             let res_type = map_resource_context(ctx);
 
-            if adblock_ref.should_block(&req_url, &source_url, res_type, &page_host) {
-                let status = HSTRING::from("Blocked");
-                let headers = HSTRING::from("Content-Type: text/plain");
+            if !adblock_ref.is_tab_paused(tab_id)
+                && adblock_ref.should_block(&req_url, source_url, res_type, page_host)
+            {
                 if let Ok(resp) = unsafe {
-                    env_ref.CreateWebResourceResponse(None, 403, &status, &headers)
+                    env_ref.CreateWebResourceResponse(None, 403, &blocked_status, &blocked_headers)
                 } {
                     unsafe {
                         let _ = args.SetResponse(&resp);
                     }
-                    enqueue_event_for(owner, AppEvent::TabBlockedRequest { tab_id });
+                    enqueue_event_for(
+                        owner,
+                        AppEvent::TabBlockedRequest {
+                            tab_id,
+                            category: crate::adblock::BlockedCategory::from_resource_type(res_type),
+                            domain: extract_host(&req_url),
+                        },
+                    );
                 }
             }
             Ok(())
-        },
+                })
+    },
     ));
 
     let tid_fs = tab_id_cell.clone();
     let own_fs = owner_hwnd_cell.clone();
     let fs_handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
         move |sender, _| {
+        guard_com_callback("ContainsFullScreenElementChangedEventHandler", || {
             let tab_id = tid_fs.load(Ordering::Acquire);
             if tab_id == 0 {
                 return Ok(());
@@ -595,7 +847,8 @@ fn attach_webview_handlers(
                 }
             }
             Ok(())
-        },
+                })
+    },
     ));
 
     unsafe {
@@ -625,6 +878,7 @@ fn attach_webview_handlers(
             let own_aud = owner_hwnd_cell.clone();
             let audio_handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
                 move |sender, _| {
+                guard_com_callback("IsDocumentPlayingAudioChangedEventHandler", || {
                     let tab_id = tid_aud.load(Ordering::Acquire);
                     if tab_id == 0 {
                         return Ok(());
@@ -645,7 +899,8 @@ fn attach_webview_handlers(
                         }
                     }
                     Ok(())
-                },
+                                })
+            },
             ));
             let _ = wv8.add_IsDocumentPlayingAudioChanged(&audio_handler, &mut token);
         }
@@ -655,6 +910,7 @@ fn attach_webview_handlers(
             let own_fav = owner_hwnd_cell.clone();
             let fav_handler = FaviconChangedEventHandler::create(Box::new(
                 move |sender, _| {
+                guard_com_callback("FaviconChangedEventHandler", || {
                     let tab_id = tid_fav.load(Ordering::Acquire);
                     if tab_id == 0 {
                         return Ok(());
@@ -671,6 +927,7 @@ fn attach_webview_handlers(
                             let fallback_uri = raw_uri.clone();
                             let get_handler = GetFaviconCompletedHandler::create(Box::new(
                                 move |hr, stream| {
+                                guard_com_callback("GetFaviconCompletedHandler", || {
                                     if hr.is_ok() {
                                         if let Some(st) = stream {
                                             let bytes = read_com_stream_bytes(&st, 262_144);
@@ -697,7 +954,8 @@ fn attach_webview_handlers(
                                         );
                                     }
                                     Ok(())
-                                },
+                                                                })
+                            },
                             ));
                             if w15
                                 .GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &get_handler)
@@ -715,7 +973,8 @@ fn attach_webview_handlers(
                         }
                     }
                     Ok(())
-                },
+                                })
+            },
             ));
             let _ = wv15.add_FaviconChanged(&fav_handler, &mut token);
         }
@@ -723,6 +982,7 @@ fn attach_webview_handlers(
         if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             let own_dl = owner_hwnd_cell.clone();
             let dl_handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("DownloadStartingEventHandler", || {
                 let owner = HWND(own_dl.load(Ordering::Acquire) as *mut _);
                 let _scope = enter_window_scope(owner);
                 let Some(args) = args else {
@@ -767,6 +1027,7 @@ fn attach_webview_handlers(
 
                 let bytes_handler =
                     BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                        guard_com_callback("BytesReceivedChangedEventHandler", || {
                         if let Some(sender) = sender {
                             let mut bytes = 0i64;
                             let mut tot = 0i64;
@@ -784,12 +1045,14 @@ fn attach_webview_handlers(
                             }
                         }
                         Ok(())
+                                            })
                     }));
 
                 let path_for_state = path.clone();
                 let mime_for_state = mime.clone();
                 let state_handler =
                     StateChangedEventHandler::create(Box::new(move |sender, _| {
+                        guard_com_callback("StateChangedEventHandler", || {
                         if let Some(sender) = sender {
                             let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
                             let mut bytes = 0i64;
@@ -809,11 +1072,9 @@ fn attach_webview_handlers(
                                     }
                                     "Complete"
                                 } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                    let mut reason = 0i32;
-                                    let _ = sender.InterruptReason(
-                                        std::mem::transmute(&mut reason),
-                                    );
-                                    if reason == 16 {
+                                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
+                                    let _ = sender.InterruptReason(&mut reason);
+                                    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
                                         "Paused"
                                     } else {
                                         "Interrupted"
@@ -833,42 +1094,83 @@ fn attach_webview_handlers(
                             }
                         }
                         Ok(())
+                                            })
                     }));
 
                 let mut dl_tok = 0i64;
                 let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut dl_tok);
                 let _ = op.add_StateChanged(&state_handler, &mut dl_tok);
                 Ok(())
+                            })
             }));
             let _ = wv4.add_DownloadStarting(&dl_handler, &mut token);
         }
     }
 }
 
+pub struct CreateTabWebViewSpec {
+    pub tab_id: u64,
+    pub initial_url: String,
+    pub adblock: Rc<AdblockService>,
+    pub is_private: bool,
+    pub profile_name: Option<String>,
+    pub auto_dark_hosts: Vec<String>,
+}
+
 pub fn create_tab_webview(
     env: &ICoreWebView2Environment,
     hwnd: HWND,
-    tab_id: u64,
-    initial_url: String,
-    adblock: Arc<AdblockService>,
-    is_private: bool,
-    profile_name: Option<String>,
-    auto_dark_hosts: Vec<String>,
+    spec: CreateTabWebViewSpec,
 ) {
+    let CreateTabWebViewSpec {
+        tab_id,
+        initial_url,
+        adblock,
+        is_private,
+        profile_name,
+        auto_dark_hosts,
+    } = spec;
     let env_for_block = env.clone();
     let owner_raw = hwnd.0 as isize;
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |result, controller| {
+        guard_com_callback("CreateCoreWebView2ControllerCompletedHandler", || {
             let owner = HWND(owner_raw as *mut _);
             let _scope = enter_window_scope(owner);
-            if result.is_err() {
-                eprintln!("[edgey] Failed to create tab {tab_id} controller: {result:?}");
+            if let Err(err) = result {
+                let code = err.code().0;
+                log_webview_error(&format!(
+                    "Failed to create tab {tab_id} controller (async): {err:?} (0x{:08X})",
+                    code as u32
+                ));
+                enqueue_event_for(
+                    owner,
+                    AppEvent::TabControllerFailed {
+                        tab_id,
+                        hresult: code,
+                    },
+                );
                 return Ok(());
             }
             let Some(controller) = controller else {
+                log_webview_error(&format!(
+                    "Tab {tab_id} controller callback returned None"
+                ));
+                enqueue_event_for(
+                    owner,
+                    AppEvent::TabControllerFailed { tab_id, hresult: 0 },
+                );
                 return Ok(());
             };
             let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+                unsafe {
+                    let _ = controller.Close();
+                }
+                log_webview_error(&format!("Tab {tab_id} CoreWebView2() failed"));
+                enqueue_event_for(
+                    owner,
+                    AppEvent::TabControllerFailed { tab_id, hresult: 0 },
+                );
                 return Ok(());
             };
 
@@ -900,14 +1202,14 @@ pub fn create_tab_webview(
                     tab_id,
                     controller,
                     webview,
-                    initial_url,
                 },
             );
             Ok(())
-        },
+                })
+    },
     ));
 
-    unsafe {
+    let sync_res = unsafe {
         let has_profile = !is_private
             && profile_name
                 .as_deref()
@@ -921,12 +1223,30 @@ pub fn create_tab_webview(
                         let h = HSTRING::from(pname.trim());
                         let _ = opts.SetProfileName(&h);
                     }
-                    let _ = env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler);
-                    return;
+                    env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler)
+                } else {
+                    env.CreateCoreWebView2Controller(hwnd, &handler)
                 }
+            } else {
+                env.CreateCoreWebView2Controller(hwnd, &handler)
             }
+        } else {
+            env.CreateCoreWebView2Controller(hwnd, &handler)
         }
-        let _ = env.CreateCoreWebView2Controller(hwnd, &handler);
+    };
+    if let Err(err) = sync_res {
+        let code = err.code().0;
+        log_webview_error(&format!(
+            "Failed to create tab {tab_id} controller (sync): {err:?} (0x{:08X})",
+            code as u32
+        ));
+        enqueue_event_for(
+            hwnd,
+            AppEvent::TabControllerFailed {
+                tab_id,
+                hresult: code,
+            },
+        );
     }
 }
 
@@ -1019,13 +1339,15 @@ pub fn update_auto_dark_preload(tab_id: u64, webview: &ICoreWebView2, hosts: &[S
     let h = HSTRING::from(script);
     let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
         move |hr, id_str| {
+        guard_com_callback("AddScriptToExecuteOnDocumentCreatedCompletedHandler", || {
             if hr.is_ok() && !id_str.is_empty() {
                 AUTO_DARK_SCRIPT_IDS.with(|m| {
                     m.borrow_mut().insert(tab_id, id_str);
                 });
             }
             Ok(())
-        },
+                })
+    },
     ));
     unsafe {
         let _ = webview.AddScriptToExecuteOnDocumentCreated(&h, &handler);
@@ -1270,11 +1592,24 @@ pub fn handle_accelerator_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> bo
     }
 }
 
+fn should_ignore_altgr(ctrl: bool, rmenu: bool, lmenu: bool) -> bool {
+    ctrl && rmenu && !lmenu
+}
+
+/// Returns `true` when Windows reports AltGr (Right Alt + synthetic Ctrl, without Left Alt).
+pub fn is_altgr_active() -> bool {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+    let rmenu = unsafe { GetKeyState(VK_RMENU.0 as i32) < 0 };
+    let lmenu = unsafe { GetKeyState(VK_LMENU.0 as i32) < 0 };
+    should_ignore_altgr(ctrl, rmenu, lmenu)
+}
+
 fn register_accelerators_for(
     controller: &ICoreWebView2Controller,
     owner_hwnd_cell: Arc<AtomicIsize>,
 ) {
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("AcceleratorKeyPressedEventHandler", || {
         let owner = HWND(owner_hwnd_cell.load(Ordering::Acquire) as *mut _);
         let _scope = enter_window_scope(owner);
         let Some(args) = args else {
@@ -1294,6 +1629,10 @@ fn register_accelerators_for(
         if unsafe { args.VirtualKey(&mut vk) }.is_err() {
             return Ok(());
         }
+        let alt_gr = is_altgr_active();
+        if alt_gr {
+            return Ok(());
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
@@ -1306,6 +1645,7 @@ fn register_accelerators_for(
             }
         }
         Ok(())
+            })
     }));
 
     unsafe {
@@ -1315,39 +1655,50 @@ fn register_accelerators_for(
 }
 
 pub fn navigate_tab(webview: &ICoreWebView2, url: &str) {
-    unsafe {
+    let res = unsafe {
         if url.eq_ignore_ascii_case(NEWTAB_URL) {
             return;
         } else if url.eq_ignore_ascii_case(SETTINGS_URL) {
             let html = HSTRING::from(SETTINGS_HTML);
-            let _ = webview.NavigateToString(&html);
+            webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(DOWNLOADS_URL) {
             let html = HSTRING::from(DOWNLOADS_HTML);
-            let _ = webview.NavigateToString(&html);
+            webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(HISTORY_URL) {
             let html = HSTRING::from(HISTORY_HTML);
-            let _ = webview.NavigateToString(&html);
+            webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(BOOKMARKS_URL) {
             let html = HSTRING::from(BOOKMARKS_HTML);
-            let _ = webview.NavigateToString(&html);
+            webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(PASSWORDS_URL) {
             let html = HSTRING::from(PASSWORDS_HTML);
-            let _ = webview.NavigateToString(&html);
+            webview.NavigateToString(&html)
+        } else if url.eq_ignore_ascii_case(EXTENSIONS_URL) {
+            let html = HSTRING::from(EXTENSIONS_HTML);
+            webview.NavigateToString(&html)
         } else {
             let target = HSTRING::from(url);
-            let _ = webview.Navigate(&target);
+            webview.Navigate(&target)
         }
+    };
+    if let Err(err) = res {
+        log_webview_error(&format!("navigate_tab({url}) failed: {err:?}"));
     }
 }
 
-pub fn show_https_interstitial(webview: &ICoreWebView2, original_http: &str) {
-    let url_json = serde_json::to_string(original_http).unwrap_or_else(|_| "\"\"".into());
+fn build_https_interstitial_html(original_http: &str) -> String {
+    let url_json = serde_json::to_string(original_http)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
     let escaped = original_http
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace('"', "&quot;");
-    let html = format!(
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;");
+    format!(
         r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>HTTPS Unavailable</title>
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
@@ -1366,10 +1717,23 @@ button{{height:34px;padding:0 14px;border-radius:5px;font-family:inherit;font-si
 <code>{escaped}</code>
 <p>Proceeding over plain HTTP leaves this connection unencrypted and adds this host to your exception list.</p>
 <div class="row">
-<button class="ghost" onclick="history.length>1?history.back():window.close()">Go Back</button>
-<button class="primary" onclick='window.chrome?.webview?.postMessage(JSON.stringify({{type:"allow_http_host",url:{url_json}}}))'>Proceed over HTTP</button>
-</div></div></body></html>"#
-    );
+<button class="ghost" id="backBtn">Go Back</button>
+<button class="primary" id="proceedBtn">Proceed over HTTP</button>
+</div></div>
+<script>
+const targetUrl = {url_json};
+document.getElementById("backBtn").addEventListener("click", () => {{
+  if (history.length > 1) history.back(); else window.close();
+}});
+document.getElementById("proceedBtn").addEventListener("click", () => {{
+  window.chrome?.webview?.postMessage(JSON.stringify({{ type: "allow_http_host", url: targetUrl }}));
+}});
+</script></body></html>"#
+    )
+}
+
+pub fn show_https_interstitial(webview: &ICoreWebView2, original_http: &str) {
+    let html = build_https_interstitial_html(original_http);
     unsafe {
         let h = HSTRING::from(html);
         let _ = webview.NavigateToString(&h);
@@ -1502,12 +1866,14 @@ pub fn clear_origin_site_data(webview: &ICoreWebView2, origin: String) {
     .to_string();
     let origin_label = origin.clone();
     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, _| {
+        guard_com_callback("CallDevToolsProtocolMethodCompletedHandler", || {
         let ok = res.is_ok();
         enqueue_event(AppEvent::SiteDataCleared {
             origin: origin_label.clone(),
             ok,
         });
         Ok(())
+            })
     }));
     unsafe {
         let method = HSTRING::from("Storage.clearDataForOrigin");
@@ -1545,6 +1911,7 @@ pub fn capture_screenshot(webview: &ICoreWebView2, full_page: bool, save_to_file
     .to_string();
     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
         move |res, result_json| {
+        guard_com_callback("CallDevToolsProtocolMethodCompletedHandler", || {
             if res.is_err() {
                 enqueue_event(AppEvent::ScreenshotFailed);
                 return Ok(());
@@ -1565,7 +1932,8 @@ pub fn capture_screenshot(webview: &ICoreWebView2, full_page: bool, save_to_file
                 enqueue_event(AppEvent::ScreenshotFailed);
             }
             Ok(())
-        },
+                })
+    },
     ));
     unsafe {
         let method = HSTRING::from("Page.captureScreenshot");
@@ -1583,6 +1951,7 @@ where
     let cb_handler = cb.clone();
     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
         move |res, result_json| {
+        guard_com_callback("CallDevToolsProtocolMethodCompletedHandler", || {
             let outcome = match res {
                 Ok(()) => {
                     let s = result_json.to_string();
@@ -1601,7 +1970,8 @@ where
                 }
             }
             Ok(())
-        },
+                })
+    },
     ));
     unsafe {
         let m = HSTRING::from(method);
@@ -1637,6 +2007,7 @@ pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
                 let mut token = 0i64;
                 let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
                     move |_wv, args| {
+                    guard_com_callback("DevToolsProtocolEventReceivedEventHandler", || {
                         if let Some(args) = args {
                             let mut pw = windows_core::PWSTR::null();
                             if args.ParameterObjectAsJson(&mut pw).is_ok() {
@@ -1651,7 +2022,8 @@ pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
                             }
                         }
                         Ok(())
-                    },
+                                        })
+                },
                 ));
                 let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
             }
@@ -1835,6 +2207,7 @@ pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
         return;
     };
     let handler = GetCookiesCompletedHandler::create(Box::new(|res, list_opt| {
+        guard_com_callback("GetCookiesCompletedHandler", || {
         if res.is_err() {
             return Ok(());
         }
@@ -1846,6 +2219,7 @@ pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
             write_session_cookies_file(&saved);
         });
         Ok(())
+            })
     }));
     unsafe {
         let _ = cm.GetCookies(PCWSTR::null(), &handler);
@@ -1864,6 +2238,7 @@ pub fn snapshot_session_cookies_sync(webview: &ICoreWebView2, timeout_ms: u64) {
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_cb = done.clone();
     let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
+        guard_com_callback("GetCookiesCompletedHandler", || {
         if res.is_ok() {
             if let Some(list) = list_opt {
                 let saved = collect_session_cookies(&list);
@@ -1872,6 +2247,7 @@ pub fn snapshot_session_cookies_sync(webview: &ICoreWebView2, timeout_ms: u64) {
         }
         done_cb.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
+            })
     }));
     if unsafe { cm.GetCookies(PCWSTR::null(), &handler) }.is_err() {
         return;
@@ -2107,60 +2483,6 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64_round_trip() {
-        let raw = b"Edgey PNG screenshot test bytes! \x00\x01\xff";
-        let enc = encode_base64(raw);
-        assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
-        assert!(decode_base64("abc").is_none());
-    }
-
-    #[test]
-    fn normalizes_insecure_none_samesite_to_lax() {
-        assert_eq!(
-            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, false),
-            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
-        );
-        assert_eq!(
-            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, true),
-            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0
-        );
-        assert_eq!(
-            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0, false),
-            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
-        );
-        assert_eq!(normalize_cookie_same_site(2, false), 2);
-    }
-
-    #[test]
-    fn write_session_cookies_skips_empty_overwrite() {
-        assert!(should_skip_empty_cookie_write(true, true));
-        assert!(!should_skip_empty_cookie_write(true, false));
-        assert!(!should_skip_empty_cookie_write(false, true));
-        assert!(!should_skip_empty_cookie_write(false, false));
-    }
-
-    #[test]
-    fn auto_dark_preload_script_normalizes_hosts_and_uses_observer() {
-        let hosts = vec![
-            " Example.COM ".to_string(),
-            "example.com".to_string(),
-            "".to_string(),
-            "news.ycombinator.com".to_string(),
-        ];
-        let js = build_auto_dark_preload_script(&hosts);
-        assert!(js.contains("window.top !== window"));
-        assert!(js.contains(r#"["example.com","news.ycombinator.com"]"#));
-        assert!(js.contains("MutationObserver"));
-        assert!(js.contains("__edgey_auto_dark__"));
-        assert!(js.contains("color-scheme: dark !important"));
-    }
-}
-
 pub fn post_json_to_webview(webview: &ICoreWebView2, json: &str) {
     unsafe {
         let h = HSTRING::from(json);
@@ -2240,6 +2562,479 @@ pub fn inject_auto_formatter(webview: &ICoreWebView2) {
     let h = HSTRING::from(FORMAT_JS);
     unsafe {
         let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+/// Returns `(profile_name, ICoreWebView2Profile7)` for a WebView2 instance.
+/// The default profile returns `""`.
+pub fn get_webview_profile7(webview: &ICoreWebView2) -> Option<(String, ICoreWebView2Profile7)> {
+    unsafe {
+        let w13 = webview.cast::<ICoreWebView2_13>().ok()?;
+        let profile = w13.Profile().ok()?;
+        let mut pw = windows_core::PWSTR::null();
+        let name = if profile.ProfileName(&mut pw).is_ok() {
+            take_pwstr(pw)
+        } else {
+            String::new()
+        };
+        let p7 = profile.cast::<ICoreWebView2Profile7>().ok()?;
+        Some((name, p7))
+    }
+}
+
+pub fn profile_add_extension(
+    profile: &ICoreWebView2Profile7,
+    owner_hwnd: HWND,
+    folder_path: &str,
+    desired_enabled: bool,
+    lookup_key: String,
+) {
+    let owner_raw = owner_hwnd.0 as isize;
+    let folder_h = HSTRING::from(folder_path);
+    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+        guard_com_callback("ProfileAddBrowserExtensionCompletedHandler", || {
+        let owner = HWND(owner_raw as *mut _);
+        if hr.is_err() {
+            enqueue_event_for(
+                owner,
+                AppEvent::ExtensionRegisteredInProfile {
+                    lookup_key,
+                    runtime_id: String::new(),
+                    ok: false,
+                    error: Some(format!("AddBrowserExtension failed: {hr:?}")),
+                },
+            );
+            return Ok(());
+        }
+        let Some(ext) = ext else {
+            enqueue_event_for(
+                owner,
+                AppEvent::ExtensionRegisteredInProfile {
+                    lookup_key,
+                    runtime_id: String::new(),
+                    ok: false,
+                    error: Some("WebView2 returned no extension handle".to_string()),
+                },
+            );
+            return Ok(());
+        };
+        let mut id_pw = windows_core::PWSTR::null();
+        let runtime_id = if unsafe { ext.Id(&mut id_pw) }.is_ok() {
+            take_pwstr(id_pw)
+        } else {
+            String::new()
+        };
+        let mut cur_enabled = windows_core::BOOL(1);
+        unsafe {
+            let _ = ext.IsEnabled(&mut cur_enabled);
+        }
+        if cur_enabled.as_bool() != desired_enabled {
+            let eh = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+            unsafe {
+                let _ = ext.Enable(desired_enabled, &eh);
+            }
+        }
+        enqueue_event_for(
+            owner,
+            AppEvent::ExtensionRegisteredInProfile {
+                lookup_key,
+                runtime_id,
+                ok: true,
+                error: None,
+            },
+        );
+        Ok(())
+            })
+    }));
+    unsafe {
+        let _ = profile.AddBrowserExtension(&folder_h, &handler);
+    }
+}
+
+fn find_extension_in_list(
+    list: &ICoreWebView2BrowserExtensionList,
+    target_id: &str,
+) -> Option<ICoreWebView2BrowserExtension> {
+    let mut count = 0u32;
+    if unsafe { list.Count(&mut count) }.is_err() {
+        return None;
+    }
+    for i in 0..count {
+        if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+            let mut pw = windows_core::PWSTR::null();
+            if unsafe { ext.Id(&mut pw) }.is_ok() && take_pwstr(pw) == target_id {
+                return Some(ext);
+            }
+        }
+    }
+    None
+}
+
+pub fn profile_set_extension_enabled(
+    profile: &ICoreWebView2Profile7,
+    runtime_id: &str,
+    enabled: bool,
+) {
+    let target = runtime_id.to_string();
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
+        if hr.is_err() {
+            return Ok(());
+        }
+        if let Some(ext) = list.and_then(|l| find_extension_in_list(&l, &target)) {
+            let eh = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+            unsafe {
+                let _ = ext.Enable(enabled, &eh);
+            }
+        }
+        Ok(())
+            })
+    }));
+    unsafe {
+        let _ = profile.GetBrowserExtensions(&handler);
+    }
+}
+
+pub fn profile_remove_extension(profile: &ICoreWebView2Profile7, runtime_id: &str) {
+    let target = runtime_id.to_string();
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
+        if hr.is_err() {
+            return Ok(());
+        }
+        if let Some(ext) = list.and_then(|l| find_extension_in_list(&l, &target)) {
+            let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(())));
+            unsafe {
+                let _ = ext.Remove(&rh);
+            }
+        }
+        Ok(())
+            })
+    }));
+    unsafe {
+        let _ = profile.GetBrowserExtensions(&handler);
+    }
+}
+
+pub fn profile_reinstall_extension(
+    profile: &ICoreWebView2Profile7,
+    owner_hwnd: HWND,
+    runtime_id: String,
+    folder_path: String,
+    desired_enabled: bool,
+    lookup_key: String,
+) {
+    let p_clone = profile.clone();
+    let owner_raw = owner_hwnd.0 as isize;
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
+        let owner = HWND(owner_raw as *mut _);
+        let matched = if hr.is_ok() {
+            list.and_then(|l| find_extension_in_list(&l, &runtime_id))
+        } else {
+            None
+        };
+        if let Some(ext) = matched {
+            let p_after = p_clone.clone();
+            let fp = folder_path.clone();
+            let lk = lookup_key.clone();
+            let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                guard_com_callback("BrowserExtensionRemoveCompletedHandler", || {
+                profile_add_extension(&p_after, owner, &fp, desired_enabled, lk.clone());
+                Ok(())
+                            })
+            }));
+            unsafe {
+                let _ = ext.Remove(&rh);
+            }
+        } else {
+            profile_add_extension(&p_clone, owner, &folder_path, desired_enabled, lookup_key);
+        }
+        Ok(())
+            })
+    }));
+    unsafe {
+        let _ = profile.GetBrowserExtensions(&handler);
+    }
+}
+
+/// Synchronizes a WebView2 profile so its installed extensions match `desired`
+/// `(lookup_key, runtime_id, folder_path, enabled)`.
+pub fn profile_sync_extensions(
+    profile: &ICoreWebView2Profile7,
+    owner_hwnd: HWND,
+    desired: Vec<(String, String, String, bool)>,
+) {
+    let p_clone = profile.clone();
+    let owner_raw = owner_hwnd.0 as isize;
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let owner = HWND(owner_raw as *mut _);
+        let mut installed: std::collections::HashMap<String, (ICoreWebView2BrowserExtension, bool)> =
+            std::collections::HashMap::new();
+        if let Some(list) = list {
+            let mut count = 0u32;
+            if unsafe { list.Count(&mut count) }.is_ok() {
+                for i in 0..count {
+                    if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
+                        let mut pw = windows_core::PWSTR::null();
+                        let id = if unsafe { ext.Id(&mut pw) }.is_ok() {
+                            take_pwstr(pw)
+                        } else {
+                            continue;
+                        };
+                        let mut en = windows_core::BOOL(1);
+                        unsafe {
+                            let _ = ext.IsEnabled(&mut en);
+                        }
+                        installed.insert(id, (ext, en.as_bool()));
+                    }
+                }
+            }
+        }
+
+        let desired_ids: std::collections::HashSet<&str> =
+            desired.iter().map(|d| d.1.as_str()).collect();
+        for (inst_id, (ext, _)) in &installed {
+            if !desired_ids.contains(inst_id.as_str()) {
+                let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(())));
+                unsafe {
+                    let _ = ext.Remove(&rh);
+                }
+            }
+        }
+
+        for (lookup_key, runtime_id, folder_path, want_enabled) in desired {
+            if let Some((ext, cur_enabled)) = installed.get(&runtime_id) {
+                if *cur_enabled != want_enabled {
+                    let eh = BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())));
+                    unsafe {
+                        let _ = ext.Enable(want_enabled, &eh);
+                    }
+                }
+            } else {
+                profile_add_extension(
+                    &p_clone,
+                    owner,
+                    &folder_path,
+                    want_enabled,
+                    lookup_key,
+                );
+            }
+        }
+        Ok(())
+            })
+    }));
+    unsafe {
+        let _ = profile.GetBrowserExtensions(&handler);
+    }
+}
+
+const EXT_POPUP_RESIZE_JS: &str = r#"(function(){
+  if (window.__edgeyExtResizeInstalled) return;
+  window.__edgeyExtResizeInstalled = true;
+  let lastW = 0, lastH = 0, timer = 0;
+  function sendSize() {
+    timer = 0;
+    const de = document.documentElement;
+    const b = document.body;
+    const w = Math.ceil(Math.max(de ? de.scrollWidth : 0, b ? b.scrollWidth : 0, b ? b.getBoundingClientRect().width : 0));
+    const h = Math.ceil(Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0, b ? b.getBoundingClientRect().height : 0));
+    if (w > 20 && h > 20 && (Math.abs(w - lastW) > 1 || Math.abs(h - lastH) > 1)) {
+      lastW = w; lastH = h;
+      try {
+        window.chrome.webview.postMessage(JSON.stringify({ type: 'ext_popup_resize', width: w, height: h }));
+      } catch (_) {}
+    }
+  }
+  function schedule() {
+    if (!timer) timer = setTimeout(sendSize, 40);
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(schedule);
+    if (document.documentElement) ro.observe(document.documentElement);
+    if (document.body) ro.observe(document.body);
+  }
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+  }
+  window.addEventListener('load', schedule);
+  schedule();
+  setTimeout(sendSize, 180);
+})();"#;
+
+pub fn create_extension_popup_webview(
+    env: &ICoreWebView2Environment,
+    popup_hwnd: HWND,
+    owner_hwnd: HWND,
+    profile_name: Option<String>,
+    url: String,
+) {
+    let owner_raw = owner_hwnd.0 as isize;
+    let popup_raw = popup_hwnd.0 as isize;
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+        guard_com_callback("CreateCoreWebView2ControllerCompletedHandler", || {
+            let owner = HWND(owner_raw as *mut _);
+            let popup = HWND(popup_raw as *mut _);
+            let _scope = enter_window_scope(owner);
+            if let Err(err) = result {
+                log_webview_error(&format!(
+                    "Extension popup async controller failed: {err:?} (0x{:08X})",
+                    err.code().0 as u32
+                ));
+                return Ok(());
+            }
+            let Some(controller) = controller else {
+                return Ok(());
+            };
+            let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+                return Ok(());
+            };
+            set_controller_bg_color(&controller, 0x14, 0x17, 0x1e);
+            unsafe {
+                let mut rc = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(popup, &mut rc);
+                let _ = controller.SetBounds(rc);
+                let _ = controller.SetIsVisible(true);
+            }
+
+            let mut tok = 0i64;
+            let nav_done = NavigationCompletedEventHandler::create(Box::new(|sender, _| {
+                guard_com_callback("NavigationCompletedEventHandler", || {
+                if let Some(wv) = sender {
+                    let js = HSTRING::from(EXT_POPUP_RESIZE_JS);
+                    unsafe {
+                        let _ = wv.ExecuteScript(&js, None);
+                    }
+                }
+                Ok(())
+                            })
+            }));
+            unsafe {
+                let _ = webview.add_NavigationCompleted(&nav_done, &mut tok);
+            }
+
+            let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("WebMessageReceivedEventHandler", || {
+                let Some(args) = args else { return Ok(()) };
+                let mut pw = windows_core::PWSTR::null();
+                if unsafe { args.TryGetWebMessageAsString(&mut pw) }.is_err() {
+                    return Ok(());
+                }
+                let raw = take_pwstr(pw);
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("ext_popup_resize") {
+                        let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                        let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                        if w.is_finite() && h.is_finite() && w > 20.0 && h > 20.0 {
+                            enqueue_event_for(
+                                owner,
+                                AppEvent::ExtensionPopupResize { width: w, height: h },
+                            );
+                        }
+                    }
+                }
+                Ok(())
+                            })
+            }));
+            unsafe {
+                let _ = webview.add_WebMessageReceived(&msg_handler, &mut tok);
+            }
+
+            let nw_handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("NewWindowRequestedEventHandler", || {
+                let Some(args) = args else { return Ok(()) };
+                unsafe {
+                    let _ = args.SetHandled(true);
+                }
+                let mut pw = windows_core::PWSTR::null();
+                if unsafe { args.Uri(&mut pw) }.is_ok() {
+                    let uri = take_pwstr(pw);
+                    if !uri.is_empty() {
+                        enqueue_event_for(
+                            owner,
+                            AppEvent::NewTab {
+                                url: uri,
+                                activate: true,
+                            },
+                        );
+                        enqueue_event_for(owner, AppEvent::HideExtensionPopup);
+                    }
+                }
+                Ok(())
+                            })
+            }));
+            unsafe {
+                let _ = webview.add_NewWindowRequested(&nw_handler, &mut tok);
+            }
+
+            let key_handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("AcceleratorKeyPressedEventHandler", || {
+                let Some(args) = args else { return Ok(()) };
+                let mut vk = 0u32;
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                unsafe {
+                    let _ = args.VirtualKey(&mut vk);
+                    let _ = args.KeyEventKind(&mut kind);
+                }
+                if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                    && vk == VK_ESCAPE.0 as u32
+                {
+                    unsafe {
+                        let _ = args.SetHandled(true);
+                    }
+                    enqueue_event_for(owner, AppEvent::HideExtensionPopup);
+                }
+                Ok(())
+                            })
+            }));
+            unsafe {
+                let _ = controller.add_AcceleratorKeyPressed(&key_handler, &mut tok);
+            }
+
+            let url_h = HSTRING::from(&url);
+            unsafe {
+                let _ = webview.Navigate(&url_h);
+            }
+            enqueue_event_for(
+                owner,
+                AppEvent::ExtensionPopupReady {
+                    controller,
+                    webview,
+                },
+            );
+            Ok(())
+                })
+    },
+    ));
+
+    unsafe {
+        if let Some(ref pname) = profile_name {
+            if !pname.trim().is_empty() {
+                if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
+                    if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
+                        let h = HSTRING::from(pname.trim());
+                        let _ = opts.SetProfileName(&h);
+                        let _ = env10.CreateCoreWebView2ControllerWithOptions(
+                            popup_hwnd, &opts, &handler,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        let sync_res = env.CreateCoreWebView2Controller(popup_hwnd, &handler);
+        if let Err(err) = sync_res {
+            log_webview_error(&format!(
+                "Extension popup sync controller failed: {err:?} (0x{:08X})",
+                err.code().0 as u32
+            ));
+        }
     }
 }
 
@@ -2325,5 +3120,1409 @@ fn map_resource_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str 
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER => "other",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trip() {
+        let raw = b"Edgey PNG screenshot test bytes! \x00\x01\xff";
+        let enc = encode_base64(raw);
+        assert_eq!(decode_base64(&enc).as_deref(), Some(raw.as_slice()));
+        assert!(decode_base64("abc").is_none());
+    }
+
+    #[test]
+    fn guard_com_callback_catches_panic_and_preserves_ok() {
+        assert!(guard_com_callback("test_ok", || Ok(())).is_ok());
+        assert!(guard_com_callback("test_panic", || {
+            panic!("simulated COM callback panic");
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn altgr_does_not_trigger_ctrl_alt_shortcuts() {
+        assert!(should_ignore_altgr(true, true, false));
+        assert!(!should_ignore_altgr(true, false, true));
+        assert!(!should_ignore_altgr(false, true, false));
+    }
+
+    #[test]
+    fn normalizes_insecure_none_samesite_to_lax() {
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, false),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
+        );
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0, true),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE.0
+        );
+        assert_eq!(
+            normalize_cookie_same_site(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0, false),
+            COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX.0
+        );
+        assert_eq!(normalize_cookie_same_site(2, false), 2);
+    }
+
+    #[test]
+    fn write_session_cookies_skips_empty_overwrite() {
+        assert!(should_skip_empty_cookie_write(true, true));
+        assert!(!should_skip_empty_cookie_write(true, false));
+        assert!(!should_skip_empty_cookie_write(false, true));
+        assert!(!should_skip_empty_cookie_write(false, false));
+    }
+
+    #[test]
+    fn select_recovery_udf_transitions_cleanly() {
+        let base = std::path::Path::new("C:\\tmp\\edgey");
+        let counter = AtomicU8::new(0);
+        // When another Edgey process holds the profile, immediately switch to side-by-side;
+        // if that fails too, fall back once to profile_sidebyside_<pid>, then stop.
+        let (d, delay) = select_recovery_udf(base, true, false, &counter, 4242);
+        assert_eq!(d, Some(base.join("profile_sidebyside")));
+        assert_eq!(delay, 0);
+        assert_eq!(
+            select_recovery_udf(base, true, true, &counter, 4242),
+            (Some(base.join("profile_sidebyside_4242")), 0)
+        );
+        assert_eq!(select_recovery_udf(base, true, true, &counter, 4242), (None, 0));
+
+        // Otherwise retry primary UDF twice with 750ms backoff, then side-by-side_<pid>, then stop
+        let c2 = AtomicU8::new(0);
+        assert_eq!(
+            select_recovery_udf(base, false, false, &c2, 4242),
+            (Some(base.join("profile")), 750)
+        );
+        assert_eq!(
+            select_recovery_udf(base, false, false, &c2, 4242),
+            (Some(base.join("profile")), 750)
+        );
+        assert_eq!(
+            select_recovery_udf(base, false, false, &c2, 4242),
+            (Some(base.join("profile_sidebyside_4242")), 0)
+        );
+        assert_eq!(select_recovery_udf(base, false, false, &c2, 4242), (None, 0));
+    }
+
+    #[test]
+    fn auto_dark_preload_script_normalizes_hosts_and_uses_observer() {
+        let hosts = vec![
+            " Example.COM ".to_string(),
+            "example.com".to_string(),
+            "".to_string(),
+            "news.ycombinator.com".to_string(),
+        ];
+        let js = build_auto_dark_preload_script(&hosts);
+        assert!(js.contains("window.top !== window"));
+        assert!(js.contains(r#"["example.com","news.ycombinator.com"]"#));
+        assert!(js.contains("MutationObserver"));
+        assert!(js.contains("__edgey_auto_dark__"));
+        assert!(js.contains("color-scheme: dark !important"));
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_extensions_page() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(done: &dyn Fn() -> bool, timeout: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while !done() && start.elapsed() < timeout {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn create_env_sync(dir: &Path, args: &str, enable_ext: bool) -> Result<ICoreWebView2Environment, String> {
+            let user_data_h = HSTRING::from(dir.to_string_lossy().as_ref());
+            let options = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                if !args.is_empty() {
+                    options.set_additional_browser_arguments(args.to_string());
+                }
+                options.set_are_browser_extensions_enabled(enable_ext);
+            }
+            let out: Rc<RefCell<Option<Result<ICoreWebView2Environment, String>>>> =
+                Rc::new(RefCell::new(None));
+            let out_cb = out.clone();
+            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |res, env| {
+                    *out_cb.borrow_mut() = Some(match (res, env) {
+                        (Ok(()), Some(e)) => Ok(e),
+                        (Err(e), _) => Err(format!("async err: {e:?}")),
+                        (Ok(()), None) => Err("async ok but env=None".to_string()),
+                    });
+                    Ok(())
+                },
+            ));
+            let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(options);
+            let sync = unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_h,
+                    &opts_iface,
+                    &handler,
+                )
+            };
+            if let Err(e) = sync {
+                return Err(format!("sync err: {e:?}"));
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let res = out
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("timed out waiting for env".to_string()));
+            res
+        }
+
+        extern "system" fn diag_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyDiagHiddenClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(diag_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("diag"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!("edgey_wv2_diag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let env_ext = create_env_sync(&temp_dir, args, true);
+        println!("[diag] env(enable_ext=true, args): {:?}", env_ext.as_ref().map(|_| "OK"));
+        let env = match env_ext {
+            Ok(e) => e,
+            Err(err) => {
+                println!("[diag] retrying enable_ext=false after: {err}");
+                create_env_sync(&temp_dir, args, false).expect("env(enable_ext=false) failed")
+            }
+        };
+
+        let ctrl_out: Rc<RefCell<Option<Result<ICoreWebView2Controller, String>>>> =
+            Rc::new(RefCell::new(None));
+        let ctrl_cb = ctrl_out.clone();
+        let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |res, ctrl| {
+            *ctrl_cb.borrow_mut() = Some(match (res, ctrl) {
+                (Ok(()), Some(c)) => Ok(c),
+                (Err(e), _) => Err(format!("ctrl err: {e:?}")),
+                (Ok(()), None) => Err("ctrl ok but None".to_string()),
+            });
+            Ok(())
+        }));
+        unsafe {
+            env.CreateCoreWebView2Controller(hwnd, &ch).unwrap();
+        }
+        pump_until(&|| ctrl_out.borrow().is_some(), Duration::from_secs(12));
+        let ctrl = ctrl_out.borrow_mut().take().unwrap().expect("create controller failed");
+        let wv = unsafe { ctrl.CoreWebView2().unwrap() };
+        unsafe {
+            let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: 800, bottom: 600 });
+            let _ = ctrl.SetIsVisible(true);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(GESTURE_JS), None);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(POPUP_SHIELD_JS), None);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(AUTOFILL_JS), None);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(VIDEO_RESUME_JS), None);
+        }
+
+        let nav_done: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let nav_cb = nav_done.clone();
+        let mut tok = 0i64;
+        let nh = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let mut ok = windows_core::BOOL(0);
+            let mut status = Default::default();
+            if let Some(a) = args {
+                unsafe {
+                    let _ = a.IsSuccess(&mut ok);
+                    let _ = a.WebErrorStatus(&mut status);
+                }
+            }
+            *nav_cb.borrow_mut() = Some(format!("ok={} status={status:?}", ok.as_bool()));
+            Ok(())
+        }));
+        unsafe {
+            wv.add_NavigationCompleted(&nh, &mut tok).unwrap();
+        }
+
+        let msgs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let msgs_cb = msgs.clone();
+        let mh = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let mut pw = windows_core::PWSTR::null();
+                if unsafe { a.TryGetWebMessageAsString(&mut pw) }.is_ok() {
+                    msgs_cb.borrow_mut().push(take_pwstr(pw));
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            wv.add_WebMessageReceived(&mh, &mut tok).unwrap();
+        }
+
+        let p7 = get_webview_profile7(&wv);
+        println!("[diag] profile7: {:?}", p7.as_ref().map(|(n, _)| n));
+
+        navigate_tab(&wv, EXTENSIONS_URL);
+        pump_until(&|| nav_done.borrow().is_some(), Duration::from_secs(10));
+        println!("[diag] NavigationCompleted: {:?}", *nav_done.borrow());
+        println!("[diag] web messages: {:?}", *msgs.borrow());
+
+        let script_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let sc_cb = script_out.clone();
+        let eh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            *sc_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+            Ok(())
+        }));
+        let probe = HSTRING::from("JSON.stringify({title: document.title, h1: document.querySelector('h1')?.textContent, emptyVis: document.getElementById('empty') ? getComputedStyle(document.getElementById('empty')).display : 'MISSING', bodyLen: document.body?.innerHTML?.length, url: location.href})");
+        unsafe {
+            let _ = wv.ExecuteScript(&probe, &eh);
+        }
+        pump_until(&|| script_out.borrow().is_some(), Duration::from_secs(5));
+        println!("[diag] DOM probe: {:?}", *script_out.borrow());
+
+        // Also test the exact real-world conflict: enable_ext=false opened FIRST, then enable_ext=true on same dir
+        unsafe {
+            let _ = ctrl.Close();
+        }
+        let temp_dir2 = std::env::temp_dir().join(format!("edgey_wv2_diag2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir2);
+        let _ = std::fs::create_dir_all(&temp_dir2);
+        let first_no_ext = create_env_sync(&temp_dir2, args, false).expect("first no-ext env failed");
+        let second_with_ext = create_env_sync(&temp_dir2, args, true);
+        println!("[diag] conflict env(enable_ext=true while false open): {:?}", second_with_ext.as_ref().map(|_| "OK"));
+        drop(second_with_ext);
+        drop(first_no_ext);
+        let _ = std::fs::remove_dir_all(&temp_dir2);
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_child_no_ext_holder() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(done: &dyn Fn() -> bool, timeout: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while !done() && start.elapsed() < timeout {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        extern "system" fn child_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let udf = std::env::var("EDGEY_DIAG_UDF").expect("EDGEY_DIAG_UDF missing");
+        let ready_file = std::env::var("EDGEY_DIAG_READY_FILE").expect("EDGEY_DIAG_READY_FILE missing");
+        let stop_file = std::env::var("EDGEY_DIAG_STOP_FILE").expect("EDGEY_DIAG_STOP_FILE missing");
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyDiagChildHolderClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(child_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("diag-child"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            options.set_additional_browser_arguments(args.to_string());
+            options.set_are_browser_extensions_enabled(false);
+        }
+        let user_data_h = HSTRING::from(udf.as_str());
+        let env_out: Rc<RefCell<Option<Result<ICoreWebView2Environment, String>>>> =
+            Rc::new(RefCell::new(None));
+        let env_cb = env_out.clone();
+        let eh = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |res, env| {
+            *env_cb.borrow_mut() = Some(match (res, env) {
+                (Ok(()), Some(e)) => Ok(e),
+                (Err(e), _) => Err(format!("async env err: {e:?}")),
+                (Ok(()), None) => Err("env=None".to_string()),
+            });
+            Ok(())
+        }));
+        let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(options);
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &user_data_h, &opts_iface, &eh)
+                .expect("child sync env err");
+        }
+        pump_until(&|| env_out.borrow().is_some(), Duration::from_secs(12));
+        let env = env_out.borrow_mut().take().unwrap().expect("child async env err");
+
+        let ctrl_out: Rc<RefCell<Option<Result<ICoreWebView2Controller, String>>>> =
+            Rc::new(RefCell::new(None));
+        let ctrl_cb = ctrl_out.clone();
+        let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |res, ctrl| {
+            *ctrl_cb.borrow_mut() = Some(match (res, ctrl) {
+                (Ok(()), Some(c)) => Ok(c),
+                (Err(e), _) => Err(format!("async ctrl err: {e:?}")),
+                (Ok(()), None) => Err("ctrl=None".to_string()),
+            });
+            Ok(())
+        }));
+        unsafe {
+            env.CreateCoreWebView2Controller(hwnd, &ch).expect("child sync ctrl err");
+        }
+        pump_until(&|| ctrl_out.borrow().is_some(), Duration::from_secs(12));
+        let ctrl = ctrl_out.borrow_mut().take().unwrap().expect("child async ctrl err");
+        let wv = unsafe { ctrl.CoreWebView2().unwrap() };
+        unsafe {
+            let _ = wv.Navigate(&HSTRING::from("about:blank"));
+        }
+
+        std::fs::write(&ready_file, "READY").unwrap();
+        let stop_path = std::path::PathBuf::from(&stop_file);
+        pump_until(&|| stop_path.exists(), Duration::from_secs(25));
+
+        unsafe {
+            let _ = ctrl.Close();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_cross_process_ext_conflict() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(done: &dyn Fn() -> bool, timeout: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while !done() && start.elapsed() < timeout {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn create_env_detailed(
+            dir: &Path,
+            args: &str,
+            enable_ext: bool,
+        ) -> Result<ICoreWebView2Environment, String> {
+            let user_data_h = HSTRING::from(dir.to_string_lossy().as_ref());
+            let options = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                if !args.is_empty() {
+                    options.set_additional_browser_arguments(args.to_string());
+                }
+                options.set_are_browser_extensions_enabled(enable_ext);
+            }
+            let out: Rc<RefCell<Option<Result<ICoreWebView2Environment, String>>>> =
+                Rc::new(RefCell::new(None));
+            let out_cb = out.clone();
+            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |res, env| {
+                    *out_cb.borrow_mut() = Some(match (res, env) {
+                        (Ok(()), Some(e)) => Ok(e),
+                        (Err(e), _) => Err(format!("async err: {e:?} (code=0x{:08X})", e.code().0 as u32)),
+                        (Ok(()), None) => Err("async ok but env=None".to_string()),
+                    });
+                    Ok(())
+                },
+            ));
+            let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(options);
+            let sync = unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_h,
+                    &opts_iface,
+                    &handler,
+                )
+            };
+            if let Err(e) = sync {
+                return Err(format!("sync err: {e:?} (code=0x{:08X})", e.code().0 as u32));
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let res = out
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("timed out waiting for env".to_string()));
+            res
+        }
+
+        fn create_ctrl_detailed(
+            env: &ICoreWebView2Environment,
+            hwnd: HWND,
+        ) -> Result<ICoreWebView2Controller, String> {
+            let out: Rc<RefCell<Option<Result<ICoreWebView2Controller, String>>>> =
+                Rc::new(RefCell::new(None));
+            let out_cb = out.clone();
+            let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |res, ctrl| {
+                *out_cb.borrow_mut() = Some(match (res, ctrl) {
+                    (Ok(()), Some(c)) => Ok(c),
+                    (Err(e), _) => Err(format!("async err: {e:?} (code=0x{:08X})", e.code().0 as u32)),
+                    (Ok(()), None) => Err("async ok but ctrl=None".to_string()),
+                });
+                Ok(())
+            }));
+            let sync = unsafe { env.CreateCoreWebView2Controller(hwnd, &ch) };
+            if let Err(e) = sync {
+                return Err(format!("sync err: {e:?} (code=0x{:08X})", e.code().0 as u32));
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let res = out
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("timed out waiting for ctrl".to_string()));
+            res
+        }
+
+        fn probe_ext_page(ctrl: &ICoreWebView2Controller, label: &str) {
+            let wv = unsafe { ctrl.CoreWebView2().unwrap() };
+            unsafe {
+                let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: 800, bottom: 600 });
+                let _ = ctrl.SetIsVisible(true);
+            }
+            let nav_done: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let nav_cb = nav_done.clone();
+            let mut tok = 0i64;
+            let nh = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let mut ok = windows_core::BOOL(0);
+                let mut status = Default::default();
+                if let Some(a) = args {
+                    unsafe {
+                        let _ = a.IsSuccess(&mut ok);
+                        let _ = a.WebErrorStatus(&mut status);
+                    }
+                }
+                *nav_cb.borrow_mut() = Some(format!("ok={} status={status:?}", ok.as_bool()));
+                Ok(())
+            }));
+            unsafe {
+                wv.add_NavigationCompleted(&nh, &mut tok).unwrap();
+            }
+            navigate_tab(&wv, EXTENSIONS_URL);
+            pump_until(&|| nav_done.borrow().is_some(), Duration::from_secs(10));
+            println!("[xproc] {label} nav: {:?}", *nav_done.borrow());
+
+            let script_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let sc_cb = script_out.clone();
+            let eh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                *sc_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+                Ok(())
+            }));
+            let probe = HSTRING::from("JSON.stringify({title: document.title, h1: document.querySelector('h1')?.textContent, bodyLen: document.body?.innerHTML?.length})");
+            unsafe {
+                let _ = wv.ExecuteScript(&probe, &eh);
+            }
+            pump_until(&|| script_out.borrow().is_some(), Duration::from_secs(5));
+            println!("[xproc] {label} DOM: {:?}", *script_out.borrow());
+        }
+
+        extern "system" fn parent_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let base = std::env::temp_dir().join(format!("edgey_xproc_diag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let udf = base.join("udf");
+        std::fs::create_dir_all(&udf).unwrap();
+        let ready_file = base.join("ready");
+        let stop_file = base.join("stop");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "webview::tests::diagnose_child_no_ext_holder",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("EDGEY_DIAG_UDF", &udf)
+            .env("EDGEY_DIAG_READY_FILE", &ready_file)
+            .env("EDGEY_DIAG_STOP_FILE", &stop_file)
+            .spawn()
+            .expect("failed to spawn child holder");
+
+        let start = Instant::now();
+        while !ready_file.exists() && start.elapsed() < Duration::from_secs(15) {
+            if let Ok(Some(st)) = child.try_wait() {
+                panic!("child exited early: {st:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ready_file.exists(), "child holder did not become ready");
+        println!("[xproc] Process A (enable_extensions=false) is holding UDF: {}", udf.display());
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyDiagXProcParentClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(parent_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("diag-xproc-parent"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+
+        // 1) Process B attempts enable_extensions=true while Process A holds UDF with false
+        let env_true = create_env_detailed(&udf, args, true);
+        println!("[xproc] Process B env(enable_ext=true): {:?}", env_true.as_ref().map(|_| "OK"));
+        if let Ok(ref e) = env_true {
+            let ctrl_true = create_ctrl_detailed(e, hwnd);
+            println!("[xproc] Process B ctrl(enable_ext=true): {:?}", ctrl_true.as_ref().map(|_| "OK"));
+            if let Ok(ref c) = ctrl_true {
+                probe_ext_page(c, "ext=true(while A running)");
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+        }
+        drop(env_true);
+
+        // 2) Process B fallback: enable_extensions=false while Process A is still alive
+        let env_false = create_env_detailed(&udf, args, false);
+        println!("[xproc] Process B fallback env(enable_ext=false): {:?}", env_false.as_ref().map(|_| "OK"));
+        if let Ok(ref e) = env_false {
+            let ctrl_false = create_ctrl_detailed(e, hwnd);
+            println!("[xproc] Process B fallback ctrl(enable_ext=false): {:?}", ctrl_false.as_ref().map(|_| "OK"));
+            if let Ok(ref c) = ctrl_false {
+                probe_ext_page(c, "ext=false(while A running)");
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+        }
+        drop(env_false);
+
+        // 2b) Process B side-by-side on separate udf_alt with enable_extensions=true while Process A still holds udf
+        let udf_alt = base.join("udf_alt");
+        std::fs::create_dir_all(&udf_alt).unwrap();
+        let env_alt = create_env_detailed(&udf_alt, args, true);
+        println!("[xproc] Process B udf_alt env(enable_ext=true): {:?}", env_alt.as_ref().map(|_| "OK"));
+        let mut alt_ok = false;
+        if let Ok(ref e) = env_alt {
+            let ctrl_alt = create_ctrl_detailed(e, hwnd);
+            println!("[xproc] Process B udf_alt ctrl(enable_ext=true): {:?}", ctrl_alt.as_ref().map(|_| "OK"));
+            if let Ok(ref c) = ctrl_alt {
+                let wv = unsafe { c.CoreWebView2().unwrap() };
+                let p7 = get_webview_profile7(&wv);
+                println!("[xproc] Process B udf_alt profile7: {:?}", p7.as_ref().map(|(n, _)| n));
+                probe_ext_page(c, "udf_alt ext=true(while A running)");
+                alt_ok = p7.is_some();
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+        }
+        drop(env_alt);
+
+        // 3) Signal Process A to exit and wait
+        std::fs::write(&stop_file, "STOP").unwrap();
+        let status = child.wait().expect("failed to wait child");
+        println!("[xproc] Process A exited: {status:?}");
+        std::thread::sleep(Duration::from_millis(100));
+
+        // 4) Relaunch immediately with enable_extensions=true on the same UDF
+        let env_after = create_env_detailed(&udf, args, true);
+        println!("[xproc] After A exit env(enable_ext=true): {:?}", env_after.as_ref().map(|_| "OK"));
+        if let Ok(ref e) = env_after {
+            let ctrl_after = create_ctrl_detailed(e, hwnd);
+            println!("[xproc] After A exit ctrl(enable_ext=true): {:?}", ctrl_after.as_ref().map(|_| "OK"));
+            if let Ok(ref c) = ctrl_after {
+                probe_ext_page(c, "ext=true(after A exit)");
+                unsafe {
+                    let _ = c.Close();
+                }
+            }
+        }
+        drop(env_after);
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(alt_ok, "udf_alt side-by-side failed while Process A held udf");
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_multiwindow_multitab_spare() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, ShowWindow, SW_SHOW,
+            WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(done: &dyn Fn() -> bool, timeout: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while !done() && start.elapsed() < timeout {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn create_env_sync(dir: &Path, args: &str, enable_ext: bool) -> Result<ICoreWebView2Environment, String> {
+            let user_data_h = HSTRING::from(dir.to_string_lossy().as_ref());
+            let options = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                if !args.is_empty() {
+                    options.set_additional_browser_arguments(args.to_string());
+                }
+                options.set_are_browser_extensions_enabled(enable_ext);
+            }
+            let out: Rc<RefCell<Option<Result<ICoreWebView2Environment, String>>>> =
+                Rc::new(RefCell::new(None));
+            let out_cb = out.clone();
+            let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |res, env| {
+                    *out_cb.borrow_mut() = Some(match (res, env) {
+                        (Ok(()), Some(e)) => Ok(e),
+                        (Err(e), _) => Err(format!("async err: {e:?}")),
+                        (Ok(()), None) => Err("env=None".to_string()),
+                    });
+                    Ok(())
+                },
+            ));
+            let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(options);
+            let sync = unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &user_data_h, &opts_iface, &handler)
+            };
+            if let Err(e) = sync {
+                return Err(format!("sync err: {e:?}"));
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let res = out
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("timed out waiting for env".to_string()));
+            res
+        }
+
+        fn create_ctrl_raw(env: &ICoreWebView2Environment, hwnd: HWND) -> Result<(ICoreWebView2Controller, ICoreWebView2), String> {
+            let out: Rc<RefCell<Option<Result<ICoreWebView2Controller, String>>>> =
+                Rc::new(RefCell::new(None));
+            let out_cb = out.clone();
+            let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |res, ctrl| {
+                *out_cb.borrow_mut() = Some(match (res, ctrl) {
+                    (Ok(()), Some(c)) => Ok(c),
+                    (Err(e), _) => Err(format!("ctrl err: {e:?}")),
+                    (Ok(()), None) => Err("ctrl=None".to_string()),
+                });
+                Ok(())
+            }));
+            unsafe {
+                env.CreateCoreWebView2Controller(hwnd, &ch).map_err(|e| format!("sync ctrl err: {e:?}"))?;
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let c = out.borrow_mut().take().unwrap_or_else(|| Err("ctrl timeout".to_string()))?;
+            let wv = unsafe { c.CoreWebView2().map_err(|e| format!("CoreWebView2 err: {e:?}"))? };
+            Ok((c, wv))
+        }
+
+        fn wait_nav_and_probe(wv: &ICoreWebView2, label: &str) -> (Option<String>, Option<String>) {
+            let nav_done: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let nav_cb = nav_done.clone();
+            let mut tok = 0i64;
+            let nh = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let mut ok = windows_core::BOOL(0);
+                let mut status = Default::default();
+                if let Some(a) = args {
+                    unsafe {
+                        let _ = a.IsSuccess(&mut ok);
+                        let _ = a.WebErrorStatus(&mut status);
+                    }
+                }
+                *nav_cb.borrow_mut() = Some(format!("ok={} status={status:?}", ok.as_bool()));
+                Ok(())
+            }));
+            unsafe {
+                wv.add_NavigationCompleted(&nh, &mut tok).unwrap();
+            }
+            pump_until(&|| nav_done.borrow().is_some(), Duration::from_secs(12));
+            let nav_res = nav_done.borrow().clone();
+            unsafe {
+                let _ = wv.remove_NavigationCompleted(tok);
+            }
+
+            let script_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let sc_cb = script_out.clone();
+            let eh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                *sc_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+                Ok(())
+            }));
+            let probe = HSTRING::from("JSON.stringify({title: document.title, h1: document.querySelector('h1')?.textContent, emptyVis: document.getElementById('empty') ? getComputedStyle(document.getElementById('empty')).display : 'MISSING', bodyLen: document.body?.innerHTML?.length, url: location.href})");
+            unsafe {
+                let _ = wv.ExecuteScript(&probe, &eh);
+            }
+            pump_until(&|| script_out.borrow().is_some(), Duration::from_secs(5));
+            let dom = script_out.borrow().clone();
+            println!("[mw] {label}: nav={nav_res:?} dom={dom:?}");
+            (nav_res, dom)
+        }
+
+        fn ctrl_vis_bounds(ctrl: &ICoreWebView2Controller) -> String {
+            let mut vis = windows_core::BOOL(0);
+            let mut b = RECT::default();
+            unsafe {
+                let _ = ctrl.IsVisible(&mut vis);
+                let _ = ctrl.Bounds(&mut b);
+            }
+            format!("vis={} bounds=({},{},{},{})", vis.as_bool(), b.left, b.top, b.right, b.bottom)
+        }
+
+        extern "system" fn mw_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let base = std::env::temp_dir().join(format!("edgey_mw_diag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let udf = base.join("udf");
+        let filters_tmp = base.join("filters");
+        std::fs::create_dir_all(&udf).unwrap();
+        std::fs::create_dir_all(&filters_tmp).unwrap();
+
+        // Read-only copy of real adblock .txt filter lists if present
+        let mut copied_filters = 0usize;
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let src_filters = Path::new(&local_app).join("Edgey").join("filters");
+            if let Ok(entries) = std::fs::read_dir(&src_filters) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("txt") {
+                        if let Some(name) = p.file_name() {
+                            if std::fs::copy(&p, filters_tmp.join(name)).is_ok() {
+                                copied_filters += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("[mw] copied {copied_filters} filter .txt files into temp dir");
+        let adblock = if copied_filters > 0 {
+            AdblockService::new_async(Some(&filters_tmp), &[], false)
+        } else {
+            AdblockService::new_async(None, &[], false)
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyDiagMWClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(mw_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let make_win = |title| unsafe {
+            let h = CreateWindowExW(
+                Default::default(),
+                cls,
+                title,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -2000,
+                -2000,
+                1280,
+                820,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOW);
+            let ov = crate::overlay::create_overlay_window(h).unwrap();
+            let ep = crate::overlay::create_ext_popup_window(h).unwrap();
+            (h, ov, ep)
+        };
+
+        // Simulate upgrading from v1.2.1: open & close an enable_ext=false env first
+        let (w_init, ov_init, ep_init) = make_win(w!("mw-init"));
+        {
+            let e0 = create_env_sync(&udf, args, false).expect("init ext=false env failed");
+            let (c0, _wv0) = create_ctrl_raw(&e0, w_init).expect("init ext=false ctrl failed");
+            unsafe {
+                let _ = c0.Close();
+            }
+            drop(e0);
+        }
+        unsafe {
+            let _ = DestroyWindow(ep_init);
+            let _ = DestroyWindow(ov_init);
+            let _ = DestroyWindow(w_init);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        println!("[mw] simulated v1.2.1 ext=false profile init & close complete");
+
+        let (w1, ov1, ep1) = make_win(w!("mw-win1"));
+        let (w2, ov2, ep2) = make_win(w!("mw-win2"));
+
+        let env = create_env_sync(&udf, args, true).expect("mw ext=true env failed");
+        println!("[mw] env(enable_ext=true) OK");
+
+        let content_rc = RECT { left: 0, top: 72, right: 1280, bottom: 820 };
+
+        // Tab 1 on Window 1
+        let (c1, wv1) = create_ctrl_raw(&env, w1).expect("tab1 ctrl failed");
+        attach_webview_handlers(
+            &env,
+            &c1,
+            &wv1,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicIsize::new(w1.0 as isize)),
+            Arc::new(std::sync::RwLock::new((String::new(), String::new()))),
+            adblock.clone(),
+            false,
+        );
+        println!("[mw] tab1 profile7: {:?}", get_webview_profile7(&wv1).map(|(n, _)| n));
+        set_controller_bounds(&c1, content_rc);
+        set_controller_visible(&c1, true);
+        navigate_tab(&wv1, "https://example.com");
+        let (n1, _) = wait_nav_and_probe(&wv1, "tab1(w1,example.com)");
+        println!("[mw] tab1 state: {}", ctrl_vis_bounds(&c1));
+
+        // Tab 2 on Window 2
+        let (c2, wv2) = create_ctrl_raw(&env, w2).expect("tab2 ctrl failed");
+        attach_webview_handlers(
+            &env,
+            &c2,
+            &wv2,
+            Arc::new(AtomicU64::new(2)),
+            Arc::new(AtomicIsize::new(w2.0 as isize)),
+            Arc::new(std::sync::RwLock::new((String::new(), String::new()))),
+            adblock.clone(),
+            false,
+        );
+        set_controller_bounds(&c2, content_rc);
+        set_controller_visible(&c2, true);
+        navigate_tab(&wv2, "https://example.org");
+        let (n2, _) = wait_nav_and_probe(&wv2, "tab2(w2,example.org)");
+        println!("[mw] tab2 state: {}", ctrl_vis_bounds(&c2));
+
+        // Helper to create & claim a spare manually without needing full AppState window registration
+        let make_spare = |host: HWND| -> SpareWebView {
+            let (sc, swv) = create_ctrl_raw(&env, host).expect("spare ctrl failed");
+            let tid = Arc::new(AtomicU64::new(0));
+            let own = Arc::new(AtomicIsize::new(host.0 as isize));
+            let cs = Arc::new(std::sync::RwLock::new((String::new(), String::new())));
+            attach_webview_handlers(&env, &sc, &swv, tid.clone(), own.clone(), cs.clone(), adblock.clone(), false);
+            SpareWebView { controller: sc, webview: swv, tab_id_cell: tid, owner_hwnd_cell: own, cached_source: cs }
+        };
+
+        // Tab 3 on Window 1: claimed from SpareWebView -> EXTENSIONS_URL with awaiting_first_load=true
+        let spare1 = make_spare(w1);
+        let (c3, wv3) = claim_spare_webview(spare1, w1, 3, EXTENSIONS_URL, &[]);
+        set_controller_bounds(&c3, content_rc);
+        set_controller_visible(&c3, false);
+        navigate_tab(&wv3, EXTENSIONS_URL);
+        let (n3, d3) = wait_nav_and_probe(&wv3, "tab3(w1,spare,extensions)");
+        set_controller_visible(&c3, true);
+        println!("[mw] tab3 state: {}", ctrl_vis_bounds(&c3));
+
+        // Tab 4 on Window 2: claimed from SpareWebView created on Window 1 (tests SetParentWindow!)
+        let spare2 = make_spare(w1);
+        let (c4, wv4) = claim_spare_webview(spare2, w2, 4, SETTINGS_URL, &[]);
+        set_controller_bounds(&c4, content_rc);
+        set_controller_visible(&c4, false);
+        navigate_tab(&wv4, SETTINGS_URL);
+        let (n4, d4) = wait_nav_and_probe(&wv4, "tab4(w2,spare_from_w1,settings)");
+        set_controller_visible(&c4, true);
+        println!("[mw] tab4 state: {}", ctrl_vis_bounds(&c4));
+
+        // Tab 5 on Window 1: direct controller -> EXTENSIONS_URL
+        let (c5, wv5) = create_ctrl_raw(&env, w1).expect("tab5 ctrl failed");
+        attach_webview_handlers(
+            &env,
+            &c5,
+            &wv5,
+            Arc::new(AtomicU64::new(5)),
+            Arc::new(AtomicIsize::new(w1.0 as isize)),
+            Arc::new(std::sync::RwLock::new((EXTENSIONS_URL.to_string(), String::new()))),
+            adblock.clone(),
+            false,
+        );
+        set_controller_bounds(&c5, content_rc);
+        set_controller_visible(&c5, false);
+        navigate_tab(&wv5, EXTENSIONS_URL);
+        let (n5, d5) = wait_nav_and_probe(&wv5, "tab5(w1,direct,extensions)");
+        set_controller_visible(&c5, true);
+        println!("[mw] tab5 state: {}", ctrl_vis_bounds(&c5));
+
+        // Switch visibility between Tab 1, Tab 3, Tab 5 on Window 1
+        set_controller_visible(&c1, true);
+        set_controller_visible(&c3, false);
+        set_controller_visible(&c5, false);
+        println!("[mw] switch->t1: t1={} t3={} t5={}", ctrl_vis_bounds(&c1), ctrl_vis_bounds(&c3), ctrl_vis_bounds(&c5));
+
+        set_controller_visible(&c1, false);
+        set_controller_visible(&c3, true);
+        set_controller_visible(&c5, false);
+        println!("[mw] switch->t3: t1={} t3={} t5={}", ctrl_vis_bounds(&c1), ctrl_vis_bounds(&c3), ctrl_vis_bounds(&c5));
+
+        set_controller_visible(&c1, false);
+        set_controller_visible(&c3, false);
+        set_controller_visible(&c5, true);
+        println!("[mw] switch->t5: t1={} t3={} t5={}", ctrl_vis_bounds(&c1), ctrl_vis_bounds(&c3), ctrl_vis_bounds(&c5));
+
+        // Clean up
+        for c in [c1, c2, c3, c4, c5] {
+            unsafe {
+                let _ = c.Close();
+            }
+        }
+        for (h, ov, ep) in [(w1, ov1, ep1), (w2, ov2, ep2)] {
+            unsafe {
+                let _ = DestroyWindow(ep);
+                let _ = DestroyWindow(ov);
+                let _ = DestroyWindow(h);
+            }
+        }
+        drop(env);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(n1.as_deref().is_some_and(|s| s.starts_with("ok=true")), "tab1 nav failed: {n1:?}");
+        assert!(n2.as_deref().is_some_and(|s| s.starts_with("ok=true")), "tab2 nav failed: {n2:?}");
+        assert!(n3.as_deref().is_some_and(|s| s.starts_with("ok=true")), "tab3 nav failed: {n3:?}");
+        assert!(d3.as_deref().is_some_and(|s| s.contains("Extensions")), "tab3 dom failed: {d3:?}");
+        assert!(n4.as_deref().is_some_and(|s| s.starts_with("ok=true")), "tab4 nav failed: {n4:?}");
+        assert!(d4.as_deref().is_some_and(|s| s.contains("Settings")), "tab4 dom failed: {d4:?}");
+        assert!(n5.as_deref().is_some_and(|s| s.starts_with("ok=true")), "tab5 nav failed: {n5:?}");
+        assert!(d5.as_deref().is_some_and(|s| s.contains("Extensions")), "tab5 dom failed: {d5:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_cws_button_hook() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(done: &dyn Fn() -> bool, timeout: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while !done() && start.elapsed() < timeout {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn pump_for(dur: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < dur {
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        extern "system" fn cws_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyDiagCwsClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(cws_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("diag-cws"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                1280,
+                820,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!("edgey_cws_diag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let user_data_h = HSTRING::from(temp_dir.to_string_lossy().as_ref());
+        let opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            opts.set_are_browser_extensions_enabled(true);
+        }
+        let env_out: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
+        let env_cb = env_out.clone();
+        let eh = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, e| {
+            assert!(hr.is_ok(), "env err: {hr:?}");
+            *env_cb.borrow_mut() = e;
+            Ok(())
+        }));
+        let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(opts);
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &user_data_h, &opts_iface, &eh)
+                .unwrap();
+        }
+        pump_until(&|| env_out.borrow().is_some(), Duration::from_secs(12));
+        let env = env_out.borrow_mut().take().unwrap();
+
+        let ctrl_out: Rc<RefCell<Option<ICoreWebView2Controller>>> = Rc::new(RefCell::new(None));
+        let ctrl_cb = ctrl_out.clone();
+        let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+            assert!(hr.is_ok(), "ctrl err: {hr:?}");
+            *ctrl_cb.borrow_mut() = c;
+            Ok(())
+        }));
+        unsafe {
+            env.CreateCoreWebView2Controller(hwnd, &ch).unwrap();
+        }
+        pump_until(&|| ctrl_out.borrow().is_some(), Duration::from_secs(12));
+        let ctrl = ctrl_out.borrow_mut().take().unwrap();
+        let wv = unsafe { ctrl.CoreWebView2().unwrap() };
+        unsafe {
+            let _ = ctrl.SetBounds(RECT { left: 0, top: 0, right: 1280, bottom: 820 });
+            let _ = ctrl.SetIsVisible(true);
+            let _ = wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(CWS_INJECT_JS), None);
+        }
+
+        let nav_done: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let nav_cb = nav_done.clone();
+        let mut tok = 0i64;
+        let nh = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let mut ok = windows_core::BOOL(0);
+            let mut status = Default::default();
+            if let Some(a) = args {
+                unsafe {
+                    let _ = a.IsSuccess(&mut ok);
+                    let _ = a.WebErrorStatus(&mut status);
+                }
+            }
+            *nav_cb.borrow_mut() = Some(format!("ok={} status={status:?}", ok.as_bool()));
+            Ok(())
+        }));
+        unsafe {
+            wv.add_NavigationCompleted(&nh, &mut tok).unwrap();
+        }
+
+        let msgs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let msgs_cb = msgs.clone();
+        let mh = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+            if let Some(a) = args {
+                let mut pw = windows_core::PWSTR::null();
+                if unsafe { a.TryGetWebMessageAsString(&mut pw) }.is_ok() {
+                    msgs_cb.borrow_mut().push(take_pwstr(pw));
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            wv.add_WebMessageReceived(&mh, &mut tok).unwrap();
+        }
+
+        let url = "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh";
+        unsafe {
+            let _ = wv.Navigate(&HSTRING::from(url));
+        }
+        pump_until(&|| nav_done.borrow().is_some(), Duration::from_secs(20));
+        println!("[cws] nav: {:?}", *nav_done.borrow());
+        pump_for(Duration::from_secs(2));
+
+        // Handle Google EU cookie consent redirect in fresh temp profile
+        let consent_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let co_cb = consent_out.clone();
+        let coh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            *co_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv.ExecuteScript(
+                &HSTRING::from("(() => { if (!location.hostname.includes('consent.google.com')) return 'NO_CONSENT'; const b = Array.from(document.querySelectorAll('button')).find(x => /reject all/i.test(x.innerText || '')); if (!b) return 'NO_REJECT_BTN'; b.click(); return 'REJECTED'; })()"),
+                &coh,
+            );
+        }
+        pump_until(&|| consent_out.borrow().is_some(), Duration::from_secs(5));
+        println!("[cws] consent: {:?}", *consent_out.borrow());
+        if consent_out.borrow().as_deref().is_some_and(|s| s.contains("REJECTED")) {
+            *nav_done.borrow_mut() = None;
+            pump_until(&|| nav_done.borrow().is_some(), Duration::from_secs(20));
+            println!("[cws] post-consent nav: {:?}", *nav_done.borrow());
+            pump_for(Duration::from_secs(3));
+        } else {
+            pump_for(Duration::from_secs(1));
+        }
+
+        // Probe buttons on the live Chrome Web Store page
+        let probe_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let pr_cb = probe_out.clone();
+        let peh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            *pr_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+            Ok(())
+        }));
+        let probe_js = r#"JSON.stringify({
+          url: location.href,
+          title: document.title,
+          h1: document.querySelector('h1')?.innerText || '',
+          hooked: (() => {
+            const b = document.querySelector('[data-edgey-cws-btn="1"]');
+            if (!b) return null;
+            return {
+              tag: b.tagName,
+              text: (b.innerText || b.textContent || '').trim(),
+              aria: b.getAttribute('aria-label'),
+              disabled: !!b.disabled,
+              ariaDisabled: b.getAttribute('aria-disabled'),
+              extId: b.getAttribute('data-edgey-ext-id')
+            };
+          })(),
+          buttons: Array.from(document.querySelectorAll('button, [role="button"], a[role="button"]'))
+            .map(b => ({
+              tag: b.tagName,
+              text: (b.innerText || b.textContent || '').replace(/\s+/g,' ').trim().slice(0,60),
+              aria: (b.getAttribute('aria-label') || '').slice(0,60),
+              disabled: !!b.disabled,
+              ariaDisabled: b.getAttribute('aria-disabled')
+            }))
+            .filter(x => x.text || x.aria)
+            .slice(0, 30)
+        })"#;
+        unsafe {
+            let _ = wv.ExecuteScript(&HSTRING::from(probe_js), &peh);
+        }
+        pump_until(&|| probe_out.borrow().is_some(), Duration::from_secs(5));
+        println!("[cws] probe: {:?}", *probe_out.borrow());
+
+        // Try clicking the hooked button and verify the web message arrives
+        let click_out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let cl_cb = click_out.clone();
+        let ceh = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+            *cl_cb.borrow_mut() = Some(format!("hr={hr:?} json={json}"));
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv.ExecuteScript(
+                &HSTRING::from("(() => { const b = document.querySelector('[data-edgey-cws-btn=\"1\"]'); if (!b) return 'NO_BTN'; b.click(); return 'CLICKED:' + (b.innerText || b.textContent || '').trim(); })()"),
+                &ceh,
+            );
+        }
+        pump_until(&|| click_out.borrow().is_some(), Duration::from_secs(5));
+        pump_for(Duration::from_millis(400));
+        println!("[cws] click: {:?}", *click_out.borrow());
+        println!("[cws] msgs: {:?}", *msgs.borrow());
+
+        unsafe {
+            let _ = ctrl.Close();
+            let _ = DestroyWindow(hwnd);
+        }
+        drop(env);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let all_msgs = msgs.borrow().join("\n");
+        assert!(
+            all_msgs.contains("extensions_install_cws")
+                && all_msgs.contains("ddkjiahejlhfcafbddmgiahcphecmpfh"),
+            "Expected CWS click to post extensions_install_cws, got: {all_msgs}"
+        );
+    }
+
+    #[test]
+    fn https_interstitial_escapes_html_and_script_injection() {
+        let payload = "http://evil.example/'</script><img src=x onerror=alert(1)>&\"test";
+        let html = build_https_interstitial_html(payload);
+        assert!(!html.contains("onclick="));
+        assert!(html.contains(r#"id="proceedBtn""#));
+        assert!(!html.contains("</script><img"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+        assert!(html.contains("&#39;&lt;/script&gt;&lt;img"));
     }
 }

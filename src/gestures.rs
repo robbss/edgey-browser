@@ -151,10 +151,7 @@ impl GestureConfig {
     /// Loads `gestures.toml` from `path`, writing the default config if missing.
     pub fn load_or_create(path: &Path) -> Self {
         if !path.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(path, DEFAULT_GESTURES_TOML);
+            let _ = crate::config::atomic_write(path, DEFAULT_GESTURES_TOML.as_bytes());
             return Self::default();
         }
 
@@ -171,14 +168,11 @@ impl GestureConfig {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(serialized) = toml::to_string_pretty(self) {
             let header = "# Edgey Mouse Gesture Configuration\n\
 # Right-click and drag in the given direction(s): U=Up, D=Down, L=Left, R=Right.\n\
 # Prefix with \"Shift+\" for Shift+right-drag gestures.\n\n";
-            let _ = fs::write(path, format!("{header}{serialized}"));
+            let _ = crate::config::atomic_write(path, format!("{header}{serialized}").as_bytes());
         }
     }
 }

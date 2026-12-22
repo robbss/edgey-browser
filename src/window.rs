@@ -12,7 +12,7 @@ use crate::chrome_ui::{handle_chrome_click, paint_window_d2d, remove_main_target
 use crate::config::{default_config_path, Config};
 use crate::gestures::{default_config_dir, default_gestures_path, GestureConfig};
 use crate::macros::{default_macros_path, MacroConfig};
-use crate::overlay::create_overlay_window;
+use crate::overlay::{create_ext_popup_window, create_overlay_window};
 use crate::storage::{Storage, WindowPlacement};
 use crate::vault::VaultService;
 use std::cell::{Cell, RefCell};
@@ -20,12 +20,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR,
-    DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_CAPTION_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, InvalidateRect,
@@ -65,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
     WS_CLIPCHILDREN, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows_core::{w, BOOL, PCWSTR};
+use windows_core::{w, BOOL, HSTRING, PCWSTR};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_CHROME_VSYNC: u32 = WM_APP + 22;
@@ -161,7 +160,7 @@ fn set_window_fullscreen(hwnd: HWND, fs: bool) {
 
 struct SharedBrowserContext {
     storage: Rc<Storage>,
-    adblock: Arc<AdblockService>,
+    adblock: Rc<AdblockService>,
     config_path: PathBuf,
     macros_path: PathBuf,
     filters_dir: PathBuf,
@@ -292,6 +291,7 @@ pub fn exit_window_fullscreen(hwnd: HWND, prev: SavedFullscreenState) {
 
 pub const WM_APP_EXIT_ALL: u32 = WM_APP + 2;
 pub const EDGY_COPYDATA_OPEN_URL: usize = 0x4544_4759;
+pub const EDGY_COPYDATA_NEW_WINDOW: usize = 0x4544_475A;
 
 const NORMAL_WINDOW_CLASS_NAME: &str = "EdgeyBrowserWindowClass";
 const PRIVATE_WINDOW_CLASS_NAME: &str = "EdgeyPrivateWindowClass";
@@ -311,18 +311,21 @@ struct EnumWindowsCtx {
 }
 
 unsafe extern "system" fn enum_edgey_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam.0 as *mut EnumWindowsCtx);
-    let mut buf = [0u16; 64];
-    let len = GetClassNameW(hwnd, &mut buf);
-    if len > 0 {
-        let name = String::from_utf16_lossy(&buf[..len as usize]);
-        if name == NORMAL_WINDOW_CLASS_NAME
-            || (ctx.include_private && name == PRIVATE_WINDOW_CLASS_NAME)
-        {
-            ctx.out.push(hwnd);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = &mut *(lparam.0 as *mut EnumWindowsCtx);
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name == NORMAL_WINDOW_CLASS_NAME
+                || (ctx.include_private && name == PRIVATE_WINDOW_CLASS_NAME)
+            {
+                ctx.out.push(hwnd);
+            }
         }
-    }
-    BOOL(1)
+        BOOL(1)
+    }))
+    .unwrap_or(BOOL(1))
 }
 
 fn enumerate_edgey_windows(include_private: bool) -> Vec<HWND> {
@@ -341,6 +344,56 @@ fn enumerate_edgey_windows(include_private: bool) -> Vec<HWND> {
 
 pub fn has_running_normal_edgey_window() -> bool {
     !enumerate_edgey_windows(false).is_empty()
+}
+
+pub fn has_other_process_edgey_window() -> bool {
+    let self_pid = std::process::id();
+    enumerate_edgey_windows(true).into_iter().any(|hwnd| {
+        let mut pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid != 0 && pid != self_pid
+    })
+}
+
+fn is_same_exe_hwnd(hwnd: HWND) -> bool {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let cur_norm = cur_exe.to_string_lossy().to_ascii_lowercase();
+    let mut pid: u32 = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        let Ok(handle) = windows::Win32::System::Threading::OpenProcess(
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = windows::Win32::System::Threading::QueryFullProcessImageNameW(
+            handle,
+            windows::Win32::System::Threading::PROCESS_NAME_WIN32,
+            windows_core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || size == 0 {
+            return false;
+        }
+        let other = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
+        other == cur_norm
+    }
 }
 
 pub fn count_other_normal_edgey_windows(self_hwnd: HWND) -> usize {
@@ -386,7 +439,10 @@ pub fn broadcast_exit_all(self_hwnd: HWND) {
 }
 
 pub fn try_forward_url_to_running_window(url: &str) -> bool {
-    let Some(target) = enumerate_edgey_windows(false).into_iter().next() else {
+    let Some(target) = enumerate_edgey_windows(false)
+        .into_iter()
+        .find(|h| is_same_exe_hwnd(*h))
+    else {
         return false;
     };
     let bytes = url.as_bytes();
@@ -400,6 +456,34 @@ pub fn try_forward_url_to_running_window(url: &str) -> bool {
             dwData: EDGY_COPYDATA_OPEN_URL,
             cbData: bytes.len() as u32,
             lpData: bytes.as_ptr() as *mut core::ffi::c_void,
+        };
+        let res = SendMessageW(
+            target,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+        );
+        res.0 == 1
+    }
+}
+
+pub fn try_forward_new_window_to_running_window() -> bool {
+    let Some(target) = enumerate_edgey_windows(false)
+        .into_iter()
+        .find(|h| is_same_exe_hwnd(*h))
+    else {
+        return false;
+    };
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: EDGY_COPYDATA_NEW_WINDOW,
+            cbData: 0,
+            lpData: std::ptr::null_mut(),
         };
         let res = SendMessageW(
             target,
@@ -559,13 +643,56 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
     let (window_id, save_session_enabled, restore_existing_session, active_workspace_id, saved_placement, _) =
         resolve_launch_params(&storage, &workspaces, default_ws_id, &launch, other_normal_running);
 
-    let hwnd = create_main_window(launch.is_private, saved_placement)?;
+    let initial_tab_title = if restore_existing_session
+        && save_session_enabled
+        && !launch.is_private
+        && !window_id.is_empty()
+    {
+        let saved = storage.load_window_tabs(&window_id);
+        saved
+            .iter()
+            .find(|t| t.is_active)
+            .or_else(|| saved.first())
+            .map(|t| {
+                let tr = t.title.trim();
+                if tr.is_empty() {
+                    crate::app::default_title_for_url(&t.url)
+                } else {
+                    tr.to_string()
+                }
+            })
+            .unwrap_or_else(|| crate::app::default_title_for_url(&launch.initial_url))
+    } else {
+        crate::app::default_title_for_url(&launch.initial_url)
+    };
+    let initial_window_title =
+        crate::app::format_window_title(&initial_tab_title, launch.is_private);
+
+    let hwnd = create_main_window(launch.is_private, saved_placement, &initial_window_title)?;
     if let Ok(mut s) = OUR_HWNDS.lock() {
         s.insert(hwnd.0 as isize);
     }
     apply_dark_dwm_frame(hwnd);
     let overlay_hwnd = create_overlay_window(hwnd)?;
+    let ext_popup_hwnd = if launch.is_private {
+        HWND(std::ptr::null_mut())
+    } else {
+        create_ext_popup_window(hwnd).unwrap_or(HWND(std::ptr::null_mut()))
+    };
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+
+    let data_dir = filters_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| filters_dir.clone());
+    let extensions_dir = data_dir.join("extensions");
+    let extensions_meta_path = data_dir.join("extensions.json");
+    let ext_registry = if launch.is_private {
+        crate::extensions::ExtensionsRegistry::default()
+    } else {
+        let _ = std::fs::create_dir_all(&extensions_dir);
+        crate::extensions::load_registry(&extensions_meta_path)
+    };
 
     let tab_groups = storage.list_tab_groups();
     let fx_rates = storage.load_fx_rates().map(|(m, _)| m).unwrap_or_default();
@@ -649,6 +776,24 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         blocked_chrome_dirty: false,
         last_cookie_snapshot: std::time::Instant::now(),
         session_dirty: false,
+        extensions_dir,
+        extensions_meta_path,
+        extensions: ext_registry.extensions,
+        extensions_last_update_check: ext_registry.last_update_check_unix,
+        last_ext_update_poll: std::time::Instant::now(),
+        installing_cws_ids: HashSet::new(),
+        synced_ext_profiles: HashMap::new(),
+        ext_popup_hwnd,
+        ext_popup_controller: None,
+        ext_popup_webview: None,
+        ext_popup_profile: None,
+        ext_popup_ext_id: None,
+        ext_popup_anchor_right_dip: -1.0,
+        ext_popup_size_dip: (360.0, 420.0),
+        ext_popup_visible: false,
+        ext_popup_opened_at: std::time::Instant::now(),
+        last_window_title: initial_window_title,
+        palette_filter: crate::overlay_ui::PaletteFilter::All,
     }));
 
     register_window_state(hwnd, overlay_hwnd, state);
@@ -659,13 +804,6 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
     }
 
     unsafe {
-        let cloak: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            &cloak as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -697,14 +835,6 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         }
         let _ = InvalidateRect(Some(hwnd), None, true);
         let _ = UpdateWindow(hwnd);
-        let _ = DwmFlush();
-        let uncloak: i32 = 0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            &uncloak as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
         let _ = SetTimer(Some(hwnd), MAINTENANCE_TIMER_ID, MAINTENANCE_INTERVAL_MS, None);
         let _ = SetTimer(Some(hwnd), AUTO_REFRESH_TIMER_ID, AUTO_REFRESH_INTERVAL_MS, None);
         let _ = SetTimer(Some(hwnd), CHROME_TICK_TIMER_ID, 200, None);
@@ -719,6 +849,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!("velopack.Edgey"));
     }
 
     let config_dir = default_config_dir();
@@ -727,7 +858,12 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
     let macros_path = default_macros_path();
     let filters_dir = config_dir.join("filters");
     let _ = std::fs::create_dir_all(&filters_dir);
-    let adblock = AdblockService::new_async(Some(&filters_dir));
+    let initial_cfg = Config::load_or_create(&config_path);
+    let adblock = AdblockService::new_async(
+        Some(&filters_dir),
+        &initial_cfg.adblock_paused_hosts,
+        initial_cfg.adblock_block_cookie_banners,
+    );
     let db_path = config_dir.join("edgey.db");
     let storage = Rc::new(Storage::open(&db_path).expect("failed to open Edgey SQLite database"));
 
@@ -771,7 +907,11 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -786,34 +926,47 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
 fn create_main_window(
     is_private: bool,
     placement: Option<WindowPlacement>,
+    initial_title: &str,
 ) -> windows_core::Result<HWND> {
+    static REGISTER_NORMAL: std::sync::Once = std::sync::Once::new();
+    static REGISTER_PRIVATE: std::sync::Once = std::sync::Once::new();
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
-        let class_name = if is_private {
-            w!("EdgeyPrivateWindowClass")
+        let (class_name, reg_once) = if is_private {
+            (w!("EdgeyPrivateWindowClass"), &REGISTER_PRIVATE)
         } else {
-            w!("EdgeyBrowserWindowClass")
+            (w!("EdgeyBrowserWindowClass"), &REGISTER_NORMAL)
         };
-        let bg_brush = CreateSolidBrush(CARBON_MATTE_BG);
-        let hicon = LoadIconW(Some(hinstance.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
+        let mut reg_err: Option<windows_core::Error> = None;
+        reg_once.call_once(|| {
+            let bg_brush = CreateSolidBrush(CARBON_MATTE_BG);
+            let hicon =
+                LoadIconW(Some(hinstance.into()), PCWSTR(std::ptr::dangling::<u16>()))
+                    .unwrap_or_default();
+            let hcursor = match LoadCursorW(None, IDC_ARROW) {
+                Ok(c) => c,
+                Err(e) => {
+                    reg_err = Some(e);
+                    return;
+                }
+            };
+            let wc = WNDCLASSW {
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                hCursor: hcursor,
+                hIcon: hicon,
+                hbrBackground: bg_brush,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
+        if let Some(e) = reg_err {
+            return Err(e);
+        }
 
-        let wc = WNDCLASSW {
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinstance.into(),
-            lpszClassName: class_name,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: hicon,
-            hbrBackground: bg_brush,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-
-        let title = if is_private {
-            w!("Edgey (Private)")
-        } else {
-            w!("Edgey")
-        };
+        let title_h = HSTRING::from(initial_title);
 
         let (x, y, w, h) = match placement {
             Some(p) => (p.x, p.y, p.width, p.height),
@@ -823,7 +976,7 @@ fn create_main_window(
         CreateWindowExW(
             Default::default(),
             class_name,
-            title,
+            &title_h,
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             y,
@@ -932,6 +1085,16 @@ fn apply_dark_dwm_frame(hwnd: HWND) {
 }
 
 extern "system" fn pdf_mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_mouse_hook_proc_inner(ncode, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| {
+        crate::webview::log_webview_error("Recovered from panic in pdf_mouse_hook_proc");
+        unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+    })
+}
+
+fn pdf_mouse_hook_proc_inner(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if ncode >= 0 {
         let m = wparam.0 as u32;
         if (m == WM_MOUSEMOVE && !PDF_DRAG_ACTIVE.load(Ordering::Relaxed))
@@ -1015,6 +1178,18 @@ extern "system" fn pdf_mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARA
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wndproc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| {
+        crate::webview::log_webview_error(&format!(
+            "Recovered from panic in wndproc (msg=0x{msg:04X})"
+        ));
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+}
+
+fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _scope = enter_window_scope(hwnd);
     match msg {
         WM_NCCALCSIZE => {
@@ -1095,7 +1270,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 with_app_state(|st| {
                     let is_other = st
                         .try_borrow()
-                        .map(|s| lparam.0 != s.overlay_hwnd.0 as isize)
+                        .map(|s| {
+                            lparam.0 != s.overlay_hwnd.0 as isize
+                                && (s.ext_popup_hwnd.0.is_null()
+                                    || lparam.0 != s.ext_popup_hwnd.0 as isize)
+                        })
                         .unwrap_or(false);
                     if is_other {
                         enqueue_event(AppEvent::WindowDeactivated);
@@ -1135,6 +1314,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_MOVE => {
             with_app_state(|st| {
                 hide_overlay_without_focus(st);
+                crate::app::hide_extension_popup(st);
             });
             LRESULT(0)
         }
@@ -1451,22 +1631,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 return LRESULT(0);
             }
-            let split_hit = unsafe { GetClientRect(hwnd, &mut rc).is_ok() }
-                .then(|| {
-                    let w = (rc.right - rc.left).max(1);
-                    let h = (rc.bottom - rc.top).max(1);
-                    with_app_state(|st| {
-                        st.try_borrow().ok().is_some_and(|s| {
-                            active_device_stage_layout(&s, w, h).is_none()
-                                && active_split_layout(&s, w, h).is_some_and(|sp| {
-                                    let d = sp.divider_rect;
-                                    x >= d.0 && x <= d.2 && y >= d.1 && y <= d.3
-                                })
-                        })
+            let split_hit = if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                with_app_state(|st| {
+                    st.try_borrow().ok().is_some_and(|s| {
+                        active_device_stage_layout(&s, w, h).is_none()
+                            && active_split_layout(&s, w, h).is_some_and(|sp| {
+                                let d = sp.divider_rect;
+                                x >= d.0 && x <= d.2 && y >= d.1 && y <= d.3
+                            })
                     })
-                    .unwrap_or(false)
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+            } else {
+                false
+            };
             if split_hit {
                 SPLIT_DRAG_HWND.with(|c| c.set(hwnd.0 as isize));
                 unsafe {
@@ -2296,7 +2476,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     if msg == WM_LBUTTONUP && d.active {
                         let scale = (s.dpi.max(96) as f32) / 96.0;
                         let y_dip = y as f32 / scale;
-                        if y_dip < -18.0 || y_dip > 58.0 {
+                        if !(-18.0..=58.0).contains(&y_dip) {
                             let mut pt = POINT {
                                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                                 y,
@@ -2374,9 +2554,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
-            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+            let alt_gr = crate::webview::is_altgr_active();
+            let ctrl = !alt_gr && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-            let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+            let alt = !alt_gr && unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
 
             let handled_input = with_app_state(|st| {
                 let Ok(mut s) = st.try_borrow_mut() else {
@@ -2774,6 +2955,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_SIZE => {
             with_app_state(|st| {
                 hide_overlay_without_focus(st);
+                crate::app::hide_extension_popup(st);
                 layout_webviews(st);
                 push_chrome_state(st);
                 let sz = wparam.0 as u32;
@@ -2805,6 +2987,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_COPYDATA => {
             if lparam.0 != 0 {
                 let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+                if cds.dwData == EDGY_COPYDATA_NEW_WINDOW {
+                    unsafe {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    enqueue_event(AppEvent::NewWindow);
+                    return LRESULT(1);
+                }
                 if cds.dwData == EDGY_COPYDATA_OPEN_URL
                     && !cds.lpData.is_null()
                     && cds.cbData > 0
@@ -3006,8 +3198,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
         WM_DESTROY => {
             let h_raw = hwnd.0 as isize;
-            let ov_hwnd = with_window_state(hwnd, |st| st.borrow().overlay_hwnd)
-                .unwrap_or_default();
+            let (ov_hwnd, ext_popup_hwnd, ext_popup_ctrl) = with_window_state(hwnd, |st| {
+                let mut s = st.borrow_mut();
+                (s.overlay_hwnd, s.ext_popup_hwnd, s.ext_popup_controller.take())
+            })
+            .unwrap_or_default();
             CLOSING_HWNDS.with(|s| {
                 s.borrow_mut().remove(&h_raw);
             });
@@ -3028,6 +3223,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 crate::overlay_ui::remove_overlay_target(ov_hwnd);
                 unsafe {
                     let _ = DestroyWindow(ov_hwnd);
+                }
+            }
+            if let Some(ctrl) = ext_popup_ctrl {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            if ext_popup_hwnd.0 as isize != 0 {
+                unsafe {
+                    let _ = DestroyWindow(ext_popup_hwnd);
                 }
             }
             unsafe {
@@ -3137,4 +3342,5 @@ mod tests {
         assert_eq!(clamped_huge.height, 720);
         assert!(clamped_huge.maximized);
     }
+
 }

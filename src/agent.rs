@@ -118,10 +118,13 @@ pub fn validate_agent_url(raw: &str, allow_file_urls: bool) -> Result<String, St
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("edgey://")
         || lower.starts_with("chrome://")
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("extension://")
         || lower.starts_with("edge://")
         || lower.starts_with("javascript:")
         || lower.starts_with("vbscript:")
         || lower.starts_with("data:")
+        || lower.starts_with("blob:")
     {
         return Err(format!("Blocked URL scheme for agent access: {trimmed}"));
     }
@@ -146,6 +149,10 @@ pub fn validate_agent_url(raw: &str, allow_file_urls: bool) -> Result<String, St
 
     if lower == "about:blank" || lower.starts_with("http://") || lower.starts_with("https://") {
         return Ok(trimmed.to_string());
+    }
+
+    if lower.contains("://") {
+        return Err(format!("Blocked URL scheme for agent access: {trimmed}"));
     }
 
     if trimmed.contains(char::is_whitespace) {
@@ -334,15 +341,27 @@ pub fn run_mcp_stdio() {
         };
 
         let id = msg.get("id").cloned();
-        let method = msg
-            .get("method")
+        let method_opt = msg
+            .as_object()
+            .and_then(|o| o.get("method"))
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+            .map(str::to_string);
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
         // Notifications have no id and require no response.
         let Some(req_id) = id else {
+            continue;
+        };
+
+        let Some(method) = method_opt else {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            });
+            if write_json_line(&mut out, &err_resp).is_err() {
+                break;
+            }
             continue;
         };
 
@@ -532,7 +551,9 @@ async fn send_pipe_request_with_retry(
         if client_slot.is_none() {
             *client_slot = Some(connect_pipe_with_autolaunch(PIPE_NAME, true).await?);
         }
-        let client = client_slot.as_mut().unwrap();
+        let Some(client) = client_slot.as_mut() else {
+            continue;
+        };
         let mut line = serde_json::to_string(req).map_err(|e| format!("Serialize error: {e}"))?;
         line.push('\n');
 
@@ -916,6 +937,7 @@ pub fn build_snapshot_js(interactive_only: bool) -> String {
 }
 
 pub fn format_snapshot_text(val: &Value, max_chars: usize) -> String {
+    use std::fmt::Write;
     let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
     let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
     let mut out = format!("Page: {title} ({url})\n");
@@ -929,10 +951,10 @@ pub fn format_snapshot_text(val: &Value, max_chars: usize) -> String {
             if let Some(r) = item.get("ref").and_then(|v| v.as_str()) {
                 let mut line = format!("[{r}] {role}");
                 if !name.is_empty() {
-                    line.push_str(&format!(" \"{name}\""));
+                    let _ = write!(line, " \"{name}\"");
                 }
                 if let Some(val_s) = item.get("value").and_then(|v| v.as_str()) {
-                    line.push_str(&format!(" value=\"{val_s}\""));
+                    let _ = write!(line, " value=\"{val_s}\"");
                 }
                 if item.get("checked").and_then(|v| v.as_bool()) == Some(true) {
                     line.push_str(" checked");
@@ -944,7 +966,7 @@ pub fn format_snapshot_text(val: &Value, max_chars: usize) -> String {
                     line.push_str(" disabled");
                 }
                 if let Some(href) = item.get("href").and_then(|v| v.as_str()) {
-                    line.push_str(&format!(" -> {href}"));
+                    let _ = write!(line, " -> {href}");
                 }
                 line.push('\n');
                 if out.len() + line.len() > max_chars {
@@ -1407,24 +1429,27 @@ pub fn parse_key_spec(spec: &str) -> KeySpec {
         "end" => ("End".into(), "End".into(), 35, None),
         "pageup" => ("PageUp".into(), "PageUp".into(), 33, None),
         "pagedown" => ("PageDown".into(), "PageDown".into(), 34, None),
-        s if s.chars().count() == 1 => {
-            let ch = s.chars().next().unwrap();
-            let vk = ch.to_ascii_uppercase() as i32;
-            let code = if ch.is_ascii_alphabetic() {
-                format!("Key{}", ch.to_ascii_uppercase())
-            } else if ch.is_ascii_digit() {
-                format!("Digit{ch}")
+        s => {
+            let mut chars = s.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let vk = ch.to_ascii_uppercase() as i32;
+                let code = if ch.is_ascii_alphabetic() {
+                    format!("Key{}", ch.to_ascii_uppercase())
+                } else if ch.is_ascii_digit() {
+                    format!("Digit{ch}")
+                } else {
+                    String::new()
+                };
+                let txt = if modifiers & (2 | 4) == 0 {
+                    Some(key_part.to_string())
+                } else {
+                    None
+                };
+                (key_part.to_string(), code, vk, txt)
             } else {
-                String::new()
-            };
-            let txt = if modifiers & (2 | 4) == 0 {
-                Some(key_part.to_string())
-            } else {
-                None
-            };
-            (key_part.to_string(), code, vk, txt)
+                (key_part.to_string(), key_part.to_string(), 0, None)
+            }
         }
-        _ => (key_part.to_string(), key_part.to_string(), 0, None),
     };
 
     KeySpec {

@@ -2,12 +2,17 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/edgey.ico");
+
     let icon_path = Path::new("assets/edgey.ico");
     if let Some(parent) = icon_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let ico_bytes = generate_edgey_ico();
-    fs::write(icon_path, ico_bytes).expect("failed to write assets/edgey.ico");
+    if fs::read(icon_path).ok().as_deref() != Some(ico_bytes.as_slice()) {
+        fs::write(icon_path, ico_bytes).expect("failed to write assets/edgey.ico");
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

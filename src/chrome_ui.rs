@@ -3,8 +3,8 @@ use crate::app::{
     AppEvent, AppState,
 };
 use crate::d2d::{
-    create_hwnd_target, create_target_brush, pt_in_rect, resize_hwnd_target, rgb_f, rgba,
-    shared_d2d, BitmapCache, D2dShared, DrawCtx, NativeTextInput,
+    pt_in_rect, rgb_f, rgba, shared_d2d, BitmapCache, D2dTargetPool, DrawCtx, NativeTextInput,
+    TextInputColors,
 };
 use crate::devtools::{DeviceFrameKind, DragHandleAxis};
 use crate::omnibox::NEWTAB_URL;
@@ -13,9 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::{
-    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-};
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +32,7 @@ pub enum ChromeHitAction {
     NavBack,
     NavFwd,
     NavReload,
+    SiteInfo,
     Omnibox,
     ToastAction(String),
     RecPill,
@@ -41,6 +40,8 @@ pub enum ChromeHitAction {
     AgentPill,
     DevHudPill,
     Shield,
+    ExtensionsMenu,
+    ExtensionButton(String),
     DevPreset,
     DevWidth,
     DevHeight,
@@ -131,63 +132,12 @@ impl Default for ChromeUiState {
     }
 }
 
-struct MainTargetEntry {
-    hwnd: isize,
-    rt: ID2D1HwndRenderTarget,
-    brush: ID2D1SolidColorBrush,
-    w: u32,
-    h: u32,
-    dpi: f32,
-}
-
 thread_local! {
-    static MAIN_D2D_TARGETS: RefCell<Vec<MainTargetEntry>> = const { RefCell::new(Vec::new()) };
+    static MAIN_D2D_TARGETS: RefCell<D2dTargetPool> = const { RefCell::new(D2dTargetPool::new()) };
 }
 
 pub fn remove_main_target(hwnd: HWND) {
-    MAIN_D2D_TARGETS.with(|list| {
-        list.borrow_mut().retain(|e| e.hwnd != hwnd.0 as isize);
-    });
-}
-
-fn with_main_target<F>(hwnd: HWND, w_px: u32, h_px: u32, dpi: f32, shared: &D2dShared, f: F) -> bool
-where
-    F: FnOnce(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush) -> bool,
-{
-    MAIN_D2D_TARGETS.with(|list| {
-        let mut entries = list.borrow_mut();
-        let key = hwnd.0 as isize;
-        let idx = if let Some(i) = entries.iter().position(|e| e.hwnd == key) {
-            if entries[i].w != w_px || entries[i].h != h_px || (entries[i].dpi - dpi).abs() > 0.5 {
-                resize_hwnd_target(&entries[i].rt, w_px, h_px, dpi);
-                entries[i].w = w_px;
-                entries[i].h = h_px;
-                entries[i].dpi = dpi;
-            }
-            i
-        } else {
-            let Some(rt) = create_hwnd_target(shared, hwnd, w_px, h_px, dpi) else {
-                return false;
-            };
-            let Some(brush) = create_target_brush(&rt) else {
-                return false;
-            };
-            entries.push(MainTargetEntry {
-                hwnd: key,
-                rt,
-                brush,
-                w: w_px,
-                h: h_px,
-                dpi,
-            });
-            entries.len() - 1
-        };
-        let ok = f(&entries[idx].rt, &entries[idx].brush);
-        if !ok {
-            entries.remove(idx);
-        }
-        ok
-    })
+    MAIN_D2D_TARGETS.with(|pool| pool.borrow_mut().remove(hwnd));
 }
 
 fn group_accent_color(color: &str) -> D2D1_COLOR_F {
@@ -363,7 +313,8 @@ pub fn paint_window_d2d(
     let width_dip = w_px as f32 / scale;
     let height_dip = h_px as f32 / scale;
 
-    let recreated = !with_main_target(hwnd, w_px, h_px, dpi, &shared, |rt, brush| {
+    let recreated = !MAIN_D2D_TARGETS.with(|pool| {
+        pool.borrow_mut().with_target(hwnd, w_px, h_px, dpi, &shared, |rt, brush| {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return true;
         };
@@ -404,7 +355,7 @@ pub fn paint_window_d2d(
                     t.sleep_state != crate::app::TabSleepState::Active,
                     t.agent_accessible,
                     t.blocked_count,
-                    st.adblock.is_host_enabled(&host),
+                    st.adblock.is_enabled_for(t.id, &host),
                     t.is_loading,
                     t.can_go_back,
                     t.can_go_forward,
@@ -420,17 +371,18 @@ pub fn paint_window_d2d(
             .find(|w| w.id == st.active_workspace_id)
             .map(|w| w.name.clone())
             .unwrap_or_else(|| "Main".to_string());
-        let sd_workspaces: Vec<crate::speed_dial_ui::SdWorkspaceItem> = st
-            .workspaces
-            .iter()
-            .map(|w| crate::speed_dial_ui::SdWorkspaceItem {
-                id: w.id,
-                name: w.name.clone(),
-                isolated: w.isolated,
-                tab_count: st.tabs.iter().filter(|t| t.workspace_id == w.id).count(),
-                active: w.id == st.active_workspace_id,
-            })
-            .collect();
+        let build_sd_workspaces = |st: &AppState| -> Vec<crate::speed_dial_ui::SdWorkspaceItem> {
+            st.workspaces
+                .iter()
+                .map(|w| crate::speed_dial_ui::SdWorkspaceItem {
+                    id: w.id,
+                    name: w.name.clone(),
+                    isolated: w.isolated,
+                    tab_count: st.tabs.iter().filter(|t| t.workspace_id == w.id).count(),
+                    active: w.id == st.active_workspace_id,
+                })
+                .collect()
+        };
         let split_view = st.split_view;
         let update_ready = matches!(
             &st.update_status,
@@ -496,6 +448,24 @@ pub fn paint_window_d2d(
         let dev_hud_badge = dev_state_opt.as_ref().and_then(|d| d.badge_text());
         let show_dev_hud =
             dev_hud_badge.is_some() || crate::devtools::is_localhost_url(&active_url);
+        let is_private_win = st.is_private;
+        let shield_menu_open = st.overlay_mode == crate::app::OverlayMode::ShieldMenu;
+        let site_info_open = st.overlay_mode == crate::app::OverlayMode::SiteInfoMenu;
+        let active_ext_popup_id = if st.ext_popup_visible {
+            st.ext_popup_ext_id.clone()
+        } else {
+            None
+        };
+        let pinned_exts: Vec<(String, String, String)> = if is_private_win {
+            Vec::new()
+        } else {
+            st.extensions
+                .iter()
+                .filter(|e| e.enabled && e.pinned)
+                .take(6)
+                .map(|e| (e.id.clone(), e.name.clone(), e.icon_data_uri.clone()))
+                .collect()
+        };
 
         let dev_bar_info = stage_layout.zip(dev_state_opt.as_ref()).map(|(l, d)| {
             (
@@ -527,7 +497,6 @@ pub fn paint_window_d2d(
 
             // --- 1. TAB STRIP (0..34) ---
             ctx.fill_rect(0.0, 0.0, width_dip, 34.0, rgb_f(16, 18, 23));
-            ctx.draw_line(0.0, 33.5, width_dip, 33.5, rgba(255, 255, 255, 0.09), 1.0);
 
             // Brand menu button
             let brand_rect = (8.0, 4.0, 38.0, 32.0);
@@ -959,14 +928,72 @@ pub fn paint_window_d2d(
             let cnt_str = blocked_cnt.to_string();
             let sh_w = (ctx.measure_text_width(&cnt_str, &shared.formats.mono_12) + 32.0).max(46.0);
             let sh_r = (rx - sh_w, 39.0, rx, 65.0);
-            if hover.as_ref() == Some(&ChromeHitAction::Shield) {
+            if shield_menu_open {
+                ctx.fill_rounded(sh_r.0, sh_r.1, sh_r.2, sh_r.3, 4.0, rgba(255, 255, 255, 0.14));
+            } else if hover.as_ref() == Some(&ChromeHitAction::Shield) {
                 ctx.fill_rounded(sh_r.0, sh_r.1, sh_r.2, sh_r.3, 4.0, rgba(255, 255, 255, 0.08));
             }
             let sh_col = if shield_on { rgb_f(226, 232, 240) } else { rgb_f(100, 116, 139) };
             ctx.draw_icon_shield(sh_r.0 + 13.0, 52.0, sh_col);
             ctx.draw_text(&cnt_str, &shared.formats.mono_12, sh_r.0 + 24.0, 39.0, sh_r.2 - 6.0, 65.0, sh_col);
             ui.hit_boxes.push(ChromeHitBox { rect: sh_r, action: ChromeHitAction::Shield });
-            rx = sh_r.0 - 6.0;
+            rx = sh_r.0 - 4.0;
+
+            if !is_private_win {
+                // Extensions Puzzle button
+                let pz_r = (rx - 26.0, 39.0, rx, 65.0);
+                if hover.as_ref() == Some(&ChromeHitAction::ExtensionsMenu) {
+                    ctx.fill_rounded(pz_r.0, pz_r.1, pz_r.2, pz_r.3, 4.0, rgba(255, 255, 255, 0.08));
+                }
+                let pz_col = if !pinned_exts.is_empty() {
+                    rgb_f(226, 232, 240)
+                } else {
+                    rgb_f(148, 163, 184)
+                };
+                ctx.draw_icon_puzzle((pz_r.0 + pz_r.2) * 0.5, 52.0, pz_col);
+                ui.hit_boxes.push(ChromeHitBox {
+                    rect: pz_r,
+                    action: ChromeHitAction::ExtensionsMenu,
+                });
+                rx = pz_r.0 - 2.0;
+
+                // Pinned extension icons (drawn left of Puzzle button)
+                for (eid, ename, icon_uri) in pinned_exts.iter().rev() {
+                    let er = (rx - 26.0, 39.0, rx, 65.0);
+                    let act = ChromeHitAction::ExtensionButton(eid.clone());
+                    let is_open = active_ext_popup_id.as_deref() == Some(eid.as_str());
+                    if is_open {
+                        ctx.fill_rounded(er.0, er.1, er.2, er.3, 4.0, rgba(255, 255, 255, 0.14));
+                    } else if hover.as_ref() == Some(&act) {
+                        ctx.fill_rounded(er.0, er.1, er.2, er.3, 4.0, rgba(255, 255, 255, 0.08));
+                    }
+                    let ix = (er.0 + er.2) * 0.5 - 8.0;
+                    let iy = 44.0;
+                    if let Some(bmp) = ui.bitmaps.get_or_decode(rt, &shared, icon_uri) {
+                        ctx.draw_bitmap(&bmp, ix, iy, ix + 16.0, iy + 16.0, 1.0);
+                    } else {
+                        let letter = ename
+                            .chars()
+                            .find(|c| c.is_ascii_alphanumeric())
+                            .unwrap_or('E')
+                            .to_ascii_uppercase()
+                            .to_string();
+                        ctx.fill_rounded(ix, iy, ix + 16.0, iy + 16.0, 4.0, rgba(255, 255, 255, 0.12));
+                        ctx.draw_text_center(
+                            &letter,
+                            &shared.formats.ui_10_semi,
+                            ix,
+                            iy,
+                            ix + 16.0,
+                            iy + 16.0,
+                            rgb_f(226, 232, 240),
+                        );
+                    }
+                    ui.hit_boxes.push(ChromeHitBox { rect: er, action: act });
+                    rx = er.0 - 2.0;
+                }
+                rx -= 4.0;
+            }
 
             let draw_pill = |rx: &mut f32, label: &str, act: ChromeHitAction, bg: D2D1_COLOR_F, border: D2D1_COLOR_F, fg: D2D1_COLOR_F, hit_boxes: &mut Vec<ChromeHitBox>| {
                 let w = ctx.measure_text_width(label, &shared.formats.ui_11_semi) + 16.0;
@@ -1074,21 +1101,29 @@ pub fn paint_window_d2d(
             } else if hover.as_ref() == Some(&ChromeHitAction::Omnibox) {
                 ctx.fill_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 4.0, rgba(255, 255, 255, 0.05));
             }
-            ctx.draw_icon_lock(omni_r.0 + 13.0, 52.0, rgb_f(130, 140, 158));
+            let lock_r = (omni_r.0 + 1.0, omni_r.1 + 1.0, omni_r.0 + 25.0, omni_r.3 - 1.0);
+            let lock_hov = hover.as_ref() == Some(&ChromeHitAction::SiteInfo);
+            if site_info_open {
+                ctx.fill_rounded(lock_r.0, lock_r.1, lock_r.2, lock_r.3, 3.0, rgba(255, 255, 255, 0.14));
+            } else if lock_hov {
+                ctx.fill_rounded(lock_r.0, lock_r.1, lock_r.2, lock_r.3, 3.0, rgba(255, 255, 255, 0.08));
+            }
+            let lock_col = if active_url.starts_with("https://") {
+                rgb_f(16, 185, 129)
+            } else if active_url.starts_with("http://") {
+                rgb_f(251, 191, 36)
+            } else {
+                rgb_f(130, 140, 158)
+            };
+            ctx.draw_icon_lock(omni_r.0 + 13.0, 52.0, lock_col);
             let text_l = omni_r.0 + 26.0;
             let text_r = omni_r.2 - 10.0;
             if omni_focused {
                 ui.omnibox.draw(
                     &ctx,
                     &shared.formats.ui_13,
-                    text_l,
-                    omni_r.1,
-                    text_r,
-                    omni_r.3,
-                    rgb_f(241, 245, 249),
-                    rgb_f(100, 116, 139),
-                    rgba(96, 165, 250, 0.35),
-                    rgb_f(241, 245, 249),
+                    (text_l, omni_r.1, text_r, omni_r.3),
+                    TextInputColors::DEFAULT_DARK,
                 );
             } else {
                 let (scheme, host, rest) = split_url_parts(&active_url);
@@ -1118,6 +1153,7 @@ pub fn paint_window_d2d(
                 }
             }
             ui.hit_boxes.push(ChromeHitBox { rect: omni_r, action: ChromeHitAction::Omnibox });
+            ui.hit_boxes.push(ChromeHitBox { rect: lock_r, action: ChromeHitAction::SiteInfo });
 
             if is_loading {
                 ctx.fill_rect(0.0, 68.0, width_dip * 0.62, 70.0, rgb_f(148, 163, 184));
@@ -1180,7 +1216,11 @@ pub fn paint_window_d2d(
                 let wfoc = ui.active_input == ChromeFocusedInput::DevWidth;
                 ctx.fill_rounded(wr.0, wr.1, wr.2, wr.3, 4.0, rgb_f(29, 33, 43));
                 ctx.stroke_rounded(wr.0, wr.1, wr.2, wr.3, 4.0, if wfoc { rgb_f(107, 157, 242) } else { rgb_f(47, 54, 68) }, 1.0);
-                ui.dev_width_input.draw(&ctx, &shared.formats.ui_11, wr.0 + 6.0, wr.1, wr.2 - 6.0, wr.3, rgb_f(238, 242, 248), rgb_f(100, 116, 139), rgba(96, 165, 250, 0.35), rgb_f(241, 245, 249));
+                let dev_inp_colors = TextInputColors {
+                    text: rgb_f(238, 242, 248),
+                    ..TextInputColors::DEFAULT_DARK
+                };
+                ui.dev_width_input.draw(&ctx, &shared.formats.ui_11, (wr.0 + 6.0, wr.1, wr.2 - 6.0, wr.3), dev_inp_colors);
                 ui.hit_boxes.push(ChromeHitBox { rect: wr, action: ChromeHitAction::DevWidth });
                 cx += 50.0;
 
@@ -1191,7 +1231,7 @@ pub fn paint_window_d2d(
                 let hfoc = ui.active_input == ChromeFocusedInput::DevHeight;
                 ctx.fill_rounded(hr.0, hr.1, hr.2, hr.3, 4.0, rgb_f(29, 33, 43));
                 ctx.stroke_rounded(hr.0, hr.1, hr.2, hr.3, 4.0, if hfoc { rgb_f(107, 157, 242) } else { rgb_f(47, 54, 68) }, 1.0);
-                ui.dev_height_input.draw(&ctx, &shared.formats.ui_11, hr.0 + 6.0, hr.1, hr.2 - 6.0, hr.3, rgb_f(238, 242, 248), rgb_f(100, 116, 139), rgba(96, 165, 250, 0.35), rgb_f(241, 245, 249));
+                ui.dev_height_input.draw(&ctx, &shared.formats.ui_11, (hr.0 + 6.0, hr.1, hr.2 - 6.0, hr.3), dev_inp_colors);
                 ui.hit_boxes.push(ChromeHitBox { rect: hr, action: ChromeHitAction::DevHeight });
                 cx += 56.0;
 
@@ -1373,49 +1413,53 @@ pub fn paint_window_d2d(
                     || st.tabs.iter().any(|t| t.id == sv.right_tab_id && t.url == NEWTAB_URL)
             });
             let s_ref = &mut *st;
-            if left_is_nt {
-                crate::speed_dial_ui::paint_speed_dial(
-                    &mut s_ref.speed_dial_ui,
-                    &ctx,
-                    rt,
-                    &shared,
-                    &mut s_ref.chrome_ui.bitmaps,
-                    &s_ref.speed_dial_tiles,
-                    &s_ref.speed_dial_suggestions,
-                    &s_ref.speed_dial_closed,
-                    &s_ref.speed_dial_recent,
-                    &sd_workspaces,
-                    &workspace_name,
-                    is_private,
-                    (0.0, st_top, dl, height_dip),
-                );
-            }
-            if right_is_nt {
-                crate::speed_dial_ui::paint_speed_dial(
-                    &mut s_ref.speed_dial_ui,
-                    &ctx,
-                    rt,
-                    &shared,
-                    &mut s_ref.chrome_ui.bitmaps,
-                    &s_ref.speed_dial_tiles,
-                    &s_ref.speed_dial_suggestions,
-                    &s_ref.speed_dial_closed,
-                    &s_ref.speed_dial_recent,
-                    &sd_workspaces,
-                    &workspace_name,
-                    is_private,
-                    (dr, st_top, width_dip, height_dip),
-                );
-            }
-            if !left_is_nt && !right_is_nt {
+            if left_is_nt || right_is_nt {
+                let sd_workspaces = build_sd_workspaces(s_ref);
+                if left_is_nt {
+                    crate::speed_dial_ui::paint_speed_dial(
+                        &mut s_ref.speed_dial_ui,
+                        &ctx,
+                        rt,
+                        &shared,
+                        &mut s_ref.chrome_ui.bitmaps,
+                        &s_ref.speed_dial_tiles,
+                        &s_ref.speed_dial_suggestions,
+                        &s_ref.speed_dial_closed,
+                        &s_ref.speed_dial_recent,
+                        &sd_workspaces,
+                        &workspace_name,
+                        is_private,
+                        (0.0, st_top, dl, height_dip),
+                    );
+                }
+                if right_is_nt {
+                    crate::speed_dial_ui::paint_speed_dial(
+                        &mut s_ref.speed_dial_ui,
+                        &ctx,
+                        rt,
+                        &shared,
+                        &mut s_ref.chrome_ui.bitmaps,
+                        &s_ref.speed_dial_tiles,
+                        &s_ref.speed_dial_suggestions,
+                        &s_ref.speed_dial_closed,
+                        &s_ref.speed_dial_recent,
+                        &sd_workspaces,
+                        &workspace_name,
+                        is_private,
+                        (dr, st_top, width_dip, height_dip),
+                    );
+                }
+                if s_ref.speed_dial_ui.needs_animation() {
+                    crate::window::start_chrome_vsync(hwnd);
+                }
+            } else {
                 s_ref.speed_dial_ui.hit_boxes.clear();
-            } else if s_ref.speed_dial_ui.needs_animation() {
-                crate::window::start_chrome_vsync(hwnd);
             }
         } else {
             let show_native_sd = active_url == NEWTAB_URL || ws_tabs.is_empty();
             if show_native_sd {
                 let s_ref = &mut *st;
+                let sd_workspaces = build_sd_workspaces(s_ref);
                 crate::speed_dial_ui::paint_speed_dial(
                     &mut s_ref.speed_dial_ui,
                     &ctx,
@@ -1445,11 +1489,15 @@ pub fn paint_window_d2d(
             return false;
         }
         true
+        })
     });
 
     if recreated {
         if let Ok(mut st) = state_rc.try_borrow_mut() {
             st.chrome_ui.bitmaps.clear();
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
         }
     }
 }
@@ -1542,7 +1590,19 @@ pub fn handle_chrome_click(action: ChromeHitAction, x_dip: f32, y_dip: f32, rect
             x: rect.0,
             y: rect.3 + 4.0,
         }),
-        ChromeHitAction::Shield => enqueue_event(AppEvent::ToggleShield),
+        ChromeHitAction::SiteInfo => enqueue_event(AppEvent::ToggleSiteInfoMenu {
+            anchor_left_dip: rect.0,
+        }),
+        ChromeHitAction::Shield => enqueue_event(AppEvent::ToggleShieldMenu {
+            anchor_right_dip: rect.2,
+        }),
+        ChromeHitAction::ExtensionsMenu => enqueue_event(AppEvent::ToggleExtensionsMenu {
+            anchor_right_dip: rect.2,
+        }),
+        ChromeHitAction::ExtensionButton(id) => enqueue_event(AppEvent::ActivateExtensionAction {
+            id,
+            anchor_right_dip: rect.2,
+        }),
         ChromeHitAction::DevPreset => enqueue_event(AppEvent::OpenDevPresetMenu {
             x: rect.0,
             y: rect.3 + 4.0,

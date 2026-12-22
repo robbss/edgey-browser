@@ -1,8 +1,7 @@
 use crate::app::SpeedDialSuggestion;
-use crate::d2d::{pt_in_rect, rgb_f, rgba, BitmapCache, D2dShared, DrawCtx, NativeTextInput};
+use crate::d2d::{pt_in_rect, rgb_f, rgba, BitmapCache, D2dShared, DrawCtx, NativeTextInput, TextInputColors};
 use crate::storage::SpeedDialTile;
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
@@ -972,37 +971,6 @@ fn display_host(url: &str) -> String {
     }
 }
 
-fn draw_pencil_icon(ctx: &DrawCtx<'_>, cx: f32, cy: f32, col: D2D1_COLOR_F) {
-    ctx.draw_polyline_round(
-        &[
-            (cx - 3.0, cy + 3.0),
-            (cx - 2.4, cy + 0.7),
-            (cx + 2.0, cy - 3.5),
-            (cx + 3.5, cy - 2.0),
-            (cx - 0.7, cy + 2.4),
-            (cx - 3.0, cy + 3.0),
-        ],
-        col,
-        1.15,
-    );
-}
-
-fn draw_centered_text(
-    ctx: &DrawCtx<'_>,
-    text: &str,
-    fmt: &IDWriteTextFormat,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    color: D2D1_COLOR_F,
-) {
-    let max_w = (right - left).max(1.0);
-    let tw = ctx.measure_text_width(text, fmt).min(max_w);
-    let tx = left + (max_w - tw) * 0.5;
-    ctx.draw_text(text, fmt, tx, top, right, bottom, color);
-}
-
 fn draw_tile_action_buttons(
     ui: &mut SpeedDialUiState,
     ctx: &DrawCtx<'_>,
@@ -1027,8 +995,7 @@ fn draw_tile_action_buttons(
         if ed_hov { rgba(255, 255, 255, 0.16) } else { rgba(12, 14, 19, 0.75) },
     );
     ctx.stroke_rounded(ed_r.0, ed_r.1, ed_r.2, ed_r.3, 4.0, rgba(255, 255, 255, 0.10), 1.0);
-    draw_pencil_icon(
-        ctx,
+    ctx.draw_icon_pencil(
         (ed_r.0 + ed_r.2) * 0.5,
         (ed_r.1 + ed_r.3) * 0.5,
         if ed_hov { rgb_f(248, 250, 252) } else { rgb_f(148, 163, 184) },
@@ -1100,7 +1067,7 @@ fn draw_icon_well(
         // Formats like mono_10 already have DWRITE_TEXT_ALIGNMENT_CENTER
         ctx.draw_text(label, badge_fmt, wl, wt, wr, wb, rgb_f(ar, ag, ab));
     } else {
-        draw_centered_text(ctx, label, badge_fmt, wl, wt, wr, wb, rgb_f(ar, ag, ab));
+        ctx.draw_text_center(label, badge_fmt, wl, wt, wr, wb, rgb_f(ar, ag, ab));
     }
 }
 
@@ -1284,7 +1251,7 @@ pub fn paint_speed_dial(
         );
     }
 
-    let folder_open = ui.open_folder.is_some() && !ui.form_open && !(ui.ws_menu_open && !is_private);
+    let folder_open = ui.open_folder.is_some() && !ui.form_open && (!ui.ws_menu_open || is_private);
     let overlay_open = ui.form_open || (ui.ws_menu_open && !is_private) || folder_open;
     let overlay_hover_act = ui.hover_action.clone();
     let hover_act = if overlay_open {
@@ -1366,8 +1333,7 @@ pub fn paint_speed_dial(
         rgb_f(148, 163, 184)
     };
     if is_private {
-        draw_centered_text(
-            ctx,
+        ctx.draw_text_center(
             ws_label,
             pill_fmt,
             ws_r.0 + 4.0,
@@ -1565,8 +1531,7 @@ pub fn paint_speed_dial(
                     tile_badge_fmt,
                     false,
                 );
-                draw_centered_text(
-                    ctx,
+                ctx.draw_text_center(
                     &t.title,
                     tile_title_fmt,
                     dr.0 + 8.0,
@@ -1580,8 +1545,7 @@ pub fn paint_speed_dial(
                     let pr = (cx - pw * 0.5, title_bot + 1.0, cx + pw * 0.5, host_bot + 2.0);
                     ctx.fill_rounded(pr.0, pr.1, pr.2, pr.3, 6.0, rgba(96, 165, 250, 0.22));
                     ctx.stroke_rounded(pr.0, pr.1, pr.2, pr.3, 6.0, rgba(147, 197, 253, 0.55), 1.0);
-                    draw_centered_text(
-                        ctx,
+                    ctx.draw_text_center(
                         pill,
                         &shared.formats.ui_10_lead,
                         pr.0,
@@ -1591,8 +1555,7 @@ pub fn paint_speed_dial(
                         rgb_f(191, 219, 254),
                     );
                 } else {
-                    draw_centered_text(
-                        ctx,
+                    ctx.draw_text_center(
                         &host,
                         meta_fmt,
                         dr.0 + 8.0,
@@ -1650,8 +1613,7 @@ pub fn paint_speed_dial(
                         );
                     }
                 }
-                draw_centered_text(
-                    ctx,
+                ctx.draw_text_center(
                     name,
                     tile_title_fmt,
                     dr.0 + 8.0,
@@ -1665,8 +1627,7 @@ pub fn paint_speed_dial(
                     let pr = (cx - pw * 0.5, title_bot + 1.0, cx + pw * 0.5, host_bot + 2.0);
                     ctx.fill_rounded(pr.0, pr.1, pr.2, pr.3, 6.0, rgba(96, 165, 250, 0.22));
                     ctx.stroke_rounded(pr.0, pr.1, pr.2, pr.3, 6.0, rgba(147, 197, 253, 0.55), 1.0);
-                    draw_centered_text(
-                        ctx,
+                    ctx.draw_text_center(
                         pill,
                         &shared.formats.ui_10_lead,
                         pr.0,
@@ -1681,8 +1642,7 @@ pub fn paint_speed_dial(
                     } else {
                         format!("{} sites", items.len())
                     };
-                    draw_centered_text(
-                        ctx,
+                    ctx.draw_text_center(
                         &count_lbl,
                         meta_fmt,
                         dr.0 + 8.0,
@@ -1832,8 +1792,7 @@ pub fn paint_speed_dial(
             ctx.fill_rounded(add_r.0, add_r.1, add_r.2, add_r.3, 6.0, rgba(255, 255, 255, 0.05));
             ctx.stroke_rounded(add_r.0, add_r.1, add_r.2, add_r.3, 6.0, rgba(255, 255, 255, 0.08), 1.0);
         }
-        draw_centered_text(
-            ctx,
+        ctx.draw_text_center(
             add_lbl,
             pill_fmt,
             add_r.0,
@@ -2156,8 +2115,7 @@ pub fn paint_speed_dial(
                         if add_hov { rgba(255, 255, 255, 0.22) } else { rgba(255, 255, 255, 0.10) },
                         1.0,
                     );
-                    draw_centered_text(
-                        ctx,
+                    ctx.draw_text_center(
                         add_lbl,
                         pill_fmt,
                         add_r.0,
@@ -2192,14 +2150,12 @@ pub fn paint_speed_dial(
                         ui.folder_rename_input.draw(
                             ctx,
                             &shared.formats.ui_13_semi,
-                            inp_r.0 + 8.0,
-                            inp_r.1,
-                            inp_r.2 - 8.0,
-                            inp_r.3,
-                            rgb_f(241, 245, 249),
-                            rgb_f(92, 102, 122),
-                            rgba(96, 165, 250, 0.35),
-                            rgb_f(248, 250, 252),
+                            (inp_r.0 + 8.0, inp_r.1, inp_r.2 - 8.0, inp_r.3),
+                            TextInputColors {
+                                placeholder: rgb_f(92, 102, 122),
+                                caret: rgb_f(248, 250, 252),
+                                ..TextInputColors::DEFAULT_DARK
+                            },
                         );
                         ui.hit_boxes.push(SdHitBox {
                             rect: inp_r,
@@ -2214,8 +2170,7 @@ pub fn paint_speed_dial(
                             5.0,
                             if save_hov { rgb_f(241, 245, 249) } else { rgb_f(226, 232, 240) },
                         );
-                        draw_centered_text(
-                            ctx,
+                        ctx.draw_text_center(
                             "Save",
                             pill_fmt,
                             save_r.0,
@@ -2251,8 +2206,7 @@ pub fn paint_speed_dial(
                             mt + pad + header_row_h,
                             rgb_f(241, 245, 249),
                         );
-                        draw_pencil_icon(
-                            ctx,
+                        ctx.draw_icon_pencil(
                             pill_r.2 - 9.0,
                             (pill_r.1 + pill_r.3) * 0.5,
                             if title_hov { rgb_f(226, 232, 240) } else { rgb_f(102, 112, 133) },
@@ -2494,14 +2448,13 @@ pub fn paint_speed_dial(
                     inp.draw(
                         ctx,
                         pill_fmt,
-                        r.0 + 10.0,
-                        r.1,
-                        r.2 - 10.0,
-                        r.3,
-                        rgb_f(238, 242, 248),
-                        rgb_f(92, 102, 122),
-                        rgba(96, 165, 250, 0.35),
-                        rgb_f(248, 250, 252),
+                        (r.0 + 10.0, r.1, r.2 - 10.0, r.3),
+                        TextInputColors {
+                            text: rgb_f(238, 242, 248),
+                            placeholder: rgb_f(92, 102, 122),
+                            caret: rgb_f(248, 250, 252),
+                            ..TextInputColors::DEFAULT_DARK
+                        },
                     );
                 };
 
@@ -2526,8 +2479,7 @@ pub fn paint_speed_dial(
                     ctx.fill_rounded(can_r.0, can_r.1, can_r.2, can_r.3, 6.0, rgba(255, 255, 255, 0.08));
                 }
                 ctx.stroke_rounded(can_r.0, can_r.1, can_r.2, can_r.3, 6.0, rgba(255, 255, 255, 0.14), 1.0);
-                draw_centered_text(
-                    ctx,
+                ctx.draw_text_center(
                     "Cancel",
                     pill_fmt,
                     can_r.0,
@@ -2548,8 +2500,7 @@ pub fn paint_speed_dial(
                     6.0,
                     if sub_hov { rgb_f(241, 245, 249) } else { rgb_f(226, 232, 240) },
                 );
-                draw_centered_text(
-                    ctx,
+                ctx.draw_text_center(
                     submit_lbl,
                     rail_title_fmt,
                     sub_r.0,
@@ -2644,8 +2595,7 @@ pub fn paint_speed_dial(
                             if add_hov { rgb_f(226, 232, 240) } else { rgba(255, 255, 255, 0.14) },
                             1.0,
                         );
-                        draw_centered_text(
-                            ctx,
+                        ctx.draw_text_center(
                             "+ Add",
                             &shared.formats.ui_11,
                             add_r.0,
@@ -2846,14 +2796,13 @@ pub fn paint_speed_dial(
                 ui.ws_new_input.draw(
                     ctx,
                     &shared.formats.ui_11,
-                    inp_r.0 + 8.0,
-                    inp_r.1,
-                    inp_r.2 - 8.0,
-                    inp_r.3,
-                    rgb_f(238, 242, 248),
-                    rgb_f(92, 102, 122),
-                    rgba(96, 165, 250, 0.35),
-                    rgb_f(248, 250, 252),
+                    (inp_r.0 + 8.0, inp_r.1, inp_r.2 - 8.0, inp_r.3),
+                    TextInputColors {
+                        text: rgb_f(238, 242, 248),
+                        placeholder: rgb_f(92, 102, 122),
+                        caret: rgb_f(248, 250, 252),
+                        ..TextInputColors::DEFAULT_DARK
+                    },
                 );
                 if interactive {
                     ui.hit_boxes.push(SdHitBox {
@@ -2878,8 +2827,7 @@ pub fn paint_speed_dial(
                         rgba(255, 255, 255, 0.06)
                     },
                 );
-                draw_centered_text(
-                    ctx,
+                ctx.draw_text_center(
                     "Create",
                     &shared.formats.ui_11_semi,
                     btn_r.0,

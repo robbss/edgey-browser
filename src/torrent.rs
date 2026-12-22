@@ -4,7 +4,7 @@ use librqbit::{
     TorrentStatsState,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -56,28 +56,37 @@ fn ensure_engine() -> &'static mpsc::UnboundedSender<TorrentCmd> {
     TORRENT_TX.get_or_init(|| {
         let (tx, mut rx) = mpsc::unbounded_channel::<TorrentCmd>();
         std::thread::spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
-            else {
-                return;
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("[edgey] Failed to start torrent runtime: {e}");
+                    return;
+                }
             };
             rt.block_on(async move {
                 let downloads_dir = default_downloads_dir();
-                let mut opts = SessionOptions::default();
-                opts.fastresume = false;
-                opts.persistence = None;
-                opts.listen = None;
-                opts.dht = Some(DhtSessionConfig {
+                let opts = SessionOptions {
+                    fastresume: false,
                     persistence: None,
+                    listen: None,
+                    dht: Some(DhtSessionConfig {
+                        persistence: None,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                });
-                let Ok(session): Result<Arc<Session>, _> =
-                    Session::new_with_opts(downloads_dir.clone(), opts).await
-                else {
-                    return;
                 };
+                let session: Arc<Session> =
+                    match Session::new_with_opts(downloads_dir.clone(), opts).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("[edgey] Failed to initialize torrent session: {e}");
+                            return;
+                        }
+                    };
 
                 let mut auto_paused_ids: HashSet<usize> = HashSet::new();
                 let mut manual_seed_ids: HashSet<usize> = HashSet::new();
@@ -151,7 +160,7 @@ fn ensure_engine() -> &'static mpsc::UnboundedSender<TorrentCmd> {
 
 async fn emit_snapshot(
     session: &Arc<Session>,
-    downloads_dir: &PathBuf,
+    downloads_dir: &Path,
     auto_paused_ids: &mut HashSet<usize>,
     manual_seed_ids: &HashSet<usize>,
     had_any: &mut bool,
@@ -207,10 +216,10 @@ async fn emit_snapshot(
         let can_resume = is_paused || (stats.finished && !is_live);
 
         let candidate = downloads_dir.join(&name);
-        let output_path = if !name.is_empty() && candidate.exists() {
+        let output_path = if !name.is_empty() && tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
             candidate
         } else {
-            downloads_dir.clone()
+            downloads_dir.to_path_buf()
         };
 
         snaps.push(TorrentSnapshot {

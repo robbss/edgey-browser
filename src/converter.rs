@@ -2,9 +2,18 @@ use crate::app::{enqueue_bg_event, BgEvent};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FX_REFRESH_INTERVAL_SECS: i64 = 86_400;
+static FX_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct FxFetchGuard;
+impl Drop for FxFetchGuard {
+    fn drop(&mut self) {
+        FX_FETCH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversionResult {
@@ -121,10 +130,9 @@ pub fn evaluate_conversion(
 fn eval_color(s: &str) -> Option<ConversionResult> {
     let (r, g, b) = if let Some(hex) = s.strip_prefix('#') {
         if hex.len() == 3 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-            let cs: Vec<char> = hex.chars().collect();
-            let r = u8::from_str_radix(&format!("{}{}", cs[0], cs[0]), 16).ok()?;
-            let g = u8::from_str_radix(&format!("{}{}", cs[1], cs[1]), 16).ok()?;
-            let b = u8::from_str_radix(&format!("{}{}", cs[2], cs[2]), 16).ok()?;
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
             (r, g, b)
         } else if hex.len() == 6 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -264,11 +272,17 @@ fn eval_tz_conversion(s: &str) -> Option<ConversionResult> {
     }
     match ampm {
         Some("am") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
             if hour == 12 {
                 hour = 0;
             }
         }
         Some("pm") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
             if hour < 12 {
                 hour += 12;
             }
@@ -319,12 +333,18 @@ fn eval_imperial_height(s: &str) -> Option<ConversionResult> {
     } else {
         in_str.parse().ok()?
     };
+    if !ft.is_finite() || !inches.is_finite() {
+        return None;
+    }
     let total_in = ft * 12.0 + inches;
     let (val, unit) = match target {
         "cm" => (total_in * 2.54, "cm"),
         "m" => (total_in * 0.0254, "m"),
         _ => (total_in, "in"),
     };
+    if !val.is_finite() {
+        return None;
+    }
     let fmt = format_num(val);
     Some(ConversionResult {
         kind: "Conv",
@@ -474,6 +494,9 @@ fn eval_unit_or_currency(
             'K' => c + 273.15,
             _ => return None,
         };
+        if !out.is_finite() {
+            return None;
+        }
         let fmt = format_num(out);
         let sym = |ch: char| if ch == 'K' { "K" } else { if ch == 'C' { "°C" } else { "°F" } };
         return Some(ConversionResult {
@@ -489,6 +512,9 @@ fn eval_unit_or_currency(
     if let (Some((fd, ff, fl)), Some((td, tf, tl))) = (unit_factor(&from_raw), unit_factor(to_raw)) {
         if fd == td {
             let out = val * ff / tf;
+            if !out.is_finite() {
+                return None;
+            }
             let fmt = format_num(out);
             return Some(ConversionResult {
                 kind: "Conv",
@@ -506,6 +532,9 @@ fn eval_unit_or_currency(
             (fx_rate(&from_raw, live_rates), fx_rate(to_raw, live_rates))
         {
             let out = (val / fr) * tr;
+            if !out.is_finite() {
+                return None;
+            }
             let fu = from_raw.to_ascii_uppercase();
             let tu = to_raw.to_ascii_uppercase();
             let fmt = format!("{out:.2}");
@@ -552,44 +581,57 @@ pub fn refresh_fx_rates_async(last_updated: i64) {
         return;
     }
 
-    std::thread::spawn(move || {
-        let out = Command::new("curl.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "--max-time",
-                "8",
-                "-fsSL",
-                "https://api.frankfurter.dev/v1/latest?base=EUR",
-            ])
-            .output();
-        let Ok(out) = out else { return };
-        if !out.status.success() || out.stdout.is_empty() {
-            return;
-        }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-            return;
-        };
-        let Some(rates_obj) = val.get("rates").and_then(|v| v.as_object()) else {
-            return;
-        };
-        let mut map = HashMap::new();
-        map.insert("EUR".to_string(), 1.0);
-        for (k, v) in rates_obj {
-            if let Some(num) = v.as_f64() {
-                if num > 0.0 && num.is_finite() {
-                    map.insert(k.to_ascii_uppercase(), num);
+    if FX_FETCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("edgey-fx-refresh".to_string())
+        .spawn(move || {
+            let _guard = FxFetchGuard;
+            let out = Command::new("curl.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "--max-time",
+                    "8",
+                    "-fsSL",
+                    "https://api.frankfurter.dev/v1/latest?base=EUR",
+                ])
+                .output();
+            let Ok(out) = out else { return };
+            if !out.status.success() || out.stdout.is_empty() {
+                return;
+            }
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+                return;
+            };
+            let Some(rates_obj) = val.get("rates").and_then(|v| v.as_object()) else {
+                return;
+            };
+            let mut map = HashMap::new();
+            map.insert("EUR".to_string(), 1.0);
+            for (k, v) in rates_obj {
+                if let Some(num) = v.as_f64() {
+                    if num > 0.0 && num.is_finite() {
+                        map.insert(k.to_ascii_uppercase(), num);
+                    }
                 }
             }
-        }
-        if map.len() > 5 {
-            if let Ok(rates_json) = serde_json::to_string(&map) {
-                enqueue_bg_event(BgEvent::FxRatesUpdated {
-                    rates_json,
-                    fetched_at: now,
-                });
+            if map.len() > 5 {
+                if let Ok(rates_json) = serde_json::to_string(&map) {
+                    enqueue_bg_event(BgEvent::FxRatesUpdated {
+                        rates_json,
+                        fetched_at: now,
+                    });
+                }
             }
-        }
-    });
+        });
+    if spawned.is_err() {
+        FX_FETCH_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

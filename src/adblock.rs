@@ -7,9 +7,12 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+type PendingEngineSlot = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
@@ -36,6 +39,10 @@ pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
         "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
     ),
 ];
+pub const COOKIE_FILTER_LISTS: &[(&str, &str)] = &[(
+    "easylist-cookie.txt",
+    "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+)];
 static FILTER_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct InFlightGuard;
@@ -56,9 +63,112 @@ const STRICT_POPUP_HOSTS: &[&str] = &[
 ];
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let d = domain.trim().to_ascii_lowercase();
-    h == d || h.ends_with(&format!(".{d}"))
+    let h = host.trim();
+    let d = domain.trim();
+    if h.len() < d.len() {
+        return false;
+    }
+    if h.len() == d.len() {
+        return h.eq_ignore_ascii_case(d);
+    }
+    let split = h.len() - d.len();
+    h.as_bytes()[split - 1] == b'.' && h[split..].eq_ignore_ascii_case(d)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedCategory {
+    Scripts,
+    Trackers,
+    Images,
+    Media,
+    Frames,
+    Popups,
+    Other,
+}
+
+impl BlockedCategory {
+    pub fn from_resource_type(res_type: &str) -> Self {
+        match res_type {
+            "script" => Self::Scripts,
+            "xmlhttprequest" | "ping" | "websocket" => Self::Trackers,
+            "image" => Self::Images,
+            "media" => Self::Media,
+            "document" => Self::Frames,
+            "popup" => Self::Popups,
+            _ => Self::Other,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Scripts => "Ad scripts",
+            Self::Trackers => "Trackers & beacons",
+            Self::Images => "Banner images & pixels",
+            Self::Media => "Video & media ads",
+            Self::Frames => "Ad frames",
+            Self::Popups => "Popups & redirects",
+            Self::Other => "Other requests",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockedBreakdown {
+    pub scripts: u32,
+    pub trackers: u32,
+    pub images: u32,
+    pub media: u32,
+    pub frames: u32,
+    pub popups: u32,
+    pub other: u32,
+}
+
+impl BlockedBreakdown {
+    pub fn record(&mut self, cat: BlockedCategory) {
+        match cat {
+            BlockedCategory::Scripts => self.scripts = self.scripts.saturating_add(1),
+            BlockedCategory::Trackers => self.trackers = self.trackers.saturating_add(1),
+            BlockedCategory::Images => self.images = self.images.saturating_add(1),
+            BlockedCategory::Media => self.media = self.media.saturating_add(1),
+            BlockedCategory::Frames => self.frames = self.frames.saturating_add(1),
+            BlockedCategory::Popups => self.popups = self.popups.saturating_add(1),
+            BlockedCategory::Other => self.other = self.other.saturating_add(1),
+        }
+    }
+
+    pub fn total(&self) -> u32 {
+        self.scripts
+            .saturating_add(self.trackers)
+            .saturating_add(self.images)
+            .saturating_add(self.media)
+            .saturating_add(self.frames)
+            .saturating_add(self.popups)
+            .saturating_add(self.other)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn non_zero_rows(&self) -> Vec<(BlockedCategory, u32)> {
+        let mut rows = Vec::new();
+        let candidates = [
+            (BlockedCategory::Scripts, self.scripts),
+            (BlockedCategory::Trackers, self.trackers),
+            (BlockedCategory::Images, self.images),
+            (BlockedCategory::Media, self.media),
+            (BlockedCategory::Frames, self.frames),
+            (BlockedCategory::Popups, self.popups),
+            (BlockedCategory::Other, self.other),
+        ];
+        for (cat, count) in candidates {
+            if count > 0 {
+                rows.push((cat, count));
+            }
+        }
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows
+    }
 }
 
 pub struct AdblockService {
@@ -67,8 +177,11 @@ pub struct AdblockService {
     cache_dir: Option<PathBuf>,
     paused_hosts: RwLock<HashSet<String>>,
     has_paused_hosts: AtomicBool,
+    paused_tabs: RwLock<HashSet<u64>>,
+    has_paused_tabs: AtomicBool,
     loaded_from_cache: RwLock<bool>,
-    pending_engine: Arc<Mutex<Option<(Vec<u8>, bool)>>>,
+    block_cookie_banners: Arc<AtomicBool>,
+    pending_engine: PendingEngineSlot,
     has_pending_engine: Arc<AtomicBool>,
 }
 
@@ -76,24 +189,40 @@ impl AdblockService {
     #[cfg(test)]
     pub fn new(filters_dir: Option<&Path>) -> Self {
         let cache_dir = filters_dir.and_then(|d| d.parent().map(|p| p.to_path_buf()));
-        let (engine, from_cache) = load_or_build_engine(filters_dir, cache_dir.as_deref());
+        let (engine, from_cache) = load_or_build_engine(filters_dir, cache_dir.as_deref(), false);
         Self {
             engine: RwLock::new(engine),
             filters_dir: filters_dir.map(|p| p.to_path_buf()),
             cache_dir,
             paused_hosts: RwLock::new(HashSet::new()),
             has_paused_hosts: AtomicBool::new(false),
+            paused_tabs: RwLock::new(HashSet::new()),
+            has_paused_tabs: AtomicBool::new(false),
             loaded_from_cache: RwLock::new(from_cache),
+            block_cookie_banners: Arc::new(AtomicBool::new(false)),
             pending_engine: Arc::new(Mutex::new(None)),
             has_pending_engine: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn new_async(filters_dir: Option<&Path>) -> Arc<Self> {
+    pub fn new_async(
+        filters_dir: Option<&Path>,
+        initial_paused_hosts: &[String],
+        block_cookie_banners: bool,
+    ) -> Rc<Self> {
         let fdir = filters_dir.map(|p| p.to_path_buf());
         let cache_dir = fdir.as_ref().and_then(|d| d.parent().map(|p| p.to_path_buf()));
+        let mut paused_set = HashSet::new();
+        for h in initial_paused_hosts {
+            let clean = h.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                paused_set.insert(clean);
+            }
+        }
+        let has_paused = !paused_set.is_empty();
         let pending_engine = Arc::new(Mutex::new(None));
         let has_pending_engine = Arc::new(AtomicBool::new(false));
+        let cookies_flag = Arc::new(AtomicBool::new(block_cookie_banners));
         let pending_bg = pending_engine.clone();
         let flag_bg = has_pending_engine.clone();
         let fdir_bg = fdir.clone();
@@ -101,23 +230,64 @@ impl AdblockService {
         std::thread::Builder::new()
             .name("edgey-adblock-init".to_string())
             .spawn(move || {
-                let payload = load_or_build_engine_bytes(fdir_bg.as_deref(), cdir_bg.as_deref());
+                let payload = load_or_build_engine_bytes(
+                    fdir_bg.as_deref(),
+                    cdir_bg.as_deref(),
+                    block_cookie_banners,
+                );
                 if let Ok(mut pending) = pending_bg.lock() {
                     *pending = Some(payload);
                     flag_bg.store(true, Ordering::Release);
                 }
             })
             .ok();
-        Arc::new(Self {
+        Rc::new(Self {
             engine: RwLock::new(Engine::default()),
             filters_dir: fdir,
             cache_dir,
-            paused_hosts: RwLock::new(HashSet::new()),
-            has_paused_hosts: AtomicBool::new(false),
+            paused_hosts: RwLock::new(paused_set),
+            has_paused_hosts: AtomicBool::new(has_paused),
+            paused_tabs: RwLock::new(HashSet::new()),
+            has_paused_tabs: AtomicBool::new(false),
             loaded_from_cache: RwLock::new(false),
+            block_cookie_banners: cookies_flag,
             pending_engine,
             has_pending_engine,
         })
+    }
+
+    pub fn set_cookie_banners_enabled(&self, enabled: bool) {
+        self.block_cookie_banners.store(enabled, Ordering::Release);
+    }
+
+    pub fn reload_async(&self) {
+        let fdir = self.filters_dir.clone();
+        let handle = self.reload_handle();
+        std::thread::Builder::new()
+            .name("edgey-adblock-reload".to_string())
+            .spawn(move || {
+                let include_cookies = handle.block_cookie_banners.load(Ordering::Acquire);
+                let (engine, _) = build_engine_from_disk(fdir.as_deref(), include_cookies);
+                let stamp = compute_filters_stamp(fdir.as_deref(), include_cookies);
+                let bytes = engine.serialize();
+                if let Some(ref cdir) = handle.cache_dir {
+                    write_engine_cache(cdir, &bytes, &stamp);
+                }
+                if let Ok(mut pending) = handle.pending_engine.lock() {
+                    *pending = Some((bytes, false));
+                    handle.has_pending_engine.store(true, Ordering::Release);
+                }
+                enqueue_bg_event(BgEvent::AdblockListsDownloaded {
+                    ok: true,
+                    message: if include_cookies {
+                        "Cookie banner blocking enabled".to_string()
+                    } else {
+                        "Cookie banner blocking disabled".to_string()
+                    },
+                    manual: false,
+                });
+            })
+            .ok();
     }
 
     fn apply_pending_engine(&self) {
@@ -152,6 +322,7 @@ impl AdblockService {
             cache_dir: self.cache_dir.clone(),
             pending_engine: self.pending_engine.clone(),
             has_pending_engine: self.has_pending_engine.clone(),
+            block_cookie_banners: self.block_cookie_banners.clone(),
         }
     }
 
@@ -162,9 +333,10 @@ impl AdblockService {
 
     /// Rebuilds the engine from disk filters and updates `engine.dat`. Returns count of `.txt` files loaded.
     pub fn reload(&self) -> usize {
-        let (engine, count) = build_engine_from_disk(self.filters_dir.as_deref());
+        let include_cookies = self.block_cookie_banners.load(Ordering::Acquire);
+        let (engine, count) = build_engine_from_disk(self.filters_dir.as_deref(), include_cookies);
         if let Some(ref cdir) = self.cache_dir {
-            let stamp = compute_filters_stamp(self.filters_dir.as_deref());
+            let stamp = compute_filters_stamp(self.filters_dir.as_deref(), include_cookies);
             save_engine_cache(&engine, cdir, &stamp);
         }
         if let Ok(mut guard) = self.engine.write() {
@@ -224,6 +396,49 @@ impl AdblockService {
             .read()
             .map(|set| !set.contains(&h))
             .unwrap_or(true)
+    }
+
+    pub fn is_tab_paused(&self, tab_id: u64) -> bool {
+        if !self.has_paused_tabs.load(Ordering::Relaxed) || tab_id == 0 {
+            return false;
+        }
+        self.paused_tabs
+            .read()
+            .map(|set| set.contains(&tab_id))
+            .unwrap_or(false)
+    }
+
+    pub fn is_enabled_for(&self, tab_id: u64, host: &str) -> bool {
+        !self.is_tab_paused(tab_id) && self.is_host_enabled(host)
+    }
+
+    /// Toggles ad-blocking for `tab_id` and returns the new enabled state (`true` = active).
+    pub fn toggle_tab(&self, tab_id: u64) -> bool {
+        if tab_id == 0 {
+            return true;
+        }
+        if let Ok(mut set) = self.paused_tabs.write() {
+            let enabled = if !set.insert(tab_id) {
+                set.remove(&tab_id);
+                true
+            } else {
+                false
+            };
+            self.has_paused_tabs.store(!set.is_empty(), Ordering::Relaxed);
+            return enabled;
+        }
+        true
+    }
+
+    pub fn clear_tab_pause(&self, tab_id: u64) {
+        if !self.has_paused_tabs.load(Ordering::Relaxed) || tab_id == 0 {
+            return;
+        }
+        if let Ok(mut set) = self.paused_tabs.write() {
+            if set.remove(&tab_id) {
+                self.has_paused_tabs.store(!set.is_empty(), Ordering::Relaxed);
+            }
+        }
     }
 
     /// Toggles ad-blocking for `host` and returns the new enabled state (`true` = active).
@@ -325,6 +540,7 @@ impl AdblockService {
 
     /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
     pub fn cosmetic_hide_css(&self, page_url: &str, page_host: &str) -> Option<String> {
+        self.apply_pending_engine();
         if !self.is_host_enabled(page_host) {
             return None;
         }
@@ -377,7 +593,7 @@ impl AdblockService {
         let mut rules = self.list_zapper_rules();
         if !rules.iter().any(|r| r == &rule) {
             rules.push(rule.clone());
-            let _ = fs::write(&path, rules.join("\n") + "\n");
+            let _ = crate::config::atomic_write(&path, (rules.join("\n") + "\n").as_bytes());
             let _ = self.reload();
         }
         Some(rule)
@@ -393,14 +609,12 @@ impl AdblockService {
             .into_iter()
             .filter(|r| r != target)
             .collect();
-        let _ = fs::write(
-            &path,
-            if rules.is_empty() {
-                String::new()
-            } else {
-                rules.join("\n") + "\n"
-            },
-        );
+        let data = if rules.is_empty() {
+            String::new()
+        } else {
+            rules.join("\n") + "\n"
+        };
+        let _ = crate::config::atomic_write(&path, data.as_bytes());
         let _ = self.reload();
         true
     }
@@ -409,9 +623,6 @@ impl AdblockService {
         let Some(path) = self.zapper_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let mut clean: Vec<String> = Vec::new();
         for r in rules {
             let t = r.trim();
@@ -419,20 +630,110 @@ impl AdblockService {
                 clean.push(t.to_string());
             }
         }
-        let _ = fs::write(
-            &path,
-            if clean.is_empty() {
-                String::new()
-            } else {
-                clean.join("\n") + "\n"
-            },
-        );
+        let data = if clean.is_empty() {
+            String::new()
+        } else {
+            clean.join("\n") + "\n"
+        };
+        let _ = crate::config::atomic_write(&path, data.as_bytes());
         let _ = self.reload();
+    }
+
+    fn allowlist_path(&self) -> Option<PathBuf> {
+        self.filters_dir
+            .as_ref()
+            .map(|d| d.join("custom_allowlist.txt"))
+    }
+
+    pub fn list_allowed_domains(&self) -> Vec<String> {
+        let Some(path) = self.allowlist_path() else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('!'))
+            .filter_map(|l| {
+                let d = l.strip_prefix("@@||")?.strip_suffix('^')?;
+                if d.is_empty() {
+                    None
+                } else {
+                    Some(d.to_string())
+                }
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn allow_domain(&self, domain: &str) -> Option<String> {
+        let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if d.is_empty() || d.contains('/') || d.contains(' ') {
+            return None;
+        }
+        let path = self.allowlist_path()?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut domains = self.list_allowed_domains();
+        if !domains.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
+            domains.push(d.clone());
+            domains.sort();
+            let content = domains
+                .iter()
+                .map(|x| format!("@@||{x}^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let _ = crate::config::atomic_write(&path, content.as_bytes());
+            let _ = self.reload();
+        }
+        Some(d)
+    }
+
+    pub fn remove_allowed_domain(&self, domain: &str) -> bool {
+        let Some(path) = self.allowlist_path() else {
+            return false;
+        };
+        let target = domain.trim().to_ascii_lowercase();
+        let domains: Vec<String> = self
+            .list_allowed_domains()
+            .into_iter()
+            .filter(|x| !x.eq_ignore_ascii_case(&target))
+            .collect();
+        let data = if domains.is_empty() {
+            String::new()
+        } else {
+            domains
+                .iter()
+                .map(|x| format!("@@||{x}^"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        let _ = crate::config::atomic_write(&path, data.as_bytes());
+        let _ = self.reload();
+        true
     }
 }
 
-fn load_or_build_engine_bytes(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Vec<u8>, bool) {
-    let stamp = compute_filters_stamp(filters_dir);
+fn is_cookie_filter_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            COOKIE_FILTER_LISTS
+                .iter()
+                .any(|(cname, _)| name.eq_ignore_ascii_case(cname))
+        })
+}
+
+fn load_or_build_engine_bytes(
+    filters_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    include_cookie_banners: bool,
+) -> (Vec<u8>, bool) {
+    let stamp = compute_filters_stamp(filters_dir, include_cookie_banners);
 
     if let Some(cdir) = cache_dir {
         let dat_path = cdir.join(CACHE_ENGINE_FILE);
@@ -445,19 +746,21 @@ fn load_or_build_engine_bytes(filters_dir: Option<&Path>, cache_dir: Option<&Pat
         }
     }
 
-    let (engine, _) = build_engine_from_disk(filters_dir);
+    let (engine, _) = build_engine_from_disk(filters_dir, include_cookie_banners);
     let bytes = engine.serialize();
     if let Some(cdir) = cache_dir {
-        let _ = fs::create_dir_all(cdir);
-        let _ = fs::write(cdir.join(CACHE_ENGINE_FILE), &bytes);
-        let _ = fs::write(cdir.join(CACHE_STAMP_FILE), &stamp);
+        write_engine_cache(cdir, &bytes, &stamp);
     }
     (bytes, false)
 }
 
 #[cfg(test)]
-fn load_or_build_engine(filters_dir: Option<&Path>, cache_dir: Option<&Path>) -> (Engine, bool) {
-    let stamp = compute_filters_stamp(filters_dir);
+fn load_or_build_engine(
+    filters_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    include_cookie_banners: bool,
+) -> (Engine, bool) {
+    let stamp = compute_filters_stamp(filters_dir, include_cookie_banners);
 
     if let Some(cdir) = cache_dir {
         let dat_path = cdir.join(CACHE_ENGINE_FILE);
@@ -473,14 +776,17 @@ fn load_or_build_engine(filters_dir: Option<&Path>, cache_dir: Option<&Path>) ->
         }
     }
 
-    let (engine, _) = build_engine_from_disk(filters_dir);
+    let (engine, _) = build_engine_from_disk(filters_dir, include_cookie_banners);
     if let Some(cdir) = cache_dir {
         save_engine_cache(&engine, cdir, &stamp);
     }
     (engine, false)
 }
 
-fn build_engine_from_disk(filters_dir: Option<&Path>) -> (Engine, usize) {
+fn build_engine_from_disk(
+    filters_dir: Option<&Path>,
+    include_cookie_banners: bool,
+) -> (Engine, usize) {
     let mut filter_set = FilterSet::new(false);
     let opts = ParseOptions::default();
     filter_set.add_filter_list(DEFAULT_FILTERS.to_string(), opts);
@@ -495,6 +801,9 @@ fn build_engine_from_disk(filters_dir: Option<&Path>) -> (Engine, usize) {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
                 {
+                    if !include_cookie_banners && is_cookie_filter_filename(&path) {
+                        continue;
+                    }
                     if let Ok(content) = fs::read_to_string(&path) {
                         filter_set.add_filter_list(content, opts);
                         file_count += 1;
@@ -507,15 +816,21 @@ fn build_engine_from_disk(filters_dir: Option<&Path>) -> (Engine, usize) {
     (Engine::new_with_filter_set(filter_set), file_count)
 }
 
-fn save_engine_cache(engine: &Engine, cache_dir: &Path, stamp: &str) {
-    let _ = fs::create_dir_all(cache_dir);
-    let bytes = engine.serialize();
-    let _ = fs::write(cache_dir.join(CACHE_ENGINE_FILE), bytes);
-    let _ = fs::write(cache_dir.join(CACHE_STAMP_FILE), stamp);
+fn write_engine_cache(cache_dir: &Path, bytes: &[u8], stamp: &str) {
+    let _ = crate::config::atomic_write(&cache_dir.join(CACHE_ENGINE_FILE), bytes);
+    let _ = crate::config::atomic_write(&cache_dir.join(CACHE_STAMP_FILE), stamp.as_bytes());
 }
 
-fn compute_filters_stamp(filters_dir: Option<&Path>) -> String {
-    let mut parts = vec![format!("v1:default={}", DEFAULT_FILTERS.len())];
+fn save_engine_cache(engine: &Engine, cache_dir: &Path, stamp: &str) {
+    let bytes = engine.serialize();
+    write_engine_cache(cache_dir, &bytes, stamp);
+}
+
+fn compute_filters_stamp(filters_dir: Option<&Path>, include_cookie_banners: bool) -> String {
+    let mut parts = vec![format!(
+        "v2:default={}:cookies={include_cookie_banners}",
+        DEFAULT_FILTERS.len()
+    )];
     if let Some(dir) = filters_dir {
         let mut files = Vec::new();
         if let Ok(entries) = fs::read_dir(dir) {
@@ -589,13 +904,14 @@ fn unix_now_secs() -> u64 {
 #[derive(Clone)]
 struct ReloadHandle {
     cache_dir: Option<PathBuf>,
-    pending_engine: Arc<Mutex<Option<(Vec<u8>, bool)>>>,
+    pending_engine: PendingEngineSlot,
     has_pending_engine: Arc<AtomicBool>,
+    block_cookie_banners: Arc<AtomicBool>,
 }
 
 /// Checks whether default filter lists are missing (first launch) or stale (> 24h)
 /// and silently downloads + rebuilds them in the background if needed.
-pub fn maybe_update_filters_async(filters_dir: PathBuf, adblock: Arc<AdblockService>, delay_secs: u64) {
+pub fn maybe_update_filters_async(filters_dir: PathBuf, adblock: Rc<AdblockService>, delay_secs: u64) {
     if !filters_need_update(&filters_dir, unix_now_secs(), FILTER_UPDATE_INTERVAL_SECS) {
         return;
     }
@@ -615,7 +931,7 @@ pub fn maybe_update_filters_async(filters_dir: PathBuf, adblock: Arc<AdblockServ
 
 /// Downloads EasyList, EasyPrivacy & uBlock lists into `filters_dir` silently in the background
 /// (no console window), rebuilds the serialized engine off the UI thread, and signals completion.
-pub fn download_easylist_async(filters_dir: PathBuf, adblock: Arc<AdblockService>, manual: bool) {
+pub fn download_easylist_async(filters_dir: PathBuf, adblock: Rc<AdblockService>, manual: bool) {
     download_easylist_with_handle(filters_dir, adblock.reload_handle(), manual);
 }
 
@@ -640,9 +956,15 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
             let _guard = InFlightGuard;
             let _ = fs::create_dir_all(&filters_dir);
 
+            let include_cookies = handle.block_cookie_banners.load(Ordering::Acquire);
+            let mut list_targets: Vec<(&str, &str)> = DEFAULT_FILTER_LISTS.to_vec();
+            if include_cookies {
+                list_targets.extend_from_slice(COOKIE_FILTER_LISTS);
+            }
+            let total_lists = list_targets.len();
             let mut downloaded = 0usize;
             let mut errors = Vec::new();
-            for &(name, url) in DEFAULT_FILTER_LISTS {
+            for (name, url) in list_targets {
                 let dest = filters_dir.join(name);
                 let tmp = filters_dir.join(format!("{name}.tmp"));
                 let status = Command::new("curl.exe")
@@ -672,7 +994,7 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
                 let all_present = DEFAULT_FILTER_LISTS
                     .iter()
                     .all(|(name, _)| fs::metadata(filters_dir.join(name)).map(|m| m.len() > 0).unwrap_or(false));
-                if downloaded == DEFAULT_FILTER_LISTS.len() || all_present {
+                if downloaded == total_lists || all_present {
                     let _ = fs::write(
                         filters_dir.join(FILTER_LAST_UPDATE_FILE),
                         unix_now_secs().to_string(),
@@ -680,13 +1002,11 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
                 }
 
                 // Rebuild engine + disk cache right on this background thread so UI never stalls.
-                let (engine, _) = build_engine_from_disk(Some(&filters_dir));
-                let stamp = compute_filters_stamp(Some(&filters_dir));
+                let (engine, _) = build_engine_from_disk(Some(&filters_dir), include_cookies);
+                let stamp = compute_filters_stamp(Some(&filters_dir), include_cookies);
                 let bytes = engine.serialize();
                 if let Some(ref cdir) = handle.cache_dir {
-                    let _ = fs::create_dir_all(cdir);
-                    let _ = fs::write(cdir.join(CACHE_ENGINE_FILE), &bytes);
-                    let _ = fs::write(cdir.join(CACHE_STAMP_FILE), &stamp);
+                    write_engine_cache(cdir, &bytes, &stamp);
                 }
                 if let Ok(mut pending) = handle.pending_engine.lock() {
                     *pending = Some((bytes, false));
@@ -694,14 +1014,20 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
                 }
             }
 
-            let (ok, message) = if downloaded == DEFAULT_FILTER_LISTS.len() {
-                (true, "Updated EasyList, EasyPrivacy & uBlock lists".to_string())
+            let (ok, message) = if downloaded == total_lists {
+                (
+                    true,
+                    if include_cookies {
+                        "Updated EasyList, EasyPrivacy, uBlock & Cookie lists".to_string()
+                    } else {
+                        "Updated EasyList, EasyPrivacy & uBlock lists".to_string()
+                    },
+                )
             } else if downloaded > 0 {
                 (
                     true,
                     format!(
-                        "Updated {downloaded}/{} lists (failed: {})",
-                        DEFAULT_FILTER_LISTS.len(),
+                        "Updated {downloaded}/{total_lists} lists (failed: {})",
                         errors.join(", ")
                     ),
                 )
@@ -797,7 +1123,7 @@ mod tests {
 
     #[test]
     fn binary_cache_serialize_deserialize() {
-        let (engine, _) = build_engine_from_disk(None);
+        let (engine, _) = build_engine_from_disk(None, false);
         let bytes = engine.serialize();
         assert!(!bytes.is_empty());
 
@@ -936,6 +1262,62 @@ mod tests {
     }
 
     #[test]
+    fn blocked_breakdown_categorizes_sorts_and_clears() {
+        assert_eq!(BlockedCategory::from_resource_type("script"), BlockedCategory::Scripts);
+        assert_eq!(BlockedCategory::from_resource_type("xmlhttprequest"), BlockedCategory::Trackers);
+        assert_eq!(BlockedCategory::from_resource_type("ping"), BlockedCategory::Trackers);
+        assert_eq!(BlockedCategory::from_resource_type("websocket"), BlockedCategory::Trackers);
+        assert_eq!(BlockedCategory::from_resource_type("image"), BlockedCategory::Images);
+        assert_eq!(BlockedCategory::from_resource_type("media"), BlockedCategory::Media);
+        assert_eq!(BlockedCategory::from_resource_type("document"), BlockedCategory::Frames);
+        assert_eq!(BlockedCategory::from_resource_type("popup"), BlockedCategory::Popups);
+        assert_eq!(BlockedCategory::from_resource_type("font"), BlockedCategory::Other);
+
+        let mut bd = BlockedBreakdown::default();
+        assert_eq!(bd.total(), 0);
+        assert!(bd.non_zero_rows().is_empty());
+
+        bd.record(BlockedCategory::Images);
+        bd.record(BlockedCategory::Trackers);
+        bd.record(BlockedCategory::Trackers);
+        bd.record(BlockedCategory::Trackers);
+        bd.record(BlockedCategory::Scripts);
+        bd.record(BlockedCategory::Scripts);
+        assert_eq!(bd.total(), 6);
+        assert_eq!(
+            bd.non_zero_rows(),
+            vec![
+                (BlockedCategory::Trackers, 3),
+                (BlockedCategory::Scripts, 2),
+                (BlockedCategory::Images, 1),
+            ]
+        );
+
+        bd.clear();
+        assert_eq!(bd.total(), 0);
+        assert!(bd.non_zero_rows().is_empty());
+    }
+
+    #[test]
+    fn paused_tabs_fast_path_toggles_and_clears() {
+        let svc = AdblockService::new(None);
+        assert!(!svc.has_paused_tabs.load(Ordering::Relaxed));
+        assert!(!svc.is_tab_paused(7));
+        assert!(svc.is_enabled_for(7, "example.com"));
+
+        assert!(!svc.toggle_tab(7));
+        assert!(svc.has_paused_tabs.load(Ordering::Relaxed));
+        assert!(svc.is_tab_paused(7));
+        assert!(!svc.is_enabled_for(7, "example.com"));
+        assert!(svc.is_enabled_for(8, "example.com"));
+
+        svc.clear_tab_pause(7);
+        assert!(!svc.has_paused_tabs.load(Ordering::Relaxed));
+        assert!(!svc.is_tab_paused(7));
+        assert!(svc.is_enabled_for(7, "example.com"));
+    }
+
+    #[test]
     fn filters_need_update_checks_missing_and_age() {
         let dir = std::env::temp_dir().join(format!(
             "edgey_adblock_update_test_{}",
@@ -969,5 +1351,55 @@ mod tests {
         assert!(filters_need_update(&dir, now, FILTER_UPDATE_INTERVAL_SECS));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_domain_writes_exception_and_unblocks_requests() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_allow_test_{}",
+            std::process::id()
+        ));
+        let fdir = dir.join("filters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&fdir).unwrap();
+
+        let svc = AdblockService::new(Some(&fdir));
+        assert!(svc.should_block(
+            "https://doubleclick.net/pixel.gif",
+            "https://example.com/",
+            "image",
+            "example.com"
+        ));
+
+        assert_eq!(
+            svc.allow_domain("DoubleClick.net"),
+            Some("doubleclick.net".to_string())
+        );
+        assert_eq!(svc.list_allowed_domains(), vec!["doubleclick.net".to_string()]);
+        assert!(!svc.should_block(
+            "https://doubleclick.net/pixel.gif",
+            "https://example.com/",
+            "image",
+            "example.com"
+        ));
+
+        assert!(svc.remove_allowed_domain("doubleclick.net"));
+        assert!(svc.list_allowed_domains().is_empty());
+        assert!(svc.should_block(
+            "https://doubleclick.net/pixel.gif",
+            "https://example.com/",
+            "image",
+            "example.com"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_banner_stamp_changes_when_toggled() {
+        assert_ne!(
+            compute_filters_stamp(None, false),
+            compute_filters_stamp(None, true)
+        );
     }
 }

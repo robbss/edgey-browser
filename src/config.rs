@@ -1,9 +1,41 @@
 use crate::gestures::default_config_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `content` to `path` via a unique sibling temp file and atomic rename.
+pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    if let Err(err) = fs::write(&tmp_path, content) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -80,6 +112,10 @@ pub struct Config {
     pub agent_allow_file_urls: bool,
     #[serde(default = "default_true")]
     pub auto_format_json_md: bool,
+    #[serde(default)]
+    pub adblock_paused_hosts: Vec<String>,
+    #[serde(default)]
+    pub adblock_block_cookie_banners: bool,
 }
 
 impl Default for Config {
@@ -100,6 +136,8 @@ impl Default for Config {
             agent_allow_eval: true,
             agent_allow_file_urls: false,
             auto_format_json_md: true,
+            adblock_paused_hosts: Vec::new(),
+            adblock_block_cookie_banners: false,
         }
     }
 }
@@ -124,12 +162,9 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(serialized) = toml::to_string_pretty(self) {
             let header = "# Edgey Browser Configuration\n# Edit here or via Ctrl+K Command Palette.\n\n";
-            let _ = fs::write(path, format!("{header}{serialized}"));
+            let _ = atomic_write(path, format!("{header}{serialized}").as_bytes());
         }
     }
 
@@ -190,6 +225,25 @@ impl Config {
             self.https_exceptions.push(h);
         }
     }
+
+    /// Toggles `host` in `https_exceptions` and returns `true` if now exempted (HTTP allowed).
+    pub fn toggle_https_exception(&mut self, host: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self
+            .https_exceptions
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(&h))
+        {
+            self.https_exceptions.remove(pos);
+            false
+        } else {
+            self.https_exceptions.push(h);
+            true
+        }
+    }
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -204,8 +258,19 @@ fn is_local_or_lan_host(host: &str) -> bool {
         let oct = ip.octets();
         return oct[0] == 127
             || oct[0] == 10
+            || (oct[0] == 169 && oct[1] == 254)
             || (oct[0] == 192 && oct[1] == 168)
             || (oct[0] == 172 && (16..=31).contains(&oct[1]));
+    }
+    let bare_v6 = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare_v6.parse::<Ipv6Addr>() {
+        let seg0 = ip.segments()[0];
+        return ip.is_loopback()
+            || (seg0 & 0xfe00) == 0xfc00
+            || (seg0 & 0xffc0) == 0xfe80;
     }
     false
 }
@@ -266,12 +331,18 @@ mod tests {
 
     #[test]
     fn config_toml_round_trip() {
-        let mut cfg = Config::default();
-        cfg.doh_preset = DohPreset::Quad9;
-        cfg.motion_mode = MotionMode::Reduced;
+        let mut cfg = Config {
+            doh_preset: DohPreset::Quad9,
+            motion_mode: MotionMode::Reduced,
+            ..Default::default()
+        };
         cfg.add_https_exception("http.badssl.com");
+        cfg.adblock_paused_hosts.push("example.com".into());
+        cfg.adblock_block_cookie_banners = true;
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, cfg);
+        assert!(!cfg.toggle_https_exception("http.badssl.com"));
+        assert!(cfg.toggle_https_exception("legacy.local"));
     }
 }

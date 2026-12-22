@@ -358,11 +358,23 @@
             <button class="btn btn-primary" id="updateFiltersBtn">Download / Update EasyList, EasyPrivacy &amp; uBlock Lists</button>
           </div>
           <div class="pill-list" id="filterFilesList"></div>
+          <div class="row" style="margin-top:12px;">
+            <div>
+              <div class="label">Block Cookie Banners &amp; Annoyances</div>
+              <div class="hint">Downloads &amp; enables Fanboy's Cookie Monster list to hide GDPR consent popups.</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="blockCookieBanners" /><span class="slider"></span></label>
+          </div>
           <div class="status-msg" id="adblockStatus"></div>
         </div>
         <div class="card">
           <div class="label">Paused Hosts</div>
           <div class="pill-list" id="pausedHostsList"></div>
+        </div>
+        <div class="card">
+          <div class="label">Allowed Domains (Exceptions)</div>
+          <div class="hint">Specific third-party domains allowed via the Shield dropdown.</div>
+          <div class="pill-list" id="allowedDomainsList"></div>
         </div>
         <div class="card">
           <div class="label">Element Zapper Rules</div>
@@ -794,6 +806,7 @@
           p.innerHTML = `<span class="mono">${name}</span><span class="mono hint">${(bytes / 1024).toFixed(1)} KB</span>`;
           ff.appendChild(p);
         });
+        document.getElementById("blockCookieBanners").checked = !!s.config.adblock_block_cookie_banners;
         const ph = document.getElementById("pausedHostsList");
         ph.innerHTML = "";
         if (!s.pausedHosts || !s.pausedHosts.length) {
@@ -807,6 +820,23 @@
             rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Resume";
             rm.addEventListener("click", () => send({ type: "settings_resume_host", host: h }));
             p.appendChild(rm); ph.appendChild(p);
+          });
+        }
+        const adList = document.getElementById("allowedDomainsList");
+        adList.innerHTML = "";
+        if (!s.allowedDomains || !s.allowedDomains.length) {
+          adList.innerHTML = `<div class="hint">No allowed domain exceptions.</div>`;
+        } else {
+          s.allowedDomains.forEach((d) => {
+            const p = document.createElement("div");
+            p.className = "pill";
+            const sp = document.createElement("span");
+            sp.className = "mono";
+            sp.textContent = d;
+            const rm = document.createElement("button");
+            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
+            rm.addEventListener("click", () => send({ type: "settings_remove_allowed_domain", domain: d }));
+            p.appendChild(sp); p.appendChild(rm); adList.appendChild(p);
           });
         }
 
@@ -1125,6 +1155,13 @@
       document.getElementById("updateFiltersBtn").addEventListener("click", () => {
         document.getElementById("adblockStatus").textContent = "Downloading EasyList, EasyPrivacy & uBlock lists…";
         send({ type: "settings_update_filters" });
+      });
+      document.getElementById("blockCookieBanners").addEventListener("change", (e) => {
+        const on = !!e.target.checked;
+        document.getElementById("adblockStatus").textContent = on
+          ? "Enabling cookie banner blocking…"
+          : "Disabling cookie banner blocking…";
+        send({ type: "settings_set_cookie_banners", enabled: on });
       });
 
       document.getElementById("importCsvBtn").addEventListener("click", () => {

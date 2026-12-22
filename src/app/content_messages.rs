@@ -1,0 +1,529 @@
+use super::*;
+
+pub fn parse_content_message(tab_id: u64, raw: &str) {
+    if raw.contains("\"extensions_") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            let id_str = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            match msg_type {
+                "extensions_get_state" => {
+                    enqueue_event(AppEvent::ExtensionGetState);
+                    return;
+                }
+                "extensions_open_store" => {
+                    enqueue_event(AppEvent::OpenChromeWebStore);
+                    return;
+                }
+                "extensions_cws_get_state" => {
+                    enqueue_event(AppEvent::ExtensionCwsGetState { tab_id });
+                    return;
+                }
+                "extensions_install_cws" => {
+                    if let Some(inp) = v.get("input").and_then(|x| x.as_str()) {
+                        enqueue_event(AppEvent::ExtensionInstallFromCws {
+                            input: inp.to_string(),
+                        });
+                    }
+                    return;
+                }
+                "extensions_pick_unpacked" => {
+                    enqueue_event(AppEvent::ExtensionPickUnpacked);
+                    return;
+                }
+                "extensions_pick_archive" => {
+                    enqueue_event(AppEvent::ExtensionPickArchive);
+                    return;
+                }
+                "extensions_set_enabled" => {
+                    let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ExtensionSetEnabled {
+                            id: id_str,
+                            enabled,
+                        });
+                    }
+                    return;
+                }
+                "extensions_toggle_pin" => {
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ExtensionTogglePin { id: id_str });
+                    }
+                    return;
+                }
+                "extensions_remove" => {
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ExtensionRemove { id: id_str });
+                    }
+                    return;
+                }
+                "extensions_reload" => {
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ExtensionReload { id: id_str });
+                    }
+                    return;
+                }
+                "extensions_open_options" => {
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ExtensionOpenOptions { id: id_str });
+                    }
+                    return;
+                }
+                "extensions_open_popup" => {
+                    if !id_str.is_empty() {
+                        enqueue_event(AppEvent::ActivateExtensionAction {
+                            id: id_str,
+                            anchor_right_dip: -1.0,
+                        });
+                    }
+                    return;
+                }
+                "extensions_check_updates" => {
+                    enqueue_event(AppEvent::ExtensionCheckUpdates { manual: true });
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    let Ok(msg) = serde_json::from_str::<RawContentMessage>(raw) else {
+        return;
+    };
+    match msg.msg_type.as_str() {
+        "bg_open_hint" => mark_bg_open_hint(),
+        "gesture" => {
+            let Some(stroke) = msg.stroke else { return };
+            let ctx = msg.context.unwrap_or(RawGestureContext {
+                kind: Some("page".to_string()),
+                url: None,
+                text: None,
+            });
+            enqueue_event(AppEvent::Gesture {
+                stroke,
+                shift: msg.shift.unwrap_or(false),
+                context: GestureContextPayload {
+                    kind: ctx.kind.unwrap_or_else(|| "page".to_string()),
+                    url: ctx.url.unwrap_or_default(),
+                    text: ctx.text.unwrap_or_default(),
+                },
+            });
+        }
+        "navigate_input" => {
+            if let Some(input) = msg.input {
+                enqueue_event(AppEvent::NavigateInput(input));
+            }
+        }
+        "speed_dial_ready" => enqueue_event(AppEvent::SpeedDialReady(tab_id)),
+        "video_progress" => {
+            if let (Some(url), Some(time_secs)) = (msg.url, msg.time) {
+                enqueue_event(AppEvent::VideoProgress {
+                    url,
+                    time_secs,
+                    duration_secs: msg.duration.unwrap_or(0),
+                    ended: msg.ended.unwrap_or(false),
+                });
+            }
+        }
+        "session_cookies_dirty" => enqueue_event(AppEvent::SessionCookiesDirty),
+        "speed_dial_add" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::SpeedDialAdd {
+                    title: msg.title.unwrap_or_default(),
+                    url,
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "speed_dial_edit" => {
+            if let (Some(id), Some(url)) = (msg.id, msg.url) {
+                enqueue_event(AppEvent::SpeedDialEdit {
+                    id,
+                    title: msg.title.unwrap_or_default(),
+                    url,
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "speed_dial_reorder" => {
+            if let (Some(from_id), Some(to_id)) = (msg.from_id, msg.to_id) {
+                enqueue_event(AppEvent::SpeedDialReorder { from_id, to_id });
+            }
+        }
+        "speed_dial_remove" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::SpeedDialRemove(id));
+            }
+        }
+        "vault_capture" => {
+            if let Some(password) = msg.password {
+                if !password.is_empty() {
+                    enqueue_event(AppEvent::VaultCapture {
+                        tab_id,
+                        username: msg.username.unwrap_or_default(),
+                        password,
+                    });
+                }
+            }
+        }
+        "vault_field_focus" => {
+            if let (Some(left), Some(top), Some(width), Some(bottom)) =
+                (msg.left, msg.top, msg.width, msg.bottom)
+            {
+                enqueue_event(AppEvent::VaultFieldFocus {
+                    tab_id,
+                    left,
+                    top,
+                    width,
+                    bottom,
+                    is_password: msg.is_password.unwrap_or(false),
+                });
+            }
+        }
+        "vault_field_blur" => enqueue_event(AppEvent::VaultFieldBlur),
+        "allow_http_host" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::AllowHttpHost { tab_id, url });
+            }
+        }
+        "settings_ready" => enqueue_event(AppEvent::SettingsReady),
+        "settings_save_config" => {
+            let preset = match msg.doh_preset.as_deref() {
+                Some("cloudflare") => DohPreset::Cloudflare,
+                Some("quad9") => DohPreset::Quad9,
+                Some("mullvad") => DohPreset::Mullvad,
+                Some("custom") => DohPreset::Custom,
+                _ => DohPreset::System,
+            };
+            let motion_mode = match msg.motion_mode.as_deref() {
+                Some("reduced") => MotionMode::Reduced,
+                Some("off") => MotionMode::Off,
+                _ => MotionMode::Full,
+            };
+            enqueue_event(AppEvent::SettingsSaveConfig {
+                https_only: msg.https_only.unwrap_or(true),
+                doh_preset: preset,
+                doh_custom_url: msg.doh_custom_url.unwrap_or_default(),
+                soft_min: msg.soft_min.unwrap_or(15),
+                deep_min: msg.deep_min.unwrap_or(60),
+                require_hello: msg.require_hello.unwrap_or(true),
+                auto_lock_min: msg.auto_lock_min.unwrap_or(15),
+                motion_mode,
+                strip_tracking_params: msg.strip_tracking_params.unwrap_or(true),
+            });
+        }
+        "settings_remove_https_exception" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsRemoveHttpsException(host));
+            }
+        }
+        "settings_save_gestures" => {
+            if let Some(gestures) = msg.gestures {
+                enqueue_event(AppEvent::SettingsSaveGestures(gestures));
+            }
+        }
+        "settings_reset_gestures" => enqueue_event(AppEvent::SettingsResetGestures),
+        "settings_upsert_keyword" => {
+            if let (Some(k), Some(n), Some(t)) = (msg.keyword, msg.name, msg.url_template) {
+                enqueue_event(AppEvent::SettingsUpsertKeyword {
+                    keyword: k,
+                    name: n,
+                    url_template: t,
+                });
+            }
+        }
+        "settings_delete_keyword" => {
+            if let Some(k) = msg.keyword {
+                enqueue_event(AppEvent::SettingsDeleteKeyword(k));
+            }
+        }
+        "settings_resume_host" => {
+            if let Some(h) = msg.host {
+                enqueue_event(AppEvent::SettingsResumeHost(h));
+            }
+        }
+        "settings_remove_allowed_domain" => {
+            if let Some(d) = msg.domain {
+                enqueue_event(AppEvent::SettingsRemoveAllowedDomain(d));
+            }
+        }
+        "settings_set_cookie_banners" => {
+            if let Some(en) = msg.enabled {
+                enqueue_event(AppEvent::SettingsSetCookieBanners(en));
+            }
+        }
+        "settings_update_filters" => enqueue_event(AppEvent::SettingsUpdateFilters),
+        "settings_import_bookmarks" => {
+            if let Some(bid) = msg.browser_id {
+                enqueue_event(AppEvent::SettingsImportBookmarks(bid));
+            }
+        }
+        "settings_import_csv" => {
+            if let Some(csv) = msg.csv {
+                enqueue_event(AppEvent::SettingsImportCsv(csv));
+            }
+        }
+        "zapper_add_rule" => {
+            if let Some(selector) = msg.selector {
+                enqueue_event(AppEvent::ZapperAddRule { tab_id, selector });
+            }
+        }
+        "settings_remove_zapper_rule" => {
+            if let Some(rule) = msg.rule {
+                enqueue_event(AppEvent::SettingsRemoveZapperRule(rule));
+            }
+        }
+        "settings_upsert_site_css" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsUpsertSiteCss {
+                    host,
+                    css: msg.css.unwrap_or_default(),
+                });
+            }
+        }
+        "settings_reset_site_pref" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsResetSitePref(host));
+            }
+        }
+        "settings_toggle_site_auto_dark" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsToggleSiteAutoDark(host));
+            }
+        }
+        "settings_toggle_site_disable_js" => {
+            if let Some(host) = msg.host {
+                enqueue_event(AppEvent::SettingsToggleSiteDisableJs(host));
+            }
+        }
+        "register_default_browser" => enqueue_event(AppEvent::RegisterDefaultBrowser),
+        "settings_check_updates" => enqueue_event(AppEvent::CheckForUpdates { manual: true }),
+        "settings_apply_update" => enqueue_event(AppEvent::ApplyUpdateAndRestart),
+        "settings_save_agent_config" => enqueue_event(AppEvent::SettingsSaveAgentConfig {
+            enabled: msg.agent_enabled.unwrap_or(true),
+            read_only: msg.agent_read_only.unwrap_or(false),
+            allow_eval: msg.agent_allow_eval.unwrap_or(true),
+            allow_file_urls: msg.agent_allow_file_urls.unwrap_or(false),
+        }),
+        "settings_revoke_agent_tab" => {
+            if let Some(tid) = msg.tab_id {
+                enqueue_event(AppEvent::RevokeAgentTab(tid));
+            }
+        }
+        "settings_revoke_all_agent_tabs" => enqueue_event(AppEvent::RevokeAllAgentTabs),
+        "settings_copy_mcp_command" => {
+            enqueue_event(AppEvent::CopyText(crate::agent::claude_code_mcp_command()));
+        }
+        "downloads_ready" => enqueue_event(AppEvent::DownloadsReady),
+        "downloads_pause" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadPause(id));
+            }
+        }
+        "downloads_resume" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadResume(id));
+            }
+        }
+        "downloads_cancel" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadCancel(id));
+            }
+        }
+        "downloads_open_file" => {
+            if let Some(path) = msg.path {
+                enqueue_event(AppEvent::DownloadOpenFile(path));
+            }
+        }
+        "downloads_reveal" => {
+            if let Some(path) = msg.path {
+                enqueue_event(AppEvent::SidebarRevealDownload(path));
+            }
+        }
+        "downloads_copy_link" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::DownloadsCopyLink(url));
+            }
+        }
+        "downloads_remove_history" => {
+            if let Some(id) = msg.history_id {
+                enqueue_event(AppEvent::DownloadsRemoveHistory(id));
+            }
+        }
+        "downloads_pause_all" => enqueue_event(AppEvent::DownloadsPauseAll),
+        "downloads_resume_all" => enqueue_event(AppEvent::DownloadsResumeAll),
+        "downloads_clear_completed" => enqueue_event(AppEvent::DownloadsClearCompleted),
+        "downloads_add_torrent" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::AddTorrentSource(url));
+            }
+        }
+        "downloads_add_torrent_bytes" => {
+            if let Some(b64) = msg.data_base64 {
+                if let Some(bytes) = crate::webview::decode_base64(&b64) {
+                    enqueue_event(AppEvent::AddTorrentBytes {
+                        filename: msg.filename.unwrap_or_else(|| "file.torrent".to_string()),
+                        bytes,
+                    });
+                }
+            }
+        }
+        "torrent_pause" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentPause(id));
+            }
+        }
+        "torrent_resume" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentResume(id));
+            }
+        }
+        "torrent_remove" => {
+            if let Some(id) = msg.torrent_id {
+                enqueue_event(AppEvent::TorrentRemove {
+                    id,
+                    delete_files: msg.delete_files.unwrap_or(false),
+                });
+            }
+        }
+        "history_ready" => enqueue_event(AppEvent::HistoryReady),
+        "history_open" | "bookmarks_open" => {
+            if let Some(url) = msg.url {
+                if msg.new_tab.unwrap_or(false) {
+                    enqueue_event(AppEvent::NewTab {
+                        url,
+                        activate: !msg.background.unwrap_or(false),
+                    });
+                } else {
+                    enqueue_event(AppEvent::NavigateInput(url));
+                }
+            }
+        }
+        "history_delete_url" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::HistoryDeleteUrl(url));
+            }
+        }
+        "history_clear_all" => enqueue_event(AppEvent::HistoryClearAll),
+        "bookmarks_ready" => enqueue_event(AppEvent::BookmarksReady),
+        "bookmarks_upsert" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::BookmarksUpsert {
+                    url,
+                    title: msg.title.unwrap_or_default(),
+                    folder: msg.folder.unwrap_or_default(),
+                });
+            }
+        }
+        "bookmarks_delete" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::BookmarksDeleteUrl(url));
+            }
+        }
+        "passwords_ready" => enqueue_event(AppEvent::PasswordsReady),
+        "vault_unlock" => enqueue_event(AppEvent::VaultUnlockRequest(PendingVaultAction::JustUnlock)),
+        "vault_lock" => enqueue_event(AppEvent::VaultLock),
+        "vault_add" => {
+            if let (Some(origin), Some(password)) = (msg.origin, msg.password) {
+                enqueue_event(AppEvent::VaultAdd {
+                    origin,
+                    username: msg.username.unwrap_or_default(),
+                    password,
+                });
+            }
+        }
+        "vault_copy_id" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::VaultCopyId(id));
+            }
+        }
+        "vault_delete_id" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::VaultDeleteId(id));
+            }
+        }
+        "vault_generate_password" => enqueue_event(AppEvent::VaultGeneratePassword {
+            passphrase: msg.passphrase.unwrap_or(false),
+        }),
+        "passwords_copy_text" | "copy_text" => {
+            if let Some(text) = msg.text {
+                enqueue_event(AppEvent::CopyText(text));
+            }
+        }
+        "recorder_step" => {
+            if let Some(step) = msg.step {
+                enqueue_event(AppEvent::RecorderStepReceived { tab_id, step });
+            }
+        }
+        "recorder_stop" => enqueue_event(AppEvent::StopRecordingAndPrompt),
+        "recorder_cancel" => enqueue_event(AppEvent::CancelRecording),
+        "settings_save_macro" => {
+            if let Some(m) = msg.macro_data {
+                enqueue_event(AppEvent::SaveMacro(m));
+            }
+        }
+        "settings_delete_macro" => {
+            if let Some(id) = msg.macro_id {
+                enqueue_event(AppEvent::DeleteMacro(id));
+            }
+        }
+        "settings_run_macro" => {
+            if let Some(id) = msg.macro_id {
+                enqueue_event(AppEvent::RunMacro(id));
+            }
+        }
+        "settings_open_macros_toml" => enqueue_event(AppEvent::OpenMacrosToml),
+        "settings_start_recording" => enqueue_event(AppEvent::StartRecording),
+        "settings_replay_flow" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::ReplayRecordedFlow(id));
+            }
+        }
+        "settings_copy_flow_claude" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::CopyRecordedFlowForClaude(id));
+            }
+        }
+        "settings_copy_flow_json" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::CopyRecordedFlowJson(id));
+            }
+        }
+        "settings_delete_flow" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::DeleteRecordedFlow(id));
+            }
+        }
+        "settings_toggle_workspace_isolated" => {
+            if let Some(id) = msg.id {
+                enqueue_event(AppEvent::ToggleWorkspaceIsolation(id));
+            }
+        }
+        "settings_set_auto_format" => {
+            enqueue_event(AppEvent::SettingsSetAutoFormat(msg.enabled.unwrap_or(true)));
+        }
+        "index_page_text" => {
+            if let (Some(url), Some(text)) = (msg.url, msg.text) {
+                enqueue_event(AppEvent::IndexPageText {
+                    url,
+                    title: msg.title.unwrap_or_default(),
+                    text,
+                });
+            }
+        }
+        "history_search_text" => {
+            enqueue_event(AppEvent::HistorySearchText {
+                tab_id,
+                query: msg.query.unwrap_or_default(),
+            });
+        }
+        "settings_export_backup" => {
+            enqueue_event(AppEvent::SettingsExportBackup { tab_id });
+        }
+        "settings_import_backup" => {
+            if let Some(json) = msg.backup_json {
+                enqueue_event(AppEvent::SettingsImportBackup { tab_id, json });
+            }
+        }
+        _ => {}
+    }
+}
+

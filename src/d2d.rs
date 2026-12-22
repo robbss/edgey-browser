@@ -1,7 +1,7 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -32,7 +32,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_core::{w, PCWSTR};
+use windows_core::{w, Interface, PCWSTR};
 
 pub const CF_UNICODETEXT_ID: u32 = 13;
 
@@ -49,8 +49,26 @@ pub const fn rgb_f(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     rgba(r, g, b, 1.0)
 }
 
+fn with_utf16_slice<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if text.len() <= 128 {
+        let mut buf = [0u16; 128];
+        let mut n = 0usize;
+        for u in text.encode_utf16() {
+            buf[n] = u;
+            n += 1;
+        }
+        f(&buf[..n])
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        f(&wide)
+    }
+}
+
 pub fn parse_hex_color(s: &str) -> Option<D2D1_COLOR_F> {
     let hex = s.trim().trim_start_matches('#');
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -93,8 +111,6 @@ pub struct TextFormats {
     pub ui_10_lead: IDWriteTextFormat,
     pub mono_14: IDWriteTextFormat,
     pub mono_12: IDWriteTextFormat,
-    #[allow(dead_code)]
-    pub mono_11: IDWriteTextFormat,
     pub mono_10: IDWriteTextFormat,
 }
 
@@ -140,7 +156,8 @@ pub struct D2dShared {
     pub wic: IWICImagingFactory,
     pub formats: TextFormats,
     pub round_stroke: Option<ID2D1StrokeStyle>,
-    text_width_cache: RefCell<HashMap<(usize, String), f32>>,
+    text_width_cache: RefCell<HashMap<usize, HashMap<String, f32>>>,
+    text_width_count: Cell<usize>,
 }
 
 thread_local! {
@@ -190,11 +207,6 @@ pub fn shared_d2d() -> Option<Rc<D2dShared>> {
                         make_format(&dw, w!("Consolas"), 12.0, DWRITE_FONT_WEIGHT_NORMAL, false)
                     })
                     .ok()?,
-                mono_11: make_format(&dw, mono, 11.0, DWRITE_FONT_WEIGHT_NORMAL, false)
-                    .or_else(|_| {
-                        make_format(&dw, w!("Consolas"), 11.0, DWRITE_FONT_WEIGHT_NORMAL, false)
-                    })
-                    .ok()?,
                 mono_10: make_format(&dw, mono, 10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)
                     .or_else(|_| {
                         make_format(&dw, w!("Consolas"), 10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)
@@ -215,6 +227,7 @@ pub fn shared_d2d() -> Option<Rc<D2dShared>> {
                 formats,
                 round_stroke,
                 text_width_cache: RefCell::new(HashMap::new()),
+                text_width_count: Cell::new(0),
             })
         };
         *cell.borrow_mut() = Some(created.clone());
@@ -268,6 +281,81 @@ pub fn resize_hwnd_target(rt: &ID2D1HwndRenderTarget, width_px: u32, height_px: 
 
 pub fn create_target_brush(rt: &ID2D1HwndRenderTarget) -> Option<ID2D1SolidColorBrush> {
     unsafe { rt.CreateSolidColorBrush(&rgb_f(255, 255, 255), None).ok() }
+}
+
+struct HwndTargetEntry {
+    hwnd: isize,
+    rt: ID2D1HwndRenderTarget,
+    brush: ID2D1SolidColorBrush,
+    w: u32,
+    h: u32,
+    dpi: f32,
+}
+
+#[derive(Default)]
+pub struct D2dTargetPool {
+    entries: Vec<HwndTargetEntry>,
+}
+
+impl D2dTargetPool {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn remove(&mut self, hwnd: HWND) {
+        let key = hwnd.0 as isize;
+        self.entries.retain(|e| e.hwnd != key);
+    }
+
+    pub fn with_target<F>(
+        &mut self,
+        hwnd: HWND,
+        w_px: u32,
+        h_px: u32,
+        dpi: f32,
+        shared: &D2dShared,
+        f: F,
+    ) -> bool
+    where
+        F: FnOnce(&ID2D1HwndRenderTarget, &ID2D1SolidColorBrush) -> bool,
+    {
+        let key = hwnd.0 as isize;
+        let idx = if let Some(i) = self.entries.iter().position(|e| e.hwnd == key) {
+            if self.entries[i].w != w_px
+                || self.entries[i].h != h_px
+                || (self.entries[i].dpi - dpi).abs() > 0.5
+            {
+                resize_hwnd_target(&self.entries[i].rt, w_px, h_px, dpi);
+                self.entries[i].w = w_px;
+                self.entries[i].h = h_px;
+                self.entries[i].dpi = dpi;
+            }
+            i
+        } else {
+            let Some(rt) = create_hwnd_target(shared, hwnd, w_px, h_px, dpi) else {
+                return false;
+            };
+            let Some(brush) = create_target_brush(&rt) else {
+                return false;
+            };
+            self.entries.push(HwndTargetEntry {
+                hwnd: key,
+                rt,
+                brush,
+                w: w_px,
+                h: h_px,
+                dpi,
+            });
+            self.entries.len() - 1
+        };
+        let ok = f(&self.entries[idx].rt, &self.entries[idx].brush);
+        if !ok {
+            self.entries.remove(idx);
+        }
+        ok
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,6 +464,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded(
         &self,
         l: f32,
@@ -456,6 +545,7 @@ impl<'a> DrawCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
         text: &str,
@@ -470,16 +560,37 @@ impl<'a> DrawCtx<'a> {
             return;
         }
         self.set_color(color);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        with_utf16_slice(text, |wide| unsafe {
             self.rt.DrawText(
-                &wide,
+                wide,
                 fmt,
                 &rect_f(l, t, r, b),
                 self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 Default::default(),
             );
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_center(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        l: f32,
+        t: f32,
+        r: f32,
+        b: f32,
+        color: D2D1_COLOR_F,
+    ) {
+        let already_centered = unsafe { fmt.GetTextAlignment() } == DWRITE_TEXT_ALIGNMENT_CENTER;
+        if already_centered {
+            self.draw_text(text, fmt, l, t, r, b, color);
+        } else {
+            let max_w = (r - l).max(1.0);
+            let tw = self.measure_text_width(text, fmt).min(max_w);
+            let x = l + (max_w - tw) * 0.5;
+            self.draw_text(text, fmt, x, t, r, b, color);
         }
     }
 
@@ -487,35 +598,39 @@ impl<'a> DrawCtx<'a> {
         if text.is_empty() {
             return 0.0;
         }
-        let fmt_key = fmt as *const IDWriteTextFormat as usize;
+        let fmt_key = fmt.as_raw() as usize;
         if let Some(&cached) = self
             .shared
             .text_width_cache
             .borrow()
-            .get(&(fmt_key, text.to_string()))
+            .get(&fmt_key)
+            .and_then(|m| m.get(text))
         {
             return cached;
         }
-        let measured = {
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            unsafe {
-                if let Ok(layout) = self.shared.dw.CreateTextLayout(&wide, fmt, 4096.0, 128.0) {
-                    let mut m = Default::default();
-                    if layout.GetMetrics(&mut m).is_ok() {
-                        m.widthIncludingTrailingWhitespace
-                    } else {
-                        text.chars().count() as f32 * 6.5
-                    }
+        let measured = with_utf16_slice(text, |wide| unsafe {
+            if let Ok(layout) = self.shared.dw.CreateTextLayout(wide, fmt, 4096.0, 128.0) {
+                let mut m = Default::default();
+                if layout.GetMetrics(&mut m).is_ok() {
+                    m.widthIncludingTrailingWhitespace
                 } else {
                     text.chars().count() as f32 * 6.5
                 }
+            } else {
+                text.chars().count() as f32 * 6.5
             }
-        };
+        });
         let mut cache = self.shared.text_width_cache.borrow_mut();
-        if cache.len() >= 512 {
+        if self.shared.text_width_count.get() >= 512 {
             cache.clear();
+            self.shared.text_width_count.set(0);
         }
-        cache.insert((fmt_key, text.to_string()), measured);
+        let entry = cache.entry(fmt_key).or_default();
+        if entry.insert(text.to_string(), measured).is_none() {
+            self.shared
+                .text_width_count
+                .set(self.shared.text_width_count.get() + 1);
+        }
         measured
     }
 
@@ -526,13 +641,12 @@ impl<'a> DrawCtx<'a> {
         max_w: f32,
         max_h: f32,
     ) -> Option<IDWriteTextLayout> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        with_utf16_slice(text, |wide| unsafe {
             self.shared
                 .dw
-                .CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+                .CreateTextLayout(wide, fmt, max_w.max(1.0), max_h.max(1.0))
                 .ok()
-        }
+        })
     }
 
     pub fn draw_bitmap(&self, bmp: &ID2D1Bitmap, l: f32, t: f32, r: f32, b: f32, opacity: f32) {
@@ -593,23 +707,22 @@ impl<'a> DrawCtx<'a> {
 
     pub fn draw_icon_reload(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         let r = 4.9f32;
-        let segs = 24usize;
+        const SEGS: usize = 24;
         let start_deg = 0.0f32;
         let sweep_deg = 315.0f32; // clockwise through bottom, left, top to top-right
-        let mut pts = Vec::with_capacity(segs + 1);
-        for i in 0..=segs {
-            let deg = start_deg + sweep_deg * (i as f32 / segs as f32);
+        let mut pts = [(0.0f32, 0.0f32); SEGS + 1];
+        for (i, pt) in pts.iter_mut().enumerate() {
+            let deg = start_deg + sweep_deg * (i as f32 / SEGS as f32);
             let rad = deg.to_radians();
-            pts.push((cx + r * rad.cos(), cy + r * rad.sin()));
+            *pt = (cx + r * rad.cos(), cy + r * rad.sin());
         }
         self.draw_polyline_round(&pts, color, 1.5);
-        if let Some(&(ex, ey)) = pts.last() {
-            self.draw_polyline_round(
-                &[(ex, ey - 3.3), (ex, ey), (ex - 3.3, ey)],
-                color,
-                1.5,
-            );
-        }
+        let (ex, ey) = pts[SEGS];
+        self.draw_polyline_round(
+            &[(ex, ey - 3.3), (ex, ey), (ex - 3.3, ey)],
+            color,
+            1.5,
+        );
     }
 
     pub fn draw_icon_stop(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
@@ -809,12 +922,57 @@ impl<'a> DrawCtx<'a> {
         self.draw_line_round(cx - 1.0, cy - 0.8, cx - 0.8, cy + 2.6, color, 1.05);
         self.draw_line_round(cx + 1.0, cy - 0.8, cx + 0.8, cy + 2.6, color, 1.05);
     }
+
+    pub fn draw_icon_puzzle(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        // Minimal crisp puzzle-piece silhouette matching 12-13px toolbar icons
+        self.draw_polyline_round(
+            &[
+                (cx - 4.4, cy - 3.6),
+                (cx - 1.6, cy - 3.6),
+                (cx - 1.6, cy - 4.8),
+                (cx - 0.9, cy - 5.5),
+                (cx + 0.9, cy - 5.5),
+                (cx + 1.6, cy - 4.8),
+                (cx + 1.6, cy - 3.6),
+                (cx + 3.8, cy - 3.6),
+                (cx + 3.8, cy - 1.4),
+                (cx + 5.0, cy - 1.4),
+                (cx + 5.6, cy - 0.7),
+                (cx + 5.6, cy + 0.9),
+                (cx + 5.0, cy + 1.6),
+                (cx + 3.8, cy + 1.6),
+                (cx + 3.8, cy + 4.4),
+                (cx - 4.4, cy + 4.4),
+                (cx - 4.4, cy + 1.4),
+                (cx - 3.1, cy + 1.4),
+                (cx - 2.6, cy + 0.7),
+                (cx - 2.6, cy - 0.7),
+                (cx - 3.1, cy - 1.4),
+                (cx - 4.4, cy - 1.4),
+                (cx - 4.4, cy - 3.6),
+            ],
+            color,
+            1.2,
+        );
+    }
+
+    pub fn draw_icon_pin(&self, cx: f32, cy: f32, color: D2D1_COLOR_F, filled: bool) {
+        if filled {
+            self.fill_rounded(cx - 2.8, cy - 4.4, cx + 2.8, cy - 0.8, 1.0, color);
+            self.draw_line_round(cx - 4.0, cy - 0.4, cx + 4.0, cy - 0.4, color, 1.35);
+            self.draw_line_round(cx, cy - 0.4, cx, cy + 5.0, color, 1.35);
+        } else {
+            self.stroke_rounded(cx - 2.6, cy - 4.4, cx + 2.6, cy - 0.8, 0.8, color, 1.15);
+            self.draw_line_round(cx - 3.8, cy - 0.4, cx + 3.8, cy - 0.4, color, 1.2);
+            self.draw_line_round(cx, cy - 0.4, cx, cy + 4.8, color, 1.2);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct BitmapCache {
     entries: HashMap<u64, ID2D1Bitmap>,
-    order: Vec<u64>,
+    order: VecDeque<u64>,
 }
 
 fn hash_key(s: &str) -> u64 {
@@ -853,12 +1011,11 @@ impl BitmapCache {
         let bytes = crate::webview::decode_base64(&data_uri[comma + 1..])?;
         let bmp = decode_image_bytes(rt, shared, &bytes)?;
         if self.entries.len() >= 128 {
-            if let Some(oldest) = self.order.first().copied() {
-                self.order.remove(0);
+            if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             }
         }
-        self.order.push(key);
+        self.order.push_back(key);
         self.entries.insert(key, bmp.clone());
         Some(bmp)
     }
@@ -1169,10 +1326,16 @@ impl NativeTextInput {
                 if !ptr.is_null() {
                     std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                     let _ = GlobalUnlock(hmem);
-                    let _ = SetClipboardData(
+                    if SetClipboardData(
                         CF_UNICODETEXT_ID,
                         Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-                    );
+                    )
+                    .is_err()
+                    {
+                        let _ = GlobalFree(Some(HGLOBAL(hmem.0)));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(HGLOBAL(hmem.0)));
                 }
             }
             let _ = CloseClipboard();
@@ -1221,9 +1384,8 @@ impl NativeTextInput {
         if self.text.is_empty() {
             return 0;
         }
-        let wide: Vec<u16> = self.text.encode_utf16().collect();
-        unsafe {
-            let Ok(layout) = shared.dw.CreateTextLayout(&wide, fmt, 8192.0, 64.0) else {
+        with_utf16_slice(&self.text, |wide| unsafe {
+            let Ok(layout) = shared.dw.CreateTextLayout(wide, fmt, 8192.0, 64.0) else {
                 return self.text.len();
             };
             let mut trailing = windows_core::BOOL(0);
@@ -1242,38 +1404,33 @@ impl NativeTextInput {
                 let pos = metrics.textPosition + if trailing.as_bool() { metrics.length } else { 0 };
                 return utf16_to_byte_pos(&self.text, pos);
             }
-        }
-        self.text.len()
+            self.text.len()
+        })
     }
 
     pub fn draw(
         &mut self,
         ctx: &DrawCtx<'_>,
         fmt: &IDWriteTextFormat,
-        l: f32,
-        t: f32,
-        r: f32,
-        b: f32,
-        text_color: D2D1_COLOR_F,
-        placeholder_color: D2D1_COLOR_F,
-        sel_color: D2D1_COLOR_F,
-        caret_color: D2D1_COLOR_F,
+        rect: (f32, f32, f32, f32),
+        colors: TextInputColors,
     ) {
+        let (l, t, r, b) = rect;
         let view_w = (r - l).max(4.0);
         let h = (b - t).max(4.0);
         if self.text.is_empty() {
             self.scroll_x = 0.0;
             if !self.placeholder.is_empty() {
-                ctx.draw_text(&self.placeholder, fmt, l, t, r, b, placeholder_color);
+                ctx.draw_text(&self.placeholder, fmt, l, t, r, b, colors.placeholder);
             }
             if self.focused && self.caret_visible {
-                ctx.fill_rect(l, t + 4.0, l + 1.5, b - 4.0, caret_color);
+                ctx.fill_rect(l, t + 4.0, l + 1.5, b - 4.0, colors.caret);
             }
             return;
         }
 
         let Some(layout) = ctx.create_layout(&self.text, fmt, 8192.0, h) else {
-            ctx.draw_text(&self.text, fmt, l, t, r, b, text_color);
+            ctx.draw_text(&self.text, fmt, l, t, r, b, colors.text);
             return;
         };
 
@@ -1314,11 +1471,11 @@ impl NativeTextInput {
                 t + 3.0,
                 l + x1 - self.scroll_x,
                 b - 3.0,
-                sel_color,
+                colors.selection,
             );
         }
 
-        ctx.set_color(text_color);
+        ctx.set_color(colors.text);
         unsafe {
             ctx.rt.DrawTextLayout(
                 D2D_POINT_2F {
@@ -1333,13 +1490,30 @@ impl NativeTextInput {
 
         if self.focused && self.caret_visible {
             let cx = l + caret_x - self.scroll_x;
-            ctx.fill_rect(cx, t + 4.0, cx + 1.5, b - 4.0, caret_color);
+            ctx.fill_rect(cx, t + 4.0, cx + 1.5, b - 4.0, colors.caret);
         }
 
         unsafe {
             ctx.rt.PopAxisAlignedClip();
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TextInputColors {
+    pub text: D2D1_COLOR_F,
+    pub placeholder: D2D1_COLOR_F,
+    pub selection: D2D1_COLOR_F,
+    pub caret: D2D1_COLOR_F,
+}
+
+impl TextInputColors {
+    pub const DEFAULT_DARK: Self = Self {
+        text: rgb_f(241, 245, 249),
+        placeholder: rgb_f(100, 116, 139),
+        selection: rgba(96, 165, 250, 0.35),
+        caret: rgb_f(241, 245, 249),
+    };
 }
 
 pub struct VsyncTicker {
@@ -1350,6 +1524,12 @@ pub struct VsyncTicker {
 impl Default for VsyncTicker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for VsyncTicker {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1374,26 +1554,32 @@ impl VsyncTicker {
         let running = self.running.clone();
         let pending = self.pending.clone();
         let raw_hwnd = hwnd.0 as isize;
-        std::thread::spawn(move || {
-            while running.load(Ordering::Relaxed) {
-                let res = unsafe { DwmFlush() };
-                if res.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                }
-                if !running.load(Ordering::Relaxed) {
-                    break;
-                }
-                if !pending.swap(true, Ordering::AcqRel) {
-                    let h = HWND(raw_hwnd as *mut _);
-                    let posted = unsafe { PostMessageW(Some(h), msg_id, WPARAM(0), LPARAM(0)) };
-                    if posted.is_err() {
-                        running.store(false, Ordering::SeqCst);
-                        pending.store(false, Ordering::Release);
+        let spawned = std::thread::Builder::new()
+            .name("edgey-vsync".to_string())
+            .spawn(move || {
+                while running.load(Ordering::Relaxed) {
+                    let res = unsafe { DwmFlush() };
+                    if res.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    if !running.load(Ordering::Relaxed) {
                         break;
                     }
+                    if !pending.swap(true, Ordering::AcqRel) {
+                        let h = HWND(raw_hwnd as *mut _);
+                        let posted = unsafe { PostMessageW(Some(h), msg_id, WPARAM(0), LPARAM(0)) };
+                        if posted.is_err() {
+                            running.store(false, Ordering::SeqCst);
+                            pending.store(false, Ordering::Release);
+                            break;
+                        }
+                    }
                 }
-            }
-        });
+            });
+        if spawned.is_err() {
+            self.running.store(false, Ordering::SeqCst);
+            self.pending.store(false, Ordering::Release);
+        }
     }
 
     pub fn ack_frame(&self) {
@@ -1451,5 +1637,7 @@ mod tests {
         assert!((c.r - 16.0 / 255.0).abs() < 0.01);
         assert!((c.g - 185.0 / 255.0).abs() < 0.01);
         assert!(parse_hex_color("nope").is_none());
+        assert!(parse_hex_color("€€").is_none());
+        assert!(parse_hex_color("€").is_none());
     }
 }

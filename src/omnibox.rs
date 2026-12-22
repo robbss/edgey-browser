@@ -7,34 +7,29 @@ pub const DOWNLOADS_URL: &str = "edgey://downloads";
 pub const HISTORY_URL: &str = "edgey://history";
 pub const BOOKMARKS_URL: &str = "edgey://bookmarks";
 pub const PASSWORDS_URL: &str = "edgey://passwords";
+pub const EXTENSIONS_URL: &str = "edgey://extensions";
+
+const INTERNAL_URLS: &[&str] = &[
+    NEWTAB_URL,
+    SETTINGS_URL,
+    DOWNLOADS_URL,
+    HISTORY_URL,
+    BOOKMARKS_URL,
+    PASSWORDS_URL,
+    EXTENSIONS_URL,
+];
 
 /// Returns true for any built-in `edgey://` internal page (ignoring `#fragment`).
 pub fn is_internal_url(url: &str) -> bool {
     let base = url.split('#').next().unwrap_or(url).trim();
-    base.eq_ignore_ascii_case(NEWTAB_URL)
-        || base.eq_ignore_ascii_case(SETTINGS_URL)
-        || base.eq_ignore_ascii_case(DOWNLOADS_URL)
-        || base.eq_ignore_ascii_case(HISTORY_URL)
-        || base.eq_ignore_ascii_case(BOOKMARKS_URL)
-        || base.eq_ignore_ascii_case(PASSWORDS_URL)
+    match_internal_url(base).is_some()
 }
 
 fn match_internal_url(trimmed: &str) -> Option<&'static str> {
-    if trimmed.eq_ignore_ascii_case(NEWTAB_URL) {
-        Some(NEWTAB_URL)
-    } else if trimmed.eq_ignore_ascii_case(SETTINGS_URL) {
-        Some(SETTINGS_URL)
-    } else if trimmed.eq_ignore_ascii_case(DOWNLOADS_URL) {
-        Some(DOWNLOADS_URL)
-    } else if trimmed.eq_ignore_ascii_case(HISTORY_URL) {
-        Some(HISTORY_URL)
-    } else if trimmed.eq_ignore_ascii_case(BOOKMARKS_URL) {
-        Some(BOOKMARKS_URL)
-    } else if trimmed.eq_ignore_ascii_case(PASSWORDS_URL) {
-        Some(PASSWORDS_URL)
-    } else {
-        None
-    }
+    INTERNAL_URLS
+        .iter()
+        .copied()
+        .find(|u| trimmed.eq_ignore_ascii_case(u))
 }
 
 /// Percent-encodes a search query string for query parameters.
@@ -71,11 +66,12 @@ pub fn match_keyword_preview(
 ) -> Option<(String, String, String)> {
     let trimmed = raw.trim();
     for kw in keywords {
-        let prefix = format!("{} ", kw.keyword);
-        if let Some(rest) = strip_prefix_ci(trimmed, &prefix) {
-            let query_text = rest.trim().to_string();
-            let resolved = apply_keyword_template(&kw.url_template, &query_text);
-            return Some((kw.name.clone(), query_text, resolved));
+        if let Some(after_kw) = strip_prefix_ci(trimmed, &kw.keyword) {
+            if let Some(rest) = after_kw.strip_prefix(' ') {
+                let query_text = rest.trim().to_string();
+                let resolved = apply_keyword_template(&kw.url_template, &query_text);
+                return Some((kw.name.clone(), query_text, resolved));
+            }
         }
     }
     None
@@ -506,7 +502,10 @@ pub fn eval_calculator(raw: &str) -> Option<(String, String)> {
             .trim_end_matches('.')
             .to_string()
     };
-    let display = if lower.starts_with("0x") || lower.starts_with("0b") {
+    let display = if (lower.starts_with("0x") || lower.starts_with("0b"))
+        && val.fract().abs() < 1e-12
+        && val.abs() < 1e15
+    {
         let n = val.round() as i64;
         format!("= {copy_val} (0x{n:x})")
     } else {
@@ -691,9 +690,9 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 
 fn is_localhost_or_loopback(lower: &str) -> bool {
     for prefix in ["localhost", "127.0.0.1", "[::1]"] {
-        if lower == prefix
-            || lower.starts_with(&format!("{prefix}:"))
-            || lower.starts_with(&format!("{prefix}/"))
+        if lower
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.is_empty() || r.starts_with(':') || r.starts_with('/'))
         {
             return true;
         }
@@ -758,6 +757,10 @@ mod tests {
         assert_eq!(resolve_input("edgey://passwords"), PASSWORDS_URL);
         assert_eq!(resolve_input("EDGEY://PASSWORDS"), PASSWORDS_URL);
         assert_eq!(extract_host(PASSWORDS_URL), "");
+        assert_eq!(resolve_input("edgey://extensions"), EXTENSIONS_URL);
+        assert_eq!(resolve_input("EDGEY://EXTENSIONS"), EXTENSIONS_URL);
+        assert_eq!(extract_host(EXTENSIONS_URL), "");
+        assert!(is_internal_url("edgey://extensions"));
         assert!(is_internal_url("edgey://settings#agents"));
         assert!(!is_internal_url("https://example.com"));
     }

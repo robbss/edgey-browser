@@ -66,7 +66,7 @@ pub fn format_flow_as_claude_prompt(
     };
     let batch_steps: Vec<serde_json::Value> = steps
         .iter()
-        .filter_map(|s| {
+        .map(|s| {
             let mut obj = serde_json::Map::new();
             obj.insert("action".into(), serde_json::Value::String(s.action.clone()));
             if let Some(sel) = &s.selector {
@@ -84,7 +84,7 @@ pub fn format_flow_as_claude_prompt(
             if let Some(u) = &s.url {
                 obj.insert("url".into(), serde_json::Value::String(u.clone()));
             }
-            Some(serde_json::Value::Object(obj))
+            serde_json::Value::Object(obj)
         })
         .collect();
     let payload = serde_json::to_string_pretty(&batch_steps).unwrap_or_else(|_| "[]".to_string());
@@ -254,12 +254,9 @@ impl MacroConfig {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(serialized) = toml::to_string_pretty(self) {
             let header = "# Edgey Browser Macros\n# Trigger from Ctrl+K Command Palette, Settings, or optional page gestures.\n\n";
-            let _ = fs::write(path, format!("{header}{serialized}"));
+            let _ = crate::config::atomic_write(path, format!("{header}{serialized}").as_bytes());
         }
     }
 

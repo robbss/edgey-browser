@@ -10,6 +10,7 @@ mod converter;
 mod d2d;
 mod default_browser;
 mod devtools;
+mod extensions;
 mod gestures;
 mod importer;
 mod macros;
@@ -29,6 +30,26 @@ fn main() {
         agent::run_mcp_stdio();
         return;
     }
+
+    std::panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("unnamed");
+        let bt = std::backtrace::Backtrace::force_capture();
+        webview::log_webview_error(&format!(
+            "PANIC on thread '{tname}' at {location}: {payload}\n{bt}"
+        ));
+    }));
 
     velopack::VelopackApp::build()
         .set_auto_apply_on_startup(false)
@@ -91,14 +112,14 @@ fn main() {
         .map(|arg| omnibox::resolve_input(&arg))
         .unwrap_or_else(|| omnibox::NEWTAB_URL.to_string());
 
-    if has_explicit_url
-        && !is_private
-        && !force_new_window
-        && restore_window_id.is_none()
-        && initial_pos.is_none()
-        && window::try_forward_url_to_running_window(&initial_url)
-    {
-        return;
+    if !is_private && restore_window_id.is_none() && initial_pos.is_none() {
+        if has_explicit_url && !force_new_window {
+            if window::try_forward_url_to_running_window(&initial_url) {
+                return;
+            }
+        } else if !has_explicit_url && window::try_forward_new_window_to_running_window() {
+            return;
+        }
     }
 
     let launch = window::WindowLaunchConfig {

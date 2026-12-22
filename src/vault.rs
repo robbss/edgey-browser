@@ -21,6 +21,21 @@ pub struct VaultService {
     last_activity: Option<Instant>,
 }
 
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for VaultService {
+    fn drop(&mut self) {
+        self.lock();
+    }
+}
+
 impl VaultService {
     pub fn new() -> Self {
         Self {
@@ -41,9 +56,7 @@ impl VaultService {
 
     pub fn lock(&mut self) {
         if let Some(ref mut key) = self.unlocked_key {
-            for b in key.iter_mut() {
-                *b = 0;
-            }
+            zeroize_bytes(key);
         }
         self.unlocked_key = None;
         self.last_activity = None;
@@ -67,12 +80,14 @@ impl VaultService {
     pub fn unlock_with_dpapi(&mut self, storage: &Storage) -> Result<(), String> {
         let key: [u8; 32] = if let Some(hex_str) = storage.get_meta(MASTER_KEY_META) {
             let wrapped = hex_decode(&hex_str)?;
-            let plain = dpapi_unprotect(&wrapped)?;
+            let mut plain = dpapi_unprotect(&wrapped)?;
             if plain.len() != 32 {
+                zeroize_bytes(&mut plain);
                 return Err("Vault master key has invalid length".to_string());
             }
             let mut k = [0u8; 32];
             k.copy_from_slice(&plain);
+            zeroize_bytes(&mut plain);
             k
         } else {
             let mut k = [0u8; 32];
@@ -265,9 +280,11 @@ pub fn generate_password(length: usize, passphrase: bool) -> String {
 pub fn request_windows_hello_async(prompt: String, pending_action: PendingVaultAction) {
     std::thread::spawn(move || {
         let ok = unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let res = verify_user_consent(&prompt);
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
             res
         };
         enqueue_bg_event(BgEvent::VaultAuthCompleted { ok, pending_action });
@@ -283,10 +300,10 @@ fn verify_user_consent(prompt: &str) -> bool {
     match avail {
         UserConsentVerifierAvailability::Available => {
             let msg = HSTRING::from(prompt);
-            match UserConsentVerifier::RequestVerificationAsync(&msg).and_then(|op| op.join()) {
-                Ok(UserConsentVerificationResult::Verified) => true,
-                _ => false,
-            }
+            matches!(
+                UserConsentVerifier::RequestVerificationAsync(&msg).and_then(|op| op.join()),
+                Ok(UserConsentVerificationResult::Verified)
+            )
         }
         // Device without Windows Hello / PIN configured falls back to OS-bound DPAPI.
         UserConsentVerifierAvailability::DeviceNotPresent
@@ -297,48 +314,67 @@ fn verify_user_consent(prompt: &str) -> bool {
 }
 
 pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let cb = u32::try_from(plain.len())
+        .map_err(|_| "Input exceeds DPAPI size limit".to_string())?;
     let input = CRYPT_INTEGER_BLOB {
-        cbData: plain.len() as u32,
+        cbData: cb,
         pbData: plain.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptProtectData(&input, None, None, None, None, 0, &mut output)
             .map_err(|e| format!("DPAPI protect failed: {e}"))?;
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        let vec = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+            slice.to_vec()
+        };
+        if !output.pbData.is_null() {
+            let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        }
         Ok(vec)
     }
 }
 
 pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let cb = u32::try_from(blob.len())
+        .map_err(|_| "Input exceeds DPAPI size limit".to_string())?;
     let input = CRYPT_INTEGER_BLOB {
-        cbData: blob.len() as u32,
+        cbData: cb,
         pbData: blob.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     unsafe {
         CryptUnprotectData(&input, None, None, None, None, 0, &mut output)
             .map_err(|e| format!("DPAPI unprotect failed: {e}"))?;
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let vec = slice.to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        let vec = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let out = slice.to_vec();
+            zeroize_bytes(slice);
+            out
+        };
+        if !output.pbData.is_null() {
+            let _ = LocalFree(Some(HLOCAL(output.pbData as *mut _)));
+        }
         Ok(vec)
     }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("Invalid hex length".to_string());
+    if !s.is_ascii() || !s.len().is_multiple_of(2) {
+        return Err("Invalid hex string".to_string());
     }
     (0..s.len())
         .step_by(2)
@@ -426,5 +462,20 @@ mod tests {
         assert_eq!(parts.len(), 5);
         assert_eq!(parts[4].len(), 2);
         assert!(parts[4].chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_and_lock_clears_key() {
+        assert!(hex_decode("éé").is_err()); // 4 bytes, non-ASCII
+        assert!(hex_decode("abc").is_err());
+        assert_eq!(hex_decode("0aff").unwrap(), vec![0x0a, 0xff]);
+
+        let mut vault = VaultService::new();
+        vault.unlocked_key = Some([0x7fu8; 32]);
+        vault.last_activity = Some(Instant::now());
+        assert!(vault.is_unlocked());
+        vault.lock();
+        assert!(!vault.is_unlocked());
+        assert!(vault.last_activity.is_none());
     }
 }
