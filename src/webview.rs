@@ -2,7 +2,7 @@ use crate::adblock::AdblockService;
 use crate::app::{enqueue_event, enqueue_event_for, enter_window_scope, parse_content_message, AppEvent};
 use crate::omnibox::{
     extract_host, BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL, NEWTAB_URL,
-    PASSWORDS_URL, SETTINGS_URL,
+    PASSWORDS_URL, SETTINGS_URL, VIEWER_URL,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -58,7 +58,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_ESCAPE, VK_F, VK_F11, VK_F5, VK_H, VK_J,
     VK_K, VK_L,
     VK_LEFT, VK_LMENU, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_R, VK_RIGHT, VK_RMENU, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_W, VK_X,
+    VK_R, VK_RIGHT, VK_RMENU, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, PostQuitMessage, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
@@ -71,6 +71,36 @@ const HISTORY_HTML: &str = include_str!("../assets/history.html");
 const BOOKMARKS_HTML: &str = include_str!("../assets/bookmarks.html");
 const PASSWORDS_HTML: &str = include_str!("../assets/passwords.html");
 const EXTENSIONS_HTML: &str = include_str!("../assets/extensions.html");
+const VIEWER_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Clipboard Viewer</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0c0e13; color: #e2e8f0; font-family: "Segoe UI", system-ui, sans-serif; }
+  #__edgey_clip { margin: 0; padding: 20px; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<pre id="__edgey_clip"></pre>
+<script>
+(() => {
+  const pre = document.getElementById("__edgey_clip");
+  const wv = window.chrome && window.chrome.webview;
+  if (!wv) return;
+  let received = false;
+  wv.addEventListener("message", (e) => {
+    if (received || typeof e.data !== "string") return;
+    received = true;
+    pre.textContent = e.data;
+    window.__edgeyViewerClipboard = true;
+    try { wv.postMessage(JSON.stringify({ type: "viewer_payload_ready" })); } catch (_) {}
+  });
+  try { wv.postMessage(JSON.stringify({ type: "viewer_shell_ready" })); } catch (_) {}
+})();
+</script>
+</body>
+</html>"#;
 const GESTURE_JS: &str = include_str!("../assets/gesture_inject.js");
 const AUTOFILL_JS: &str = include_str!("../assets/autofill_inject.js");
 const ZAPPER_JS: &str = include_str!("../assets/zapper_inject.js");
@@ -1739,6 +1769,10 @@ pub fn handle_accelerator_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> bo
             enqueue_event(AppEvent::ToggleSplitView);
             true
         }
+        (true, false, true, v) if v == VK_V.0 => {
+            enqueue_event(AppEvent::OpenClipboardViewer);
+            true
+        }
         _ => false,
     }
 }
@@ -1826,6 +1860,9 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(EXTENSIONS_URL) {
             let html = HSTRING::from(EXTENSIONS_HTML);
+            webview.NavigateToString(&html)
+        } else if url.eq_ignore_ascii_case(VIEWER_URL) {
+            let html = HSTRING::from(VIEWER_HTML);
             webview.NavigateToString(&html)
         } else {
             let target = HSTRING::from(url);
@@ -2946,6 +2983,65 @@ pub fn webview_stop(webview: &ICoreWebView2) -> bool {
 
 pub fn inject_auto_formatter(webview: &ICoreWebView2) {
     let h = HSTRING::from(FORMAT_JS);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn post_string_to_webview(webview: &ICoreWebView2, text: &str) {
+    let h = HSTRING::from(text);
+    unsafe {
+        let _ = webview.PostWebMessageAsString(&h);
+    }
+}
+
+pub fn set_split_scroll_sync(webview: &ICoreWebView2, enabled: bool) {
+    let script = format!(
+        r#"(() => {{
+  window.__edgeySplitSyncEnabled = {enabled};
+  if (window.__edgeySplitSyncInstalled) return;
+  window.__edgeySplitSyncInstalled = true;
+  let raf = false;
+  window.addEventListener("scroll", () => {{
+    if (!window.__edgeySplitSyncEnabled) return;
+    if (performance.now() < (window.__edgeySyncLockUntil || 0)) return;
+    if (raf) return;
+    raf = true;
+    requestAnimationFrame(() => {{
+      raf = false;
+      if (!window.__edgeySplitSyncEnabled) return;
+      if (performance.now() < (window.__edgeySyncLockUntil || 0)) return;
+      const de = document.documentElement;
+      const maxX = Math.max(0, de.scrollWidth - window.innerWidth);
+      const maxY = Math.max(0, de.scrollHeight - window.innerHeight);
+      const rx = maxX > 0 ? Math.min(1, Math.max(0, window.scrollX / maxX)) : 0;
+      const ry = maxY > 0 ? Math.min(1, Math.max(0, window.scrollY / maxY)) : 0;
+      try {{
+        window.chrome?.webview?.postMessage(JSON.stringify({{ type: "split_scroll_sync", rx, ry }}));
+      }} catch (_) {{}}
+    }});
+  }}, {{ passive: true }});
+}})();"#
+    );
+    let h = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn apply_split_scroll_sync(webview: &ICoreWebView2, rx: f64, ry: f64) {
+    let rx = rx.clamp(0.0, 1.0);
+    let ry = ry.clamp(0.0, 1.0);
+    let script = format!(
+        r#"(() => {{
+  window.__edgeySyncLockUntil = performance.now() + 90;
+  const de = document.documentElement;
+  const maxX = Math.max(0, de.scrollWidth - window.innerWidth);
+  const maxY = Math.max(0, de.scrollHeight - window.innerHeight);
+  window.scrollTo({{ left: maxX * {rx}, top: maxY * {ry}, behavior: "instant" }});
+}})();"#
+    );
+    let h = HSTRING::from(script);
     unsafe {
         let _ = webview.ExecuteScript(&h, None);
     }
@@ -5045,5 +5141,17 @@ mod tests {
         assert!(is_webview_dead_hr(0x80070006u32 as i32)); // E_HANDLE
         assert!(!is_webview_dead_hr(0)); // S_OK
         assert!(!is_webview_dead_hr(0x80070057u32 as i32)); // E_INVALIDARG
+    }
+
+    #[test]
+    fn format_inject_js_supports_json_csv_markdown_and_virtualization() {
+        assert!(!FORMAT_JS.is_empty());
+        assert!(FORMAT_JS.contains("indexCsvRowsSync"));
+        assert!(FORMAT_JS.contains("parseCsvRow"));
+        assert!(FORMAT_JS.contains("buildJsonRows"));
+        assert!(FORMAT_JS.contains("parseMarkdownBlocks"));
+        assert!(FORMAT_JS.contains("BUCKET_SIZE"));
+        assert!(FORMAT_JS.contains("MAX_SCROLL_H"));
+        assert!(FORMAT_JS.contains("content-visibility: auto"));
     }
 }

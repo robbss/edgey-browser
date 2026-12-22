@@ -8,6 +8,7 @@ pub const HISTORY_URL: &str = "edgey://history";
 pub const BOOKMARKS_URL: &str = "edgey://bookmarks";
 pub const PASSWORDS_URL: &str = "edgey://passwords";
 pub const EXTENSIONS_URL: &str = "edgey://extensions";
+pub const VIEWER_URL: &str = "edgey://viewer";
 
 const INTERNAL_URLS: &[&str] = &[
     NEWTAB_URL,
@@ -17,6 +18,7 @@ const INTERNAL_URLS: &[&str] = &[
     BOOKMARKS_URL,
     PASSWORDS_URL,
     EXTENSIONS_URL,
+    VIEWER_URL,
 ];
 
 /// Returns true for any built-in `edgey://` internal page (ignoring `#fragment`).
@@ -982,5 +984,11 @@ mod tests {
         let ext_url = "chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb/src/options/index.html";
         assert_eq!(resolve_input(ext_url), ext_url);
         assert!(is_direct_url(ext_url));
+    }
+
+    #[test]
+    fn viewer_url_is_internal() {
+        assert!(is_internal_url(VIEWER_URL));
+        assert!(is_internal_url("EDGEY://VIEWER#top"));
     }
 }

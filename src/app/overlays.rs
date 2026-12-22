@@ -933,11 +933,43 @@ pub(super) fn build_palette_entries_ex(
 
     // #11 Zero-DevTools Viewport & Network HUD
     cmds.push((
+        "Clipboard Viewer: Inspect Clipboard Data (Ctrl+Alt+V)".to_string(),
+        "Open copied JSON, CSV, Markdown, JWT, or Base64 in an instant viewer tab".to_string(),
+        OverlayAction::OpenClipboardViewer,
+    ));
+    let active_tab_for_cmp = st.active_tab_id;
+    cmds.push((
+        "Session Compare: Compare Page as Guest (Split View)".to_string(),
+        "Open this URL side-by-side in an isolated InPrivate session with synced scrolling".to_string(),
+        OverlayAction::CompareSessionAsGuest(active_tab_for_cmp),
+    ));
+    for ws in &st.workspaces {
+        if ws.isolated && ws.id != st.active_workspace_id {
+            cmds.push((
+                format!("Session Compare: Compare with Workspace \"{}\"", ws.name),
+                "Open this URL side-by-side under that isolated workspace profile".to_string(),
+                OverlayAction::CompareSessionWithWorkspace {
+                    tab_id: active_tab_for_cmp,
+                    workspace_id: ws.id,
+                },
+            ));
+        }
+    }
+    cmds.push((
         "Split View: Open / Toggle Side-by-Side (Ctrl+Alt+S)".to_string(),
         "Tile two tabs side by side with a draggable divider".to_string(),
         OverlayAction::ToggleSplitView,
     ));
-    if st.split_view.is_some() {
+    if let Some(sv) = st.split_view {
+        cmds.push((
+            if sv.sync_scroll {
+                "Split View: Disable Synchronized Scrolling".to_string()
+            } else {
+                "Split View: Enable Synchronized Scrolling".to_string()
+            },
+            "Mirror scroll position between left and right Split View panes".to_string(),
+            OverlayAction::ToggleSplitScrollSync,
+        ));
         cmds.push((
             "Split View: Swap Left / Right Panes".to_string(),
             "Swap the two tabs in Split View".to_string(),
@@ -1834,6 +1866,27 @@ pub(super) fn execute_overlay_action(
         OverlayAction::ExitSplitView => {
             handle_event(state_rc, AppEvent::ExitSplitView);
         }
+        OverlayAction::CompareSessionAsGuest(tid) => {
+            handle_event(state_rc, AppEvent::CompareSessionAsGuest(tid));
+        }
+        OverlayAction::CompareSessionWithWorkspace {
+            tab_id,
+            workspace_id,
+        } => {
+            handle_event(
+                state_rc,
+                AppEvent::CompareSessionWithWorkspace {
+                    tab_id,
+                    workspace_id,
+                },
+            );
+        }
+        OverlayAction::ToggleSplitScrollSync => {
+            handle_event(state_rc, AppEvent::ToggleSplitScrollSync);
+        }
+        OverlayAction::OpenClipboardViewer => {
+            handle_event(state_rc, AppEvent::OpenClipboardViewer);
+        }
         OverlayAction::StartRecording => {
             handle_event(state_rc, AppEvent::StartRecording);
         }
@@ -2318,6 +2371,26 @@ pub(super) fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u6
                 sub: String::new(),
             });
             actions.push(OverlayAction::ToggleSplitView);
+        }
+        dtos.push(OverlayItemDto {
+            kind: "Split",
+            title: "Compare as Guest (Split View)".to_string(),
+            sub: String::new(),
+        });
+        actions.push(OverlayAction::CompareSessionAsGuest(tab_id));
+        if let Some(sv) = st.split_view {
+            if sv.left_tab_id == tab_id || sv.right_tab_id == tab_id {
+                dtos.push(OverlayItemDto {
+                    kind: "Split",
+                    title: if sv.sync_scroll {
+                        "Disable Scroll Sync".to_string()
+                    } else {
+                        "Enable Scroll Sync".to_string()
+                    },
+                    sub: String::new(),
+                });
+                actions.push(OverlayAction::ToggleSplitScrollSync);
+            }
         }
         if st
             .split_view

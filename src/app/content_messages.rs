@@ -1,6 +1,20 @@
 use super::*;
 
 pub fn parse_content_message(tab_id: u64, raw: &str) {
+    if raw.contains("\"split_scroll_sync\"") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            if v.get("type").and_then(|t| t.as_str()) == Some("split_scroll_sync") {
+                let rx = v.get("rx").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0);
+                let ry = v.get("ry").and_then(|x| x.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0);
+                enqueue_event(AppEvent::SplitScrollSync {
+                    source_tab_id: tab_id,
+                    rx,
+                    ry,
+                });
+                return;
+            }
+        }
+    }
     if raw.contains("\"extensions_") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
             let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -522,6 +536,12 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
             if let Some(json) = msg.backup_json {
                 enqueue_event(AppEvent::SettingsImportBackup { tab_id, json });
             }
+        }
+        "viewer_shell_ready" => {
+            enqueue_event(AppEvent::ViewerShellReady { tab_id });
+        }
+        "viewer_payload_ready" => {
+            enqueue_event(AppEvent::ViewerPayloadReady { tab_id });
         }
         _ => {}
     }

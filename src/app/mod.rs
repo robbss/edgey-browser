@@ -9,7 +9,7 @@ use crate::omnibox::{
     eval_calculator, extract_host, find_inline_autocomplete, fuzzy_score, google_search_url,
     is_direct_url, match_keyword_preview, resolve_input_with_keywords, strip_tracking_params,
     substring_score, is_internal_url, BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL,
-    NEWTAB_URL, PASSWORDS_URL, SETTINGS_URL,
+    NEWTAB_URL, PASSWORDS_URL, SETTINGS_URL, VIEWER_URL,
 };
 use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
 use crate::storage::{
@@ -75,11 +75,18 @@ pub enum TabSleepState {
     DeepDiscarded,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabSessionOverride {
+    GuestPrivate,
+    NamedProfile { profile_name: String, label: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitViewState {
     pub left_tab_id: u64,
     pub right_tab_id: u64,
     pub ratio: f32,
+    pub sync_scroll: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -256,6 +263,13 @@ pub enum OverlayAction {
     SwapSplitPanes,
     ResetSplitRatio,
     ExitSplitView,
+    CompareSessionAsGuest(u64),
+    CompareSessionWithWorkspace {
+        tab_id: u64,
+        workspace_id: i64,
+    },
+    ToggleSplitScrollSync,
+    OpenClipboardViewer,
     // #10 Teach-by-Example Macro Recorder
     StartRecording,
     StopRecordingAndPrompt,
@@ -826,6 +840,24 @@ pub enum AppEvent {
     SwapSplitPanes,
     ResetSplitRatio,
     ExitSplitView,
+    CompareSessionAsGuest(u64),
+    CompareSessionWithWorkspace {
+        tab_id: u64,
+        workspace_id: i64,
+    },
+    ToggleSplitScrollSync,
+    SplitScrollSync {
+        source_tab_id: u64,
+        rx: f64,
+        ry: f64,
+    },
+    OpenClipboardViewer,
+    ViewerShellReady {
+        tab_id: u64,
+    },
+    ViewerPayloadReady {
+        tab_id: u64,
+    },
     // Full-Text History Search & Backup
     IndexPageText {
         url: String,
@@ -992,6 +1024,8 @@ pub struct Tab {
     pub last_blocked_popup: Option<String>,
     pub last_popup_toast_at: Option<Instant>,
     pub cert_info: Option<crate::cert::CertificateInfo>,
+    pub session_override: Option<TabSessionOverride>,
+    pub viewer_payload: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -3041,7 +3075,18 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
             .iter()
             .find(|t| t.id == tab_id)
             .map(|t| t.workspace_id);
-        let profile_name = ws_id.and_then(|id| workspace_profile_name(&st, id));
+        let (effective_private, effective_profile, has_override) = st
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| match &t.session_override {
+                Some(TabSessionOverride::GuestPrivate) => (true, None, true),
+                Some(TabSessionOverride::NamedProfile { profile_name: pn, .. }) => {
+                    (false, Some(pn.clone()), true)
+                }
+                None => (is_private, workspace_profile_name(&st, t.workspace_id), false),
+            })
+            .unwrap_or((is_private, ws_id.and_then(|id| workspace_profile_name(&st, id)), false));
         let auto_dark_hosts = list_auto_dark_hosts(&st);
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
             if tab.url == NEWTAB_URL {
@@ -3088,7 +3133,7 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
                     }
                 }
                 if tab.controller.is_none() && !tab.is_creating {
-                    let is_default_profile = !is_private && profile_name.is_none();
+                    let is_default_profile = !has_override && !effective_private && effective_profile.is_none();
                     let mut spare_opt = if is_default_profile {
                         SPARE_POOL.with(|p| p.borrow_mut().0.take())
                     } else {
@@ -3111,7 +3156,7 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
                         tab.creating_since = Some(Instant::now());
                         tab.sleep_state = TabSleepState::Active;
                         tab.last_active_at = Instant::now();
-                        tab.profile_name = profile_name.clone();
+                        tab.profile_name = effective_profile.clone();
                         LoadPlan::ClaimSpare {
                             spare,
                             hwnd,
@@ -3123,14 +3168,14 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
                         tab.creating_since = Some(Instant::now());
                         tab.sleep_state = TabSleepState::Active;
                         tab.last_active_at = Instant::now();
-                        tab.profile_name = profile_name.clone();
+                        tab.profile_name = effective_profile.clone();
                         LoadPlan::CreateNew {
                             env: e,
                             hwnd,
                             url: tab.url.clone(),
                             adblock,
-                            is_private,
-                            profile_name,
+                            is_private: effective_private,
+                            profile_name: effective_profile,
                             auto_dark_hosts,
                         }
                     } else if !is_env_recovery_in_flight() {
@@ -3217,6 +3262,9 @@ fn rebind_tab_profile_if_needed(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
+        if tab.session_override.is_some() {
+            return;
+        }
         if (tab.controller.is_none() && !tab.is_creating) || tab.profile_name == desired {
             tab.profile_name = desired;
             return;
@@ -3481,6 +3529,8 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         last_blocked_popup: None,
         last_popup_toast_at: None,
         cert_info: None,
+        session_override: None,
+        viewer_payload: None,
     }
 }
 
@@ -3499,6 +3549,8 @@ pub fn default_title_for_url(url: &str) -> String {
         "Passwords".to_string()
     } else if url == EXTENSIONS_URL {
         "Extensions".to_string()
+    } else if url == VIEWER_URL {
+        "Clipboard Viewer".to_string()
     } else {
         "New Tab".to_string()
     }
@@ -4289,6 +4341,109 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+pub(super) fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CLIP_U16: usize = 20_000_000;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut result = None;
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+            let hmem = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hmem) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < MAX_CLIP_U16 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                result = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hmem);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+pub(super) fn classify_clipboard_title(text: &str) -> &'static str {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "Clipboard Viewer";
+    }
+    // JWT shape: 3 base64url segments separated by dots
+    if trimmed.len() >= 16 && trimmed.len() <= 65_536 {
+        let mut parts = trimmed.split('.');
+        if let (Some(a), Some(b), Some(c), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            let b64url = |s: &str| {
+                s.bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
+            };
+            if a.len() >= 4 && b.len() >= 4 && b64url(a) && b64url(b) && b64url(c) && a.starts_with("eyJ") {
+                return "Clipboard · JWT";
+            }
+        }
+    }
+    let first = trimmed.as_bytes()[0];
+    if (first == b'{' || first == b'[') && serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+        return "Clipboard · JSON";
+    }
+    if first == b'{' || first == b'[' {
+        let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty()).take(2);
+        if let (Some(l1), Some(l2)) = (lines.next(), lines.next()) {
+            if serde_json::from_str::<serde_json::Value>(l1).is_ok()
+                && serde_json::from_str::<serde_json::Value>(l2).is_ok()
+            {
+                return "Clipboard · JSONL";
+            }
+        }
+    }
+    let mut lines = trimmed.lines().filter(|l| !l.trim().is_empty());
+    if let (Some(l0), Some(l1)) = (lines.next(), lines.next()) {
+        for delim in [',', '\t', ';', '|'] {
+            let c0 = l0.matches(delim).count();
+            let c1 = l1.matches(delim).count();
+            if c0 >= 1 && c0 == c1 {
+                return if delim == '\t' {
+                    "Clipboard · TSV"
+                } else {
+                    "Clipboard · CSV"
+                };
+            }
+        }
+    }
+    let head = if trimmed.len() > 2048 {
+        &trimmed[..2048]
+    } else {
+        trimmed
+    };
+    if head.starts_with("data:") && head.contains(";base64,") {
+        return "Clipboard · Base64";
+    }
+    if trimmed.len() >= 16
+        && !trimmed.contains(' ')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_' | b'\r' | b'\n'))
+    {
+        return "Clipboard · Base64";
+    }
+    if head.lines().any(|l| {
+        l.starts_with("# ") || l.starts_with("## ") || l.starts_with("```") || l.contains("](http")
+    }) {
+        return "Clipboard · Markdown";
+    }
+    "Clipboard · Text"
+}
+
 fn maybe_snapshot_session_cookies(state_rc: &Rc<RefCell<AppState>>, min_interval_secs: u64) {
     let target = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
@@ -4551,12 +4706,50 @@ mod tests {
             left_tab_id: 1,
             right_tab_id: 2,
             ratio: 0.95,
+            sync_scroll: true,
         };
         let clamped = sv.ratio.clamp(0.20, 0.80);
         assert_eq!(clamped, 0.80);
         assert_eq!(0.05f32.clamp(0.20, 0.80), 0.20);
         assert_eq!(sv.left_tab_id, 1);
         assert_eq!(sv.right_tab_id, 2);
+        assert!(sv.sync_scroll);
+    }
+
+    #[test]
+    fn classify_clipboard_title_detects_supported_formats() {
+        assert_eq!(
+            classify_clipboard_title("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc_def"),
+            "Clipboard · JWT"
+        );
+        assert_eq!(
+            classify_clipboard_title(r#"{"hello":"world"}"#),
+            "Clipboard · JSON"
+        );
+        assert_eq!(
+            classify_clipboard_title("{\"a\":1}\n{\"a\":2}"),
+            "Clipboard · JSONL"
+        );
+        assert_eq!(
+            classify_clipboard_title("a,b,c\n1,2,3"),
+            "Clipboard · CSV"
+        );
+        assert_eq!(
+            classify_clipboard_title("a\tb\tc\n1\t2\t3"),
+            "Clipboard · TSV"
+        );
+        assert_eq!(
+            classify_clipboard_title("SGVsbG8gd29ybGQsIHRoaXMgaXMgYmFzZTY0IQ=="),
+            "Clipboard · Base64"
+        );
+        assert_eq!(
+            classify_clipboard_title("# Heading\nSome text"),
+            "Clipboard · Markdown"
+        );
+        assert_eq!(
+            classify_clipboard_title("plain random notes"),
+            "Clipboard · Text"
+        );
     }
 
     #[test]

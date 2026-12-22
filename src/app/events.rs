@@ -1641,6 +1641,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.url = target.clone();
                 tab.favicon_uri.clear();
                 tab.upgraded_from_http = None;
+                if target != VIEWER_URL {
+                    tab.viewer_payload = None;
+                }
                 let new_origin = crate::cert::extract_https_origin(&target);
                 if tab
                     .cert_info
@@ -4652,11 +4655,25 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if success {
                 maybe_apply_video_resume(state_rc, tab_id);
             }
-            let (fmt_wv, rec_wv_count, shield_sync) = {
+            let (fmt_wv, rec_wv_count, shield_sync, sync_split_wv) = {
                 let st = state_rc.borrow();
                 let tab_opt = st.tabs.iter().find(|t| t.id == tab_id);
                 let wv = tab_opt.and_then(|t| t.webview.clone());
-                let fmt = if success && !is_newtab && !is_settings && st.config.auto_format_json_md {
+                let fmt = if success
+                    && !is_newtab
+                    && !is_settings
+                    && tab_opt.is_some_and(|t| t.url != VIEWER_URL)
+                    && st.config.auto_format_json_md
+                {
+                    wv.clone()
+                } else {
+                    None
+                };
+                let sync_split = if success
+                    && st.split_view.is_some_and(|sv| {
+                        sv.sync_scroll && (sv.left_tab_id == tab_id || sv.right_tab_id == tab_id)
+                    })
+                {
                     wv.clone()
                 } else {
                     None
@@ -4677,13 +4694,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         None
                     }
                 });
-                (fmt, rec, sync)
+                (fmt, rec, sync, sync_split)
             };
             if let Some((wv, paused)) = shield_sync {
                 crate::webview::set_popup_shield_paused(&wv, paused);
             }
             if let Some(wv) = fmt_wv {
                 crate::webview::inject_auto_formatter(&wv);
+            }
+            if let Some(wv) = sync_split_wv {
+                crate::webview::set_split_scroll_sync(&wv, true);
             }
             if let Some((wv, count)) = rec_wv_count {
                 crate::webview::inject_recorder(&wv, count);
@@ -6081,16 +6101,24 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleSplitView => {
-            let exit_only = {
+            let old_split_wvs = {
                 let mut st = state_rc.borrow_mut();
-                if st.split_view.is_some() {
-                    st.split_view = None;
-                    true
+                if let Some(sv) = st.split_view.take() {
+                    let wvs: Vec<ICoreWebView2> = st
+                        .tabs
+                        .iter()
+                        .filter(|t| t.id == sv.left_tab_id || t.id == sv.right_tab_id)
+                        .filter_map(|t| t.webview.clone())
+                        .collect();
+                    Some(wvs)
                 } else {
-                    false
+                    None
                 }
             };
-            if exit_only {
+            if let Some(wvs) = old_split_wvs {
+                for wv in wvs {
+                    crate::webview::set_split_scroll_sync(&wv, false);
+                }
                 layout_webviews(state_rc);
                 push_chrome_state(state_rc);
                 push_toast(state_rc, "Split View closed");
@@ -6114,6 +6142,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         left_tab_id: left,
                         right_tab_id: id,
                         ratio: 0.5,
+                        sync_scroll: false,
                     });
                     st.active_tab_id = id;
                     record_tab_active(&mut st.tab_mru, id);
@@ -6151,6 +6180,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         left_tab_id: active_id,
                         right_tab_id: target_id,
                         ratio: 0.5,
+                        sync_scroll: false,
                     });
                     Some(target_id)
                 }
@@ -6197,12 +6227,242 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ExitSplitView => {
-            {
+            let wvs: Vec<ICoreWebView2> = {
                 let mut st = state_rc.borrow_mut();
-                st.split_view = None;
+                if let Some(sv) = st.split_view.take() {
+                    st.tabs
+                        .iter()
+                        .filter(|t| t.id == sv.left_tab_id || t.id == sv.right_tab_id)
+                        .filter_map(|t| t.webview.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for wv in wvs {
+                crate::webview::set_split_scroll_sync(&wv, false);
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
+        }
+
+        AppEvent::CompareSessionAsGuest(source_tab_id) => {
+            let created = {
+                let mut st = state_rc.borrow_mut();
+                let Some(src) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == source_tab_id)
+                    .map(|t| (t.url.clone(), t.workspace_id, t.title.clone(), t.webview.clone()))
+                else {
+                    return;
+                };
+                if src.0 == NEWTAB_URL {
+                    None
+                } else {
+                    if let Some(t) = st.tabs.iter_mut().find(|t| t.id == source_tab_id) {
+                        t.dev_state.viewport = None;
+                    }
+                    let new_id = next_tab_id_global();
+                    let title = format!("Guest · {}", src.2);
+                    let mut tab = make_tab(new_id, src.1, src.0, title, false);
+                    tab.session_override = Some(TabSessionOverride::GuestPrivate);
+                    st.tabs.push(tab);
+                    st.split_view = Some(SplitViewState {
+                        left_tab_id: source_tab_id,
+                        right_tab_id: new_id,
+                        ratio: 0.5,
+                        sync_scroll: true,
+                    });
+                    st.active_tab_id = new_id;
+                    record_tab_active(&mut st.tab_mru, new_id);
+                    Some((new_id, src.3))
+                }
+            };
+            let Some((right_id, left_wv_opt)) = created else {
+                push_toast(state_rc, "Open a website first to compare sessions");
+                return;
+            };
+            if let Some(left_wv) = left_wv_opt {
+                crate::webview::set_split_scroll_sync(&left_wv, true);
+            }
+            ensure_tab_loaded(state_rc, right_id);
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_toast(state_rc, "Session Compare: Guest (scroll synced)");
+        }
+
+        AppEvent::CompareSessionWithWorkspace {
+            tab_id: source_tab_id,
+            workspace_id,
+        } => {
+            let created = {
+                let mut st = state_rc.borrow_mut();
+                let Some(ws_info) = st
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .and_then(|w| w.webview_profile_name().map(|pn| (w.name.clone(), pn)))
+                else {
+                    return;
+                };
+                let Some(src) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == source_tab_id)
+                    .map(|t| (t.url.clone(), t.workspace_id, t.title.clone(), t.webview.clone()))
+                else {
+                    return;
+                };
+                if src.0 == NEWTAB_URL {
+                    None
+                } else {
+                    if let Some(t) = st.tabs.iter_mut().find(|t| t.id == source_tab_id) {
+                        t.dev_state.viewport = None;
+                    }
+                    let new_id = next_tab_id_global();
+                    let title = format!("{} · {}", ws_info.0, src.2);
+                    let mut tab = make_tab(new_id, src.1, src.0, title, false);
+                    tab.session_override = Some(TabSessionOverride::NamedProfile {
+                        profile_name: ws_info.1,
+                        label: ws_info.0.clone(),
+                    });
+                    st.tabs.push(tab);
+                    st.split_view = Some(SplitViewState {
+                        left_tab_id: source_tab_id,
+                        right_tab_id: new_id,
+                        ratio: 0.5,
+                        sync_scroll: true,
+                    });
+                    st.active_tab_id = new_id;
+                    record_tab_active(&mut st.tab_mru, new_id);
+                    Some((new_id, src.3, ws_info.0))
+                }
+            };
+            let Some((right_id, left_wv_opt, label)) = created else {
+                push_toast(state_rc, "Open a website first to compare sessions");
+                return;
+            };
+            if let Some(left_wv) = left_wv_opt {
+                crate::webview::set_split_scroll_sync(&left_wv, true);
+            }
+            ensure_tab_loaded(state_rc, right_id);
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            push_toast(state_rc, &format!("Session Compare: {label} (scroll synced)"));
+        }
+
+        AppEvent::ToggleSplitScrollSync => {
+            let sync_update = {
+                let mut st = state_rc.borrow_mut();
+                let Some(ref mut sv) = st.split_view else {
+                    return;
+                };
+                sv.sync_scroll = !sv.sync_scroll;
+                let enabled = sv.sync_scroll;
+                let (l, r) = (sv.left_tab_id, sv.right_tab_id);
+                let wvs: Vec<ICoreWebView2> = st
+                    .tabs
+                    .iter()
+                    .filter(|t| t.id == l || t.id == r)
+                    .filter_map(|t| t.webview.clone())
+                    .collect();
+                (enabled, wvs)
+            };
+            for wv in sync_update.1 {
+                crate::webview::set_split_scroll_sync(&wv, sync_update.0);
+            }
+            push_chrome_state(state_rc);
+            push_toast(
+                state_rc,
+                if sync_update.0 {
+                    "Split scroll sync enabled"
+                } else {
+                    "Split scroll sync disabled"
+                },
+            );
+        }
+
+        AppEvent::SplitScrollSync {
+            source_tab_id,
+            rx,
+            ry,
+        } => {
+            let partner_wv = {
+                let st = state_rc.borrow();
+                st.split_view.and_then(|sv| {
+                    if !sv.sync_scroll {
+                        return None;
+                    }
+                    let other_id = if sv.left_tab_id == source_tab_id {
+                        sv.right_tab_id
+                    } else if sv.right_tab_id == source_tab_id {
+                        sv.left_tab_id
+                    } else {
+                        return None;
+                    };
+                    st.tabs
+                        .iter()
+                        .find(|t| t.id == other_id)
+                        .and_then(|t| t.webview.clone())
+                })
+            };
+            if let Some(wv) = partner_wv {
+                crate::webview::apply_split_scroll_sync(&wv, rx, ry);
+            }
+        }
+
+        AppEvent::OpenClipboardViewer => {
+            let Some(text) = read_clipboard_text().filter(|s| !s.trim().is_empty()) else {
+                push_toast(
+                    state_rc,
+                    "Clipboard is empty — copy JSON, CSV, Markdown, JWT, or Base64",
+                );
+                return;
+            };
+            let title = classify_clipboard_title(&text).to_string();
+            let tab_id = {
+                let mut st = state_rc.borrow_mut();
+                let ws = st.active_workspace_id;
+                let id = next_tab_id_global();
+                let mut tab = make_tab(id, ws, VIEWER_URL.to_string(), title, false);
+                tab.viewer_payload = Some(text);
+                st.tabs.push(tab);
+                st.active_tab_id = id;
+                record_tab_active(&mut st.tab_mru, id);
+                id
+            };
+            ensure_tab_loaded(state_rc, tab_id);
+            layout_webviews(state_rc);
+            push_chrome_state(state_rc);
+            focus_active_webview(state_rc);
+        }
+
+        AppEvent::ViewerShellReady { tab_id } => {
+            let pair = {
+                let st = state_rc.borrow();
+                st.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                    match (&t.webview, &t.viewer_payload) {
+                        (Some(wv), Some(payload)) => Some((wv.clone(), payload.clone())),
+                        _ => None,
+                    }
+                })
+            };
+            if let Some((wv, payload)) = pair {
+                crate::webview::post_string_to_webview(&wv, &payload);
+            }
+        }
+
+        AppEvent::ViewerPayloadReady { tab_id } => {
+            let wv_opt = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.webview.clone());
+            if let Some(wv) = wv_opt {
+                crate::webview::inject_auto_formatter(&wv);
+            }
         }
 
         AppEvent::IndexPageText { url, title, text } => {

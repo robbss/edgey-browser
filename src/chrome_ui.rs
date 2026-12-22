@@ -39,6 +39,7 @@ pub enum ChromeHitAction {
     DownloadPill,
     AgentPill,
     DevHudPill,
+    SplitSyncPill,
     Shield,
     ExtensionsMenu,
     ExtensionButton(String),
@@ -359,6 +360,12 @@ pub fn paint_window_d2d(
                     t.is_loading,
                     t.can_go_back,
                     t.can_go_forward,
+                    t.session_override.as_ref().map(|ov| match ov {
+                        crate::app::TabSessionOverride::GuestPrivate => ("Guest".to_string(), true),
+                        crate::app::TabSessionOverride::NamedProfile { label, .. } => {
+                            (label.clone(), false)
+                        }
+                    }),
                 )
             })
             .collect();
@@ -616,7 +623,7 @@ pub fn paint_window_d2d(
             let mut needs_tab_anim = false;
 
             for (idx_in_ws, t) in ws_tabs.iter().enumerate() {
-                let (tid, _, _, _, pinned, gid, _, _, _, _, _, _, _, _, _) = *t;
+                let (tid, _, _, _, pinned, gid, _, _, _, _, _, _, _, _, _, _) = *t;
                 let grp = groups.iter().find(|g| g.id == gid);
                 if let Some(g) = grp {
                     if !drawn_groups.contains(&g.id) {
@@ -684,7 +691,7 @@ pub fn paint_window_d2d(
             // Push hit boxes using logical target slots for rock-solid hit-testing
             let draw_one_tab = |item: &TabDrawItem, ui: &mut ChromeUiState| {
                 let t = &ws_tabs[item.idx_in_ws];
-                let (tid, ref title, ref url, ref fav, pinned, _, playing, muted, sleeping, agent_ok, _, _, _, _, _) = *t;
+                let (tid, ref title, ref url, ref fav, pinned, _, playing, muted, sleeping, agent_ok, _, _, _, _, _, _) = *t;
                 let is_active = tid == active_id;
                 let tx = item.tx;
                 let tw = item.tw;
@@ -812,6 +819,27 @@ pub fn paint_window_d2d(
                                 ctx.draw_text(lbl, &shared.formats.mono_10, sr.0, sr.1, sr.2, sr.3, rgb_f(147, 197, 253));
                                 text_r = sr.0 - 4.0;
                             }
+                        }
+                    }
+                    if let Some((ref badge_lbl, is_guest)) = ws_tabs[item.idx_in_ws].15 {
+                        if text_r - text_l > 54.0 {
+                            let short = if badge_lbl.chars().count() > 10 {
+                                let mut s: String = badge_lbl.chars().take(9).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                badge_lbl.clone()
+                            };
+                            let bw = ctx.measure_text_width(&short, &shared.formats.ui_10_semi) + 10.0;
+                            let br = (text_r - bw, 11.5, text_r, 25.5);
+                            let (bg, fg) = if is_guest {
+                                (rgba(167, 139, 250, 0.20), rgb_f(196, 181, 253))
+                            } else {
+                                (rgba(56, 189, 248, 0.18), rgb_f(125, 211, 252))
+                            };
+                            ctx.fill_rounded(br.0, br.1, br.2, br.3, 3.0, bg);
+                            ctx.draw_text_center(&short, &shared.formats.ui_10_semi, br.0, br.1, br.2, br.3, fg);
+                            text_r = br.0 - 4.0;
                         }
                     }
 
@@ -1005,6 +1033,18 @@ pub fn paint_window_d2d(
                 *rx = pr.0 - 6.0;
             };
 
+            if let Some(sv) = split_view {
+                let on = sv.sync_scroll;
+                draw_pill(
+                    &mut rx,
+                    if on { "Sync On" } else { "Sync" },
+                    ChromeHitAction::SplitSyncPill,
+                    if on { rgba(16, 185, 129, 0.18) } else { rgba(255, 255, 255, 0.06) },
+                    if on { rgba(16, 185, 129, 0.48) } else { rgba(255, 255, 255, 0.12) },
+                    if on { rgb_f(110, 231, 183) } else { rgb_f(148, 163, 184) },
+                    &mut ui.hit_boxes,
+                );
+            }
             if show_dev_hud {
                 let label = dev_hud_badge.unwrap_or_else(|| "Dev".to_string());
                 let active = label != "Dev";
@@ -1590,6 +1630,7 @@ pub fn handle_chrome_click(action: ChromeHitAction, x_dip: f32, y_dip: f32, rect
             x: rect.0,
             y: rect.3 + 4.0,
         }),
+        ChromeHitAction::SplitSyncPill => enqueue_event(AppEvent::ToggleSplitScrollSync),
         ChromeHitAction::SiteInfo => enqueue_event(AppEvent::ToggleSiteInfoMenu {
             anchor_left_dip: rect.0,
         }),
