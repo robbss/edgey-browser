@@ -4,6 +4,7 @@ mod adblock;
 mod agent;
 mod app;
 mod backup;
+mod cert;
 mod chrome_ui;
 mod config;
 mod converter;

@@ -1641,6 +1641,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.url = target.clone();
                 tab.favicon_uri.clear();
                 tab.upgraded_from_http = None;
+                let new_origin = crate::cert::extract_https_origin(&target);
+                if tab
+                    .cert_info
+                    .as_ref()
+                    .is_some_and(|ci| new_origin.as_deref() != Some(ci.origin.as_str()))
+                {
+                    tab.cert_info = None;
+                }
                 tab.last_active_at = Instant::now();
                 if target == NEWTAB_URL {
                     tab.title = default_title_for_url(&target);
@@ -1852,6 +1860,163 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::ToggleSiteInfoMenu { anchor_left_dip } => {
             show_site_info_menu(state_rc, anchor_left_dip);
+        }
+
+        AppEvent::SiteInfoShowCertificate(show) => {
+            set_site_info_show_certificate(state_rc, show);
+        }
+
+        AppEvent::SiteInfoCopyCertFingerprint => {
+            let fp = {
+                let st = state_rc.borrow();
+                match &st.site_info_cert_status {
+                    crate::cert::SiteCertStatus::Loaded(ci) if !ci.sha256_fingerprint.is_empty() => {
+                        Some(ci.sha256_fingerprint.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(fp) = fp {
+                copy_to_clipboard(&fp);
+                push_toast(state_rc, "Copied SHA-256 fingerprint");
+            }
+        }
+
+        AppEvent::SiteInfoCopyCertPem => {
+            let pem = {
+                let st = state_rc.borrow();
+                match &st.site_info_cert_status {
+                    crate::cert::SiteCertStatus::Loaded(ci) if !ci.chain_der.is_empty() => {
+                        Some(crate::cert::format_pem_chain(&ci.chain_der))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(pem) = pem {
+                copy_to_clipboard(&pem);
+                push_toast(state_rc, "Copied certificate PEM");
+            }
+        }
+
+        AppEvent::SiteInfoOpenSystemCertViewer => {
+            let info = {
+                let st = state_rc.borrow();
+                match &st.site_info_cert_status {
+                    crate::cert::SiteCertStatus::Loaded(ci) if !ci.chain_der.is_empty() => {
+                        Some((ci.subject_cn.clone(), ci.chain_der.clone()))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((title, chain_der)) = info {
+                hide_overlay_if_open(state_rc);
+                crate::cert::open_windows_cert_dialog(title, chain_der);
+            }
+        }
+
+        AppEvent::TabCertificateLoaded {
+            tab_id,
+            origin,
+            info,
+        } => {
+            let mut need_refresh = false;
+            {
+                let mut st = state_rc.borrow_mut();
+                if let Some(mut new_ci) = info.map(|b| *b) {
+                    if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if let Some(ref prev) = tab.cert_info {
+                            if prev.origin.eq_ignore_ascii_case(&origin) {
+                                if new_ci.tls_protocol.is_empty() {
+                                    new_ci.tls_protocol = prev.tls_protocol.clone();
+                                }
+                                if new_ci.tls_cipher.is_empty() {
+                                    new_ci.tls_cipher = prev.tls_cipher.clone();
+                                }
+                                if new_ci.tls_key_exchange.is_empty() {
+                                    new_ci.tls_key_exchange = prev.tls_key_exchange.clone();
+                                }
+                            }
+                        }
+                        tab.cert_info = Some(new_ci.clone());
+                    }
+                    if st.active_tab_id == tab_id && st.overlay_mode == OverlayMode::SiteInfoMenu {
+                        let cur_matches = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| crate::cert::extract_https_origin(&t.url))
+                            .is_some_and(|o| o.eq_ignore_ascii_case(&origin));
+                        if cur_matches {
+                            st.site_info_cert_status =
+                                crate::cert::SiteCertStatus::Loaded(Box::new(new_ci));
+                            need_refresh = true;
+                        }
+                    }
+                } else if st.active_tab_id == tab_id
+                    && st.overlay_mode == OverlayMode::SiteInfoMenu
+                    && matches!(st.site_info_cert_status, crate::cert::SiteCertStatus::Loading)
+                {
+                    st.site_info_cert_status =
+                        crate::cert::SiteCertStatus::Unavailable("Certificate unavailable".to_string());
+                    need_refresh = true;
+                }
+            }
+            if need_refresh {
+                refresh_site_info_if_open(state_rc);
+            }
+        }
+
+        AppEvent::TabCertificateTlsUpdated {
+            tab_id,
+            origin,
+            tls_protocol,
+            tls_cipher,
+            tls_key_exchange,
+            unavailable_if_missing,
+        } => {
+            let mut need_refresh = false;
+            {
+                let mut st = state_rc.borrow_mut();
+                let updated_ci = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(ref mut ci) = tab.cert_info {
+                        if ci.origin.eq_ignore_ascii_case(&origin) {
+                            if !tls_protocol.is_empty() {
+                                ci.tls_protocol = tls_protocol;
+                            }
+                            if !tls_cipher.is_empty() {
+                                ci.tls_cipher = tls_cipher;
+                            }
+                            if !tls_key_exchange.is_empty() {
+                                ci.tls_key_exchange = tls_key_exchange;
+                            }
+                            Some(ci.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if st.active_tab_id == tab_id && st.overlay_mode == OverlayMode::SiteInfoMenu {
+                    if let Some(ci) = updated_ci {
+                        st.site_info_cert_status =
+                            crate::cert::SiteCertStatus::Loaded(Box::new(ci));
+                        need_refresh = true;
+                    } else if unavailable_if_missing
+                        && matches!(st.site_info_cert_status, crate::cert::SiteCertStatus::Loading)
+                    {
+                        st.site_info_cert_status = crate::cert::SiteCertStatus::Unavailable(
+                            "Certificate details unavailable".to_string(),
+                        );
+                        need_refresh = true;
+                    }
+                }
+            }
+            if need_refresh {
+                refresh_site_info_if_open(state_rc);
+            }
         }
 
         AppEvent::ToggleSiteHttpsException => {
@@ -4539,6 +4704,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let mut st = state_rc.borrow_mut();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if !url.starts_with("data:") && url != "about:blank" {
+                        let new_origin = crate::cert::extract_https_origin(&url);
+                        if tab
+                            .cert_info
+                            .as_ref()
+                            .is_some_and(|ci| new_origin.as_deref() != Some(ci.origin.as_str()))
+                        {
+                            tab.cert_info = None;
+                        }
                         tab.url = url.clone();
                     }
                     tab.can_go_back = can_go_back;

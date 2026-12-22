@@ -342,6 +342,23 @@ pub enum AppEvent {
         anchor_left_dip: f32,
     },
     ToggleSiteHttpsException,
+    SiteInfoShowCertificate(bool),
+    SiteInfoCopyCertFingerprint,
+    SiteInfoCopyCertPem,
+    SiteInfoOpenSystemCertViewer,
+    TabCertificateLoaded {
+        tab_id: u64,
+        origin: String,
+        info: Option<Box<crate::cert::CertificateInfo>>,
+    },
+    TabCertificateTlsUpdated {
+        tab_id: u64,
+        origin: String,
+        tls_protocol: String,
+        tls_cipher: String,
+        tls_key_exchange: String,
+        unavailable_if_missing: bool,
+    },
     ToggleShield,
     ToggleShieldForTab,
     ShieldAllowDomain(String),
@@ -974,6 +991,7 @@ pub struct Tab {
     pub last_applied_cdp_scale: f64,
     pub last_blocked_popup: Option<String>,
     pub last_popup_toast_at: Option<Instant>,
+    pub cert_info: Option<crate::cert::CertificateInfo>,
 }
 
 #[derive(Serialize)]
@@ -1209,6 +1227,9 @@ pub struct AppState {
     pub pending_save_login: Option<PendingLogin>,
     pub pending_settings_css_host: Option<String>,
     pub pending_settings_section: Option<String>,
+    pub site_info_anchor_left_dip: f32,
+    pub site_info_show_cert: bool,
+    pub site_info_cert_status: crate::cert::SiteCertStatus,
     pub omnibox_rect_dip: Option<(f32, f32, f32)>,
     pub tabs: Vec<Tab>,
     pub active_tab_id: u64,
@@ -3459,6 +3480,7 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         last_applied_cdp_scale: 1.0,
         last_blocked_popup: None,
         last_popup_toast_at: None,
+        cert_info: None,
     }
 }
 

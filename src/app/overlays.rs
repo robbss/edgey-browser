@@ -266,7 +266,7 @@ pub(super) fn refresh_shield_menu_if_open(state_rc: &Rc<RefCell<AppState>>) {
     }
 }
 
-pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::OverlayViewData, bool) {
+pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::OverlayViewData, bool, bool) {
     let tab_opt = st
         .tabs
         .iter()
@@ -306,6 +306,7 @@ pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::Overlay
             (String::new(), "internal".to_string(), false, false, false, false, 100, false)
         };
     let has_host = !host.is_empty();
+    let is_https = scheme == "https";
     (
         crate::overlay_ui::OverlayViewData::SiteInfoMenu {
             host,
@@ -317,9 +318,62 @@ pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::Overlay
             mobile_ua,
             zoom_pct,
             has_custom_css,
+            show_certificate: st.site_info_show_cert,
+            cert_status: st.site_info_cert_status.clone(),
         },
         has_host,
+        is_https,
     )
+}
+
+fn compute_site_info_rect(
+    hwnd: HWND,
+    dpi: u32,
+    anchor_left_dip: f32,
+    has_host: bool,
+    is_https: bool,
+    show_cert: bool,
+    cert_status: &crate::cert::SiteCertStatus,
+) -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let client_w = (rc.right - rc.left).max(400);
+    let client_h = (rc.bottom - rc.top).max(300);
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let w_dip = if show_cert { 360.0_f32 } else { 304.0_f32 };
+    let h_dip = if show_cert {
+        match cert_status {
+            crate::cert::SiteCertStatus::Loaded(_) => 420.0,
+            _ => 176.0,
+        }
+    } else if !has_host {
+        102.0
+    } else if is_https {
+        308.0
+    } else {
+        256.0
+    };
+    let w_px = (w_dip * scale).round() as i32;
+    let h_px = (h_dip * scale).round() as i32;
+    let x_local = (anchor_left_dip * scale)
+        .round()
+        .clamp(6.0, (client_w - w_px - 6).max(6) as f32) as i32;
+    let y_local = (68.0 * scale).round() as i32;
+    let mut pt = POINT {
+        x: x_local,
+        y: y_local.clamp(6, (client_h - h_px - 6).max(6)),
+    };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+    RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + w_px,
+        bottom: pt.y + h_px,
+    }
 }
 
 pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_dip: f32) {
@@ -328,43 +382,92 @@ pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_
         return;
     }
     hide_extension_popup(state_rc);
-    let (ov_hwnd, rect) = {
+    let (ov_hwnd, rect, fetch_job) = {
         let mut st = state_rc.borrow_mut();
         st.overlay_mode = OverlayMode::SiteInfoMenu;
         st.overlay_opened_at = Instant::now();
         st.overlay_items.clear();
         st.overlay_selected = 0;
+        st.site_info_anchor_left_dip = anchor_left_dip;
+        st.site_info_show_cert = false;
 
-        let (view, has_host) = build_site_info_view(&st);
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(st.hwnd, &mut rc);
-        }
-        let client_w = (rc.right - rc.left).max(400);
-        let client_h = (rc.bottom - rc.top).max(300);
-        let scale = (st.dpi.max(96) as f32) / 96.0;
-        let w_dip = 304.0_f32;
-        let h_dip = if has_host { 256.0 } else { 102.0 };
-        let w_px = (w_dip * scale).round() as i32;
-        let h_px = (h_dip * scale).round() as i32;
-        let x_local = (anchor_left_dip * scale)
-            .round()
-            .clamp(6.0, (client_w - w_px - 6).max(6) as f32) as i32;
-        let y_local = (68.0 * scale).round() as i32;
-        let mut pt = POINT {
-            x: x_local,
-            y: y_local.clamp(6, (client_h - h_px - 6).max(6)),
+        let active_id = st.active_tab_id;
+        let owner_hwnd = st.hwnd;
+        let (new_status, fetch_job) = if let Some(tab) = st.tabs.iter().find(|t| t.id == active_id) {
+            if let Some(origin) = crate::cert::extract_https_origin(&tab.url) {
+                if let Some(ref ci) = tab.cert_info {
+                    if ci.origin.eq_ignore_ascii_case(&origin) {
+                        let status = crate::cert::SiteCertStatus::Loaded(Box::new(ci.clone()));
+                        let job = if ci.tls_protocol.is_empty() {
+                            tab.webview
+                                .clone()
+                                .map(|wv| (wv, owner_hwnd, active_id, origin))
+                        } else {
+                            None
+                        };
+                        (status, job)
+                    } else {
+                        (
+                            crate::cert::SiteCertStatus::Loading,
+                            tab.webview
+                                .clone()
+                                .map(|wv| (wv, owner_hwnd, active_id, origin)),
+                        )
+                    }
+                } else {
+                    (
+                        crate::cert::SiteCertStatus::Loading,
+                        tab.webview
+                            .clone()
+                            .map(|wv| (wv, owner_hwnd, active_id, origin)),
+                    )
+                }
+            } else {
+                (crate::cert::SiteCertStatus::NotApplicable, None)
+            }
+        } else {
+            (crate::cert::SiteCertStatus::NotApplicable, None)
         };
-        unsafe {
-            let _ = ClientToScreen(st.hwnd, &mut pt);
-        }
-        let rect = RECT {
-            left: pt.x,
-            top: pt.y,
-            right: pt.x + w_px,
-            bottom: pt.y + h_px,
-        };
+        st.site_info_cert_status = new_status;
+
+        let (view, has_host, is_https) = build_site_info_view(&st);
+        let rect = compute_site_info_rect(
+            st.hwnd,
+            st.dpi,
+            anchor_left_dip,
+            has_host,
+            is_https,
+            false,
+            &st.site_info_cert_status,
+        );
         st.chrome_ui.blur_all_inputs();
+        st.overlay_ui.view = view;
+        st.overlay_ui.hover = None;
+        (st.overlay_hwnd, rect, fetch_job)
+    };
+    show_command_palette(ov_hwnd, rect);
+    if let Some((wv, owner_hwnd, tab_id, origin)) = fetch_job {
+        crate::webview::fetch_tab_certificate(&wv, owner_hwnd, tab_id, origin);
+    }
+}
+
+pub(super) fn set_site_info_show_certificate(state_rc: &Rc<RefCell<AppState>>, show: bool) {
+    let (ov_hwnd, rect) = {
+        let mut st = state_rc.borrow_mut();
+        if st.overlay_mode != OverlayMode::SiteInfoMenu {
+            return;
+        }
+        st.site_info_show_cert = show;
+        let (view, has_host, is_https) = build_site_info_view(&st);
+        let rect = compute_site_info_rect(
+            st.hwnd,
+            st.dpi,
+            st.site_info_anchor_left_dip,
+            has_host,
+            is_https,
+            show,
+            &st.site_info_cert_status,
+        );
         st.overlay_ui.view = view;
         st.overlay_ui.hover = None;
         (st.overlay_hwnd, rect)
@@ -373,21 +476,28 @@ pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_
 }
 
 pub(super) fn refresh_site_info_if_open(state_rc: &Rc<RefCell<AppState>>) {
-    let ov_opt = {
+    let resize_opt = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
         if st.overlay_mode != OverlayMode::SiteInfoMenu {
             return;
         }
-        let (view, _) = build_site_info_view(&st);
+        let (view, has_host, is_https) = build_site_info_view(&st);
+        let rect = compute_site_info_rect(
+            st.hwnd,
+            st.dpi,
+            st.site_info_anchor_left_dip,
+            has_host,
+            is_https,
+            st.site_info_show_cert,
+            &st.site_info_cert_status,
+        );
         st.overlay_ui.view = view;
-        Some(st.overlay_hwnd)
+        Some((st.overlay_hwnd, rect))
     };
-    if let Some(ov_hwnd) = ov_opt {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ov_hwnd), None, false);
-        }
+    if let Some((ov_hwnd, rect)) = resize_opt {
+        show_command_palette(ov_hwnd, rect);
     }
 }
 

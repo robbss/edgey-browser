@@ -2139,6 +2139,209 @@ where
     }
 }
 
+pub fn fetch_tab_certificate(
+    webview: &ICoreWebView2,
+    owner_hwnd: HWND,
+    tab_id: u64,
+    origin: String,
+) {
+    let owner_raw = owner_hwnd.0 as isize;
+    let params = serde_json::json!({ "origin": origin }).to_string();
+    let got_cert = Arc::new(AtomicBool::new(false));
+    let got_cert_net = got_cert.clone();
+    let origin_net = origin.clone();
+
+    call_cdp_method(webview, "Network.getCertificate", &params, move |res| {
+        let owner = HWND(owner_raw as *mut _);
+        let parsed = res.ok().and_then(|val| {
+            let arr = val.get("tableNames")?.as_array()?;
+            let chain_der: Vec<Vec<u8>> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(decode_base64)
+                .collect();
+            if chain_der.is_empty() {
+                return None;
+            }
+            crate::cert::parse_der_certificate_chain(&origin_net, &chain_der)
+        });
+        if let Some(info) = parsed {
+            got_cert_net.store(true, Ordering::Release);
+            enqueue_event_for(
+                owner,
+                AppEvent::TabCertificateLoaded {
+                    tab_id,
+                    origin: origin_net,
+                    info: Some(Box::new(info)),
+                },
+            );
+        }
+    });
+
+    // Also run a one-shot Security.enable -> Security.visibleSecurityStateChanged -> Security.disable
+    // to obtain TLS protocol, cipher, key exchange, and fallback certificate chain.
+    let ev_name = HSTRING::from("Security.visibleSecurityStateChanged");
+    let receiver = match unsafe { webview.GetDevToolsProtocolEventReceiver(&ev_name) } {
+        Ok(r) => r,
+        Err(_) => {
+            if !got_cert.load(Ordering::Acquire) {
+                enqueue_event_for(
+                    owner_hwnd,
+                    AppEvent::TabCertificateLoaded {
+                        tab_id,
+                        origin,
+                        info: None,
+                    },
+                );
+            }
+            return;
+        }
+    };
+
+    let handled = Rc::new(std::cell::Cell::new(false));
+    let cleanup: Rc<
+        std::cell::RefCell<
+            Option<(
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DevToolsProtocolEventReceiver,
+                i64,
+                ICoreWebView2,
+            )>,
+        >,
+    > = Rc::new(std::cell::RefCell::new(None));
+    let cleanup_cb = cleanup.clone();
+    let handled_cb = handled.clone();
+    let got_cert_sec = got_cert.clone();
+    let origin_sec = origin.clone();
+
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("DevToolsProtocolEventReceivedEventHandler(Security)", || {
+            if handled_cb.replace(true) {
+                return Ok(());
+            }
+            if let Some((rx, tok, wv_disable)) = cleanup_cb.borrow_mut().take() {
+                unsafe {
+                    let _ = rx.remove_DevToolsProtocolEventReceived(tok);
+                    let m_dis = HSTRING::from("Security.disable");
+                    let empty = HSTRING::from("{}");
+                    let _ = wv_disable.CallDevToolsProtocolMethod(&m_dis, &empty, None);
+                }
+            }
+            let owner = HWND(owner_raw as *mut _);
+            let mut tls_protocol = String::new();
+            let mut tls_cipher = String::new();
+            let mut tls_key_exchange = String::new();
+            let mut sec_chain_der: Vec<Vec<u8>> = Vec::new();
+            if let Some(args) = args {
+                let mut pw = windows_core::PWSTR::null();
+                if unsafe { args.ParameterObjectAsJson(&mut pw) }.is_ok() {
+                    let json_str = take_pwstr(pw);
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                        if let Some(cs) = val
+                            .get("visibleSecurityState")
+                            .and_then(|v| v.get("certificateSecurityState"))
+                        {
+                            tls_protocol = cs
+                                .get("protocol")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            tls_cipher = cs
+                                .get("cipher")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            tls_key_exchange = cs
+                                .get("keyExchangeGroup")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| cs.get("keyExchange").and_then(|v| v.as_str()))
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(arr) = cs.get("certificate").and_then(|v| v.as_array()) {
+                                sec_chain_der = arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str())
+                                    .filter_map(decode_base64)
+                                    .collect();
+                            }
+                        }
+                    }
+                }
+            }
+            if !sec_chain_der.is_empty() {
+                if let Some(mut info) =
+                    crate::cert::parse_der_certificate_chain(&origin_sec, &sec_chain_der)
+                {
+                    got_cert_sec.store(true, Ordering::Release);
+                    info.tls_protocol = tls_protocol;
+                    info.tls_cipher = tls_cipher;
+                    info.tls_key_exchange = tls_key_exchange;
+                    enqueue_event_for(
+                        owner,
+                        AppEvent::TabCertificateLoaded {
+                            tab_id,
+                            origin: origin_sec.clone(),
+                            info: Some(Box::new(info)),
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            enqueue_event_for(
+                owner,
+                AppEvent::TabCertificateTlsUpdated {
+                    tab_id,
+                    origin: origin_sec.clone(),
+                    tls_protocol,
+                    tls_cipher,
+                    tls_key_exchange,
+                    unavailable_if_missing: true,
+                },
+            );
+            Ok(())
+        })
+    }));
+
+    let mut tok = 0i64;
+    if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut tok) }.is_err() {
+        if !got_cert.load(Ordering::Acquire) {
+            enqueue_event_for(
+                owner_hwnd,
+                AppEvent::TabCertificateLoaded {
+                    tab_id,
+                    origin,
+                    info: None,
+                },
+            );
+        }
+        return;
+    }
+    *cleanup.borrow_mut() = Some((receiver, tok, webview.clone()));
+
+    let enable_res = unsafe {
+        let m_en = HSTRING::from("Security.enable");
+        let empty = HSTRING::from("{}");
+        webview.CallDevToolsProtocolMethod(&m_en, &empty, None)
+    };
+    if enable_res.is_err() {
+        if let Some((rx, old_tok, _)) = cleanup.borrow_mut().take() {
+            unsafe {
+                let _ = rx.remove_DevToolsProtocolEventReceived(old_tok);
+            }
+        }
+        if !got_cert.load(Ordering::Acquire) {
+            enqueue_event_for(
+                owner_hwnd,
+                AppEvent::TabCertificateLoaded {
+                    tab_id,
+                    origin,
+                    info: None,
+                },
+            );
+        }
+    }
+}
+
 pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
     unsafe {
         let m_rt = HSTRING::from("Runtime.enable");

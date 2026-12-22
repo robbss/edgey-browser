@@ -156,6 +156,8 @@ pub enum OverlayViewData {
         mobile_ua: bool,
         zoom_pct: u32,
         has_custom_css: bool,
+        show_certificate: bool,
+        cert_status: crate::cert::SiteCertStatus,
     },
 }
 
@@ -195,6 +197,10 @@ pub enum OverlayHitAction {
     SiteInfoZoomIn,
     SiteInfoEditCss,
     SiteInfoClearData,
+    SiteInfoShowCert(bool),
+    SiteInfoCopyCertFingerprint,
+    SiteInfoCopyCertPem,
+    SiteInfoOpenSystemCertViewer,
     PaletteFilterChip(PaletteFilter),
     PalettePreviewSwitch,
     PalettePreviewMute,
@@ -1946,7 +1952,224 @@ pub fn paint_overlay_d2d(
                 mobile_ua,
                 zoom_pct,
                 has_custom_css,
+                show_certificate,
+                cert_status,
             } => {
+                if *show_certificate {
+                    let back_r = (8.0, 9.0, 128.0, 39.0);
+                    let bh = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowCert(false));
+                    if bh {
+                        ctx.fill_rounded(back_r.0, back_r.1, back_r.2, back_r.3, 6.0, rgba(255, 255, 255, 0.08));
+                    }
+                    ctx.draw_icon_chevron_left(back_r.0 + 12.0, 24.0, rgb_f(226, 232, 240));
+                    ctx.draw_text("Certificate", &shared.formats.ui_13_semi, back_r.0 + 22.0, back_r.1, back_r.2 - 4.0, back_r.3, rgb_f(248, 250, 252));
+                    ui.hit_boxes.push(OverlayHitBox {
+                        rect: back_r,
+                        action: OverlayHitAction::SiteInfoShowCert(false),
+                    });
+
+                    let (pill_txt, pill_fg, pill_bg, pill_bd) = match cert_status {
+                        crate::cert::SiteCertStatus::Loaded(ci) => {
+                            if ci.days_remaining.is_some_and(|d| d < 0) {
+                                ("Expired", rgb_f(253, 164, 175), rgba(244, 63, 94, 0.16), rgba(244, 63, 94, 0.42))
+                            } else {
+                                ("Valid", rgb_f(110, 231, 183), rgba(16, 185, 129, 0.16), rgba(16, 185, 129, 0.42))
+                            }
+                        }
+                        crate::cert::SiteCertStatus::Loading => {
+                            ("Loading", rgb_f(253, 224, 71), rgba(251, 191, 36, 0.14), rgba(251, 191, 36, 0.36))
+                        }
+                        _ => ("Unavailable", rgb_f(148, 163, 184), rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.14)),
+                    };
+                    let pw = ctx.measure_text_width(pill_txt, &shared.formats.ui_10_semi) + 16.0;
+                    let pr = (w - 12.0 - pw, 14.0, w - 12.0, 34.0);
+                    ctx.fill_rounded(pr.0, pr.1, pr.2, pr.3, 9.0, pill_bg);
+                    ctx.stroke_rounded(pr.0, pr.1, pr.2, pr.3, 9.0, pill_bd, 1.0);
+                    ctx.draw_text_center(pill_txt, &shared.formats.ui_10_semi, pr.0, pr.1, pr.2, pr.3, pill_fg);
+
+                    ctx.draw_line(10.0, 47.5, w - 10.0, 47.5, rgba(255, 255, 255, 0.08), 1.0);
+
+                    match cert_status {
+                        crate::cert::SiteCertStatus::Loading => {
+                            ctx.draw_text_center(
+                                "Loading certificate details…",
+                                &shared.formats.ui_12,
+                                14.0,
+                                72.0,
+                                w - 14.0,
+                                120.0,
+                                rgb_f(148, 163, 184),
+                            );
+                        }
+                        crate::cert::SiteCertStatus::Unavailable(msg) => {
+                            ctx.draw_text_center(
+                                msg,
+                                &shared.formats.ui_12,
+                                14.0,
+                                72.0,
+                                w - 14.0,
+                                120.0,
+                                rgb_f(148, 163, 184),
+                            );
+                        }
+                        crate::cert::SiteCertStatus::NotApplicable => {
+                            ctx.draw_text_center(
+                                "No TLS certificate for this page.",
+                                &shared.formats.ui_12,
+                                14.0,
+                                72.0,
+                                w - 14.0,
+                                120.0,
+                                rgb_f(148, 163, 184),
+                            );
+                        }
+                        crate::cert::SiteCertStatus::Loaded(ci) => {
+                            let label_col = rgb_f(148, 163, 184);
+                            let val_col = rgb_f(226, 232, 240);
+                            let mut y = 55.0;
+
+                            let draw_kv = |label: &str, value: &str, yy: f32, mono: bool, col| {
+                                ctx.draw_text(label, &shared.formats.ui_10_semi, 14.0, yy, w - 14.0, yy + 14.0, label_col);
+                                let fmt = if mono { &shared.formats.mono_10 } else { &shared.formats.ui_11 };
+                                ctx.draw_text(value, fmt, 14.0, yy + 13.0, w - 14.0, yy + 30.0, col);
+                            };
+
+                            let issued_to = if !ci.subject_org.is_empty() && ci.subject_org != ci.subject_cn {
+                                format!("{}  ·  {}", ci.subject_cn, ci.subject_org)
+                            } else if !ci.subject_cn.is_empty() {
+                                ci.subject_cn.clone()
+                            } else {
+                                host.clone()
+                            };
+                            draw_kv("ISSUED TO", &issued_to, y, false, val_col);
+                            y += 33.0;
+
+                            let issued_by = if !ci.issuer_org.is_empty() && ci.issuer_org != ci.issuer_cn {
+                                format!("{}  ·  {}", ci.issuer_cn, ci.issuer_org)
+                            } else if !ci.issuer_cn.is_empty() {
+                                ci.issuer_cn.clone()
+                            } else {
+                                "Unknown issuer".to_string()
+                            };
+                            draw_kv("ISSUED BY", &issued_by, y, false, val_col);
+                            y += 33.0;
+
+                            let (val_text, val_tint) = match ci.days_remaining {
+                                Some(d) if d < 0 => (
+                                    format!("{}  →  {}  (expired {}d ago)", ci.valid_from, ci.valid_to, -d),
+                                    rgb_f(253, 164, 175),
+                                ),
+                                Some(d) if d <= 14 => (
+                                    format!("{}  →  {}  ({d}d left)", ci.valid_from, ci.valid_to),
+                                    rgb_f(253, 224, 71),
+                                ),
+                                Some(d) => (
+                                    format!("{}  →  {}  ({d}d left)", ci.valid_from, ci.valid_to),
+                                    rgb_f(110, 231, 183),
+                                ),
+                                None => (format!("{}  →  {}", ci.valid_from, ci.valid_to), val_col),
+                            };
+                            draw_kv("VALIDITY (UTC)", &val_text, y, false, val_tint);
+                            y += 33.0;
+
+                            let conn_parts: Vec<&str> = [
+                                ci.tls_protocol.as_str(),
+                                ci.tls_cipher.as_str(),
+                                ci.tls_key_exchange.as_str(),
+                            ]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                            let conn = if conn_parts.is_empty() {
+                                "HTTPS (TLS)".to_string()
+                            } else {
+                                conn_parts.join("  ·  ")
+                            };
+                            draw_kv("CONNECTION", &conn, y, false, val_col);
+                            y += 33.0;
+
+                            let alg_parts: Vec<&str> = [ci.public_key.as_str(), ci.signature_alg.as_str()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            let alg = if alg_parts.is_empty() { "Unknown".to_string() } else { alg_parts.join("  ·  ") };
+                            draw_kv("KEY & SIGNATURE", &alg, y, false, val_col);
+                            y += 33.0;
+
+                            let san_str = if ci.san_dns.is_empty() {
+                                "—".to_string()
+                            } else if ci.san_dns.len() <= 3 {
+                                ci.san_dns.join(", ")
+                            } else {
+                                format!("{} (+{} more)", ci.san_dns[..3].join(", "), ci.san_dns.len() - 3)
+                            };
+                            draw_kv("DOMAINS (SAN)", &san_str, y, false, val_col);
+                            y += 33.0;
+
+                            let chain_str = if ci.chain_subjects.is_empty() {
+                                "—".to_string()
+                            } else {
+                                ci.chain_subjects.join("  ›  ")
+                            };
+                            draw_kv("CHAIN", &chain_str, y, false, val_col);
+                            y += 33.0;
+
+                            let serial = if ci.serial_hex.is_empty() { "—".to_string() } else { ci.serial_hex.clone() };
+                            draw_kv("SERIAL NUMBER", &serial, y, true, val_col);
+                            y += 33.0;
+
+                            // Clickable SHA-256 fingerprint (2 lines)
+                            let fp_r = (8.0, y - 2.0, w - 8.0, y + 48.0);
+                            let fp_hov = hover.as_ref() == Some(&OverlayHitAction::SiteInfoCopyCertFingerprint);
+                            if fp_hov {
+                                ctx.fill_rounded(fp_r.0, fp_r.1, fp_r.2, fp_r.3, 6.0, rgba(255, 255, 255, 0.06));
+                            }
+                            ctx.draw_text("SHA-256 FINGERPRINT  (click to copy)", &shared.formats.ui_10_semi, 14.0, y, w - 14.0, y + 14.0, label_col);
+                            let fp = &ci.sha256_fingerprint;
+                            let split_idx = if fp.len() > 48 {
+                                fp[..48].rfind(':').map(|i| i + 1).unwrap_or(48)
+                            } else {
+                                fp.len()
+                            };
+                            let line1 = fp[..split_idx].trim_end_matches(':');
+                            let line2 = fp[split_idx..].trim_start_matches(':');
+                            ctx.draw_text(line1, &shared.formats.mono_10, 14.0, y + 15.0, w - 14.0, y + 30.0, val_col);
+                            if !line2.is_empty() {
+                                ctx.draw_text(line2, &shared.formats.mono_10, 14.0, y + 30.0, w - 14.0, y + 45.0, val_col);
+                            }
+                            ui.hit_boxes.push(OverlayHitBox {
+                                rect: fp_r,
+                                action: OverlayHitAction::SiteInfoCopyCertFingerprint,
+                            });
+
+                            let fy_line = h - 46.0;
+                            ctx.draw_line(10.0, fy_line, w - 10.0, fy_line, rgba(255, 255, 255, 0.08), 1.0);
+                            let fy = fy_line + 8.0;
+                            let gap = 6.0;
+                            let bw = (w - 24.0 - gap * 2.0) / 3.0;
+                            let btns = [
+                                ((12.0, fy, 12.0 + bw, fy + 30.0), "Copy SHA-256", OverlayHitAction::SiteInfoCopyCertFingerprint),
+                                ((12.0 + bw + gap, fy, 12.0 + bw * 2.0 + gap, fy + 30.0), "Copy PEM", OverlayHitAction::SiteInfoCopyCertPem),
+                                ((12.0 + (bw + gap) * 2.0, fy, w - 12.0, fy + 30.0), "System Viewer", OverlayHitAction::SiteInfoOpenSystemCertViewer),
+                            ];
+                            for (br, lbl, act) in btns {
+                                let bh = hover.as_ref() == Some(&act);
+                                ctx.fill_rounded(
+                                    br.0,
+                                    br.1,
+                                    br.2,
+                                    br.3,
+                                    5.0,
+                                    if bh { rgba(255, 255, 255, 0.14) } else { rgba(255, 255, 255, 0.06) },
+                                );
+                                ctx.draw_text_center(lbl, &shared.formats.ui_10_semi, br.0, br.1, br.2, br.3, rgb_f(226, 232, 240));
+                                ui.hit_boxes.push(OverlayHitBox { rect: br, action: act });
+                            }
+                        }
+                    }
+                    return unsafe { rt.EndDraw(None, None).is_ok() };
+                }
+
                 let is_https = scheme == "https";
                 let is_http = scheme == "http";
                 let lock_col = if is_https {
@@ -2024,6 +2247,56 @@ pub fn paint_overlay_d2d(
                     );
                 } else {
                     let mut y = 62.0;
+                    if is_https {
+                        let cr = (8.0, y, w - 8.0, y + 44.0);
+                        let chov = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowCert(true));
+                        if chov {
+                            ctx.fill_rounded(cr.0, cr.1, cr.2, cr.3, 6.0, rgba(255, 255, 255, 0.07));
+                        }
+                        let (icon_col, top_lbl, sub_lbl) = match cert_status {
+                            crate::cert::SiteCertStatus::Loaded(ci) => {
+                                let expired = ci.days_remaining.is_some_and(|d| d < 0);
+                                let issuer = if !ci.issuer_org.is_empty() {
+                                    ci.issuer_org.as_str()
+                                } else if !ci.issuer_cn.is_empty() {
+                                    ci.issuer_cn.as_str()
+                                } else {
+                                    "Unknown CA"
+                                };
+                                let sub = if !ci.tls_protocol.is_empty() {
+                                    format!("Issued by {issuer} · {}", ci.tls_protocol)
+                                } else {
+                                    format!("Issued by {issuer}")
+                                };
+                                (
+                                    if expired { rgb_f(244, 63, 94) } else { rgb_f(16, 185, 129) },
+                                    if expired { "Certificate expired" } else { "Certificate is valid" },
+                                    sub,
+                                )
+                            }
+                            crate::cert::SiteCertStatus::Loading => (
+                                rgb_f(251, 191, 36),
+                                "Certificate details",
+                                "Loading certificate…".to_string(),
+                            ),
+                            _ => (
+                                rgb_f(148, 163, 184),
+                                "Certificate details",
+                                "Click to inspect certificate".to_string(),
+                            ),
+                        };
+                        ctx.draw_icon_shield(22.0, y + 22.0, icon_col);
+                        ctx.draw_text(top_lbl, &shared.formats.ui_12_semi, 36.0, y + 4.0, w - 32.0, y + 22.0, rgb_f(241, 245, 249));
+                        ctx.draw_text(&sub_lbl, &shared.formats.ui_11, 36.0, y + 22.0, w - 32.0, y + 40.0, rgb_f(148, 163, 184));
+                        ctx.draw_icon_chevron_right(w - 20.0, y + 22.0, rgb_f(148, 163, 184));
+                        ui.hit_boxes.push(OverlayHitBox {
+                            rect: cr,
+                            action: OverlayHitAction::SiteInfoShowCert(true),
+                        });
+                        y += 48.0;
+                        ctx.draw_line(10.0, y + 0.5, w - 10.0, y + 0.5, rgba(255, 255, 255, 0.08), 1.0);
+                        y += 6.0;
+                    }
                     let toggles = [
                         ("Auto-Dark Mode", *auto_dark, OverlayHitAction::SiteInfoToggleAutoDark),
                         ("JavaScript", !*disable_js, OverlayHitAction::SiteInfoToggleJs),
@@ -2274,6 +2547,18 @@ pub fn handle_overlay_click(ui: &mut OverlayUiState, action: OverlayHitAction, n
         OverlayHitAction::SiteInfoClearData => {
             enqueue_event(AppEvent::HideOverlay);
             enqueue_event(AppEvent::ClearSiteDataActive);
+        }
+        OverlayHitAction::SiteInfoShowCert(show) => {
+            enqueue_event(AppEvent::SiteInfoShowCertificate(show));
+        }
+        OverlayHitAction::SiteInfoCopyCertFingerprint => {
+            enqueue_event(AppEvent::SiteInfoCopyCertFingerprint);
+        }
+        OverlayHitAction::SiteInfoCopyCertPem => {
+            enqueue_event(AppEvent::SiteInfoCopyCertPem);
+        }
+        OverlayHitAction::SiteInfoOpenSystemCertViewer => {
+            enqueue_event(AppEvent::SiteInfoOpenSystemCertViewer);
         }
         OverlayHitAction::PaletteFilterChip(f) => {
             enqueue_event(AppEvent::PaletteSetFilter(f));

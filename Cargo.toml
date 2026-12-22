@@ -1,6 +1,6 @@
 [package]
 name = "edgey"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 
 [build-dependencies]
@@ -38,6 +38,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_UI",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
