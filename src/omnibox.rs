@@ -133,6 +133,7 @@ fn resolve_non_keyword(trimmed: &str) -> String {
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("edgey://")
+        || lower.starts_with("chrome-extension://")
         || lower.starts_with("magnet:")
     {
         return trimmed.to_string();
@@ -175,6 +176,7 @@ pub fn is_direct_url(raw: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("edgey://")
+        || lower.starts_with("chrome-extension://")
     {
         return true;
     }
@@ -973,5 +975,12 @@ mod tests {
             resolve_input("D:/docs/sample.pdf"),
             "file:///D:/docs/sample.pdf"
         );
+    }
+
+    #[test]
+    fn resolves_chrome_extension_urls_directly() {
+        let ext_url = "chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb/src/options/index.html";
+        assert_eq!(resolve_input(ext_url), ext_url);
+        assert!(is_direct_url(ext_url));
     }
 }

@@ -12,16 +12,22 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
     ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Profile7, ICoreWebView2Settings2,
-    ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_COLOR,
+    ICoreWebView2Environment10, ICoreWebView2Environment5, ICoreWebView2Profile7,
+    ICoreWebView2Settings2, ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15,
+    ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
@@ -32,7 +38,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-    BytesReceivedChangedEventHandler,
+    BrowserProcessExitedEventHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -41,10 +47,11 @@ use webview2_com::{
     FocusChangedEventHandler, GetCookiesCompletedHandler, GetFaviconCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler,
     ProfileGetBrowserExtensionsCompletedHandler, SourceChangedEventHandler,
     StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -80,6 +87,64 @@ const MAX_WEBVIEW_LOG_BYTES: u64 = 256 * 1024;
 
 pub fn extensions_runtime_enabled() -> bool {
     EXTENSIONS_RUNTIME_ENABLED.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebViewProcessFailureKind {
+    BrowserProcessExited,
+    RenderProcessExited,
+    RenderProcessUnresponsive,
+    FrameRenderProcessExited,
+    Other(i32),
+}
+
+fn map_process_failed_kind(
+    kind: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND,
+) -> WebViewProcessFailureKind {
+    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+        WebViewProcessFailureKind::BrowserProcessExited
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+        WebViewProcessFailureKind::RenderProcessExited
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE {
+        WebViewProcessFailureKind::RenderProcessUnresponsive
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED {
+        WebViewProcessFailureKind::FrameRenderProcessExited
+    } else {
+        WebViewProcessFailureKind::Other(kind.0)
+    }
+}
+
+/// Returns `true` when an HRESULT indicates the WebView2 controller, WebView, or
+/// underlying Chromium browser process has closed, disconnected, or entered an invalid state.
+pub fn is_webview_dead_hr(hr: i32) -> bool {
+    matches!(
+        hr as u32,
+        0x8007139F // ERROR_INVALID_STATE
+            | 0x80000013 // RO_E_CLOSED
+            | 0x800706BA // RPC_S_SERVER_UNAVAILABLE
+            | 0x800706BE // RPC_S_CALL_FAILED
+            | 0x80010108 // RPC_E_DISCONNECTED
+            | 0x80070006 // E_HANDLE
+    )
+}
+
+pub fn is_controller_alive(controller: &ICoreWebView2Controller) -> bool {
+    let mut vis = windows_core::BOOL(0);
+    unsafe { controller.IsVisible(&mut vis) }.is_ok()
+}
+
+pub fn is_webview_alive(webview: &ICoreWebView2) -> bool {
+    let mut can_back = windows_core::BOOL(0);
+    unsafe { webview.CanGoBack(&mut can_back) }.is_ok()
+}
+
+pub fn current_webview_profile_dir() -> std::path::PathBuf {
+    let base = crate::gestures::default_config_dir();
+    if USING_ALT_UDF.load(Ordering::Acquire) {
+        base.join("profile_sidebyside")
+    } else {
+        base.join("profile")
+    }
 }
 
 pub fn is_using_alt_udf() -> bool {
@@ -234,6 +299,42 @@ pub(crate) fn create_webview_environment_attempt(
             if result.is_ok() {
                 if let Some(env) = env {
                     EXTENSIONS_RUNTIME_ENABLED.store(enable_extensions, Ordering::Release);
+                    if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
+                        let exited_handler = BrowserProcessExitedEventHandler::create(Box::new(
+                            move |_, args| {
+                                guard_com_callback("BrowserProcessExitedEventHandler", || {
+                                    let mut kind = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND(0);
+                                    let mut pid = 0u32;
+                                    if let Some(args) = args {
+                                        unsafe {
+                                            let _ = args.BrowserProcessExitKind(&mut kind);
+                                            let _ = args.BrowserProcessId(&mut pid);
+                                        }
+                                    }
+                                    let is_normal = kind == COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL;
+                                    log_webview_error(&format!(
+                                        "WebView2 BrowserProcessExited: kind={} pid={pid}",
+                                        kind.0
+                                    ));
+                                    let ev = AppEvent::WebViewBrowserProcessExited {
+                                        is_normal_exit: is_normal,
+                                        browser_pid: pid,
+                                    };
+                                    let th = HWND(hwnd_raw as *mut _);
+                                    if th.0.is_null() {
+                                        enqueue_event(ev);
+                                    } else {
+                                        enqueue_event_for(th, ev);
+                                    }
+                                    Ok(())
+                                })
+                            },
+                        ));
+                        unsafe {
+                            let mut tok = 0i64;
+                            let _ = env5.add_BrowserProcessExited(&exited_handler, &mut tok);
+                        }
+                    }
                     if target_hwnd.0.is_null() {
                         enqueue_event(AppEvent::EnvironmentReady(env));
                     } else {
@@ -270,7 +371,13 @@ pub(crate) fn create_webview_environment_attempt(
                     },
                 );
             } else {
-                log_webview_error(&format!("Failed to create WebView2 environment: {result:?}"));
+                let code = result.err().map(|e| e.code().0).unwrap_or(0);
+                log_webview_error(&format!("Failed to create WebView2 environment: 0x{:08X}", code as u32));
+                if target_hwnd.0.is_null() {
+                    enqueue_event(AppEvent::WebViewEnvironmentFailed { hresult: code });
+                } else {
+                    enqueue_event_for(target_hwnd, AppEvent::WebViewEnvironmentFailed { hresult: code });
+                }
             }
             Ok(())
                 })
@@ -286,20 +393,26 @@ pub(crate) fn create_webview_environment_attempt(
             &handler,
         )
     };
-    if sync_res.is_err() {
+    if let Err(err) = sync_res {
         if enable_extensions {
             log_webview_error(&format!(
-                "Sync WebView2 env creation failed with extensions enabled ({sync_res:?}); retrying without extensions"
+                "Sync WebView2 env creation failed with extensions enabled ({err:?}); retrying without extensions"
             ));
             EXTENSIONS_RUNTIME_ENABLED.store(false, Ordering::Release);
             create_webview_environment_attempt(hwnd, user_data_dir, args, false, retry_without_args);
         } else if retry_without_args {
             log_webview_error(&format!(
-                "Sync WebView2 env creation failed with custom args ({sync_res:?}); retrying with default options"
+                "Sync WebView2 env creation failed with custom args ({err:?}); retrying with default options"
             ));
             create_webview_environment_attempt(hwnd, user_data_dir, String::new(), false, false);
         } else {
-            log_webview_error(&format!("Failed to create WebView2 environment (sync): {sync_res:?}"));
+            let code = err.code().0;
+            log_webview_error(&format!("Failed to create WebView2 environment (sync): {err:?}"));
+            if hwnd.0.is_null() {
+                enqueue_event(AppEvent::WebViewEnvironmentFailed { hresult: code });
+            } else {
+                enqueue_event_for(hwnd, AppEvent::WebViewEnvironmentFailed { hresult: code });
+            }
         }
     }
 }
@@ -851,6 +964,42 @@ fn attach_webview_handlers(
     },
     ));
 
+    let tid_pf = tab_id_cell.clone();
+    let own_pf = owner_hwnd_cell.clone();
+    let pf_handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("ProcessFailedEventHandler", || {
+            let tab_id = tid_pf.load(Ordering::Acquire);
+            let owner = HWND(own_pf.load(Ordering::Acquire) as *mut _);
+            let mut kind = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+            if let Some(args) = args {
+                unsafe {
+                    let _ = args.ProcessFailedKind(&mut kind);
+                }
+            }
+            let mapped = map_process_failed_kind(kind);
+            log_webview_error(&format!(
+                "WebView2 ProcessFailed (tab={tab_id}): {mapped:?}"
+            ));
+            if tab_id != 0 || mapped == WebViewProcessFailureKind::BrowserProcessExited {
+                enqueue_event_for(owner, AppEvent::WebViewProcessFailed { tab_id, kind: mapped });
+            }
+            Ok(())
+        })
+    }));
+
+    let tid_wcr = tab_id_cell.clone();
+    let own_wcr = owner_hwnd_cell.clone();
+    let wcr_handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+        guard_com_callback("WindowCloseRequestedEventHandler", || {
+            let tab_id = tid_wcr.load(Ordering::Acquire);
+            if tab_id != 0 {
+                let owner = HWND(own_wcr.load(Ordering::Acquire) as *mut _);
+                enqueue_event_for(owner, AppEvent::WebViewWindowCloseRequested { tab_id });
+            }
+            Ok(())
+        })
+    }));
+
     unsafe {
         let mut token = 0i64;
         let _ = webview.add_WebMessageReceived(&msg_handler, &mut token);
@@ -860,6 +1009,8 @@ fn attach_webview_handlers(
         let _ = webview.add_DocumentTitleChanged(&title_changed, &mut token);
         let _ = webview.add_NewWindowRequested(&new_win, &mut token);
         let _ = webview.add_ContainsFullScreenElementChanged(&fs_handler, &mut token);
+        let _ = webview.add_ProcessFailed(&pf_handler, &mut token);
+        let _ = webview.add_WindowCloseRequested(&wcr_handler, &mut token);
 
         let http_filter = HSTRING::from("http://*");
         let _ = webview.AddWebResourceRequestedFilter(
@@ -1654,10 +1805,10 @@ fn register_accelerators_for(
     }
 }
 
-pub fn navigate_tab(webview: &ICoreWebView2, url: &str) {
+pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
     let res = unsafe {
         if url.eq_ignore_ascii_case(NEWTAB_URL) {
-            return;
+            return true;
         } else if url.eq_ignore_ascii_case(SETTINGS_URL) {
             let html = HSTRING::from(SETTINGS_HTML);
             webview.NavigateToString(&html)
@@ -1683,7 +1834,9 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) {
     };
     if let Err(err) = res {
         log_webview_error(&format!("navigate_tab({url}) failed: {err:?}"));
+        return !is_webview_dead_hr(err.code().0);
     }
+    true
 }
 
 fn build_https_interstitial_html(original_http: &str) -> String {
@@ -2490,16 +2643,26 @@ pub fn post_json_to_webview(webview: &ICoreWebView2, json: &str) {
     }
 }
 
-pub fn set_controller_bounds(controller: &ICoreWebView2Controller, rect: RECT) {
-    unsafe {
-        let _ = controller.SetBounds(rect);
+pub fn set_controller_bounds(controller: &ICoreWebView2Controller, rect: RECT) -> bool {
+    let res = unsafe { controller.SetBounds(rect) };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("set_controller_bounds failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
-pub fn set_controller_visible(controller: &ICoreWebView2Controller, visible: bool) {
-    unsafe {
-        let _ = controller.SetIsVisible(visible);
+pub fn set_controller_visible(controller: &ICoreWebView2Controller, visible: bool) -> bool {
+    let res = unsafe { controller.SetIsVisible(visible) };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("set_controller_visible({visible}) failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
 pub fn set_controller_bg_color(controller: &ICoreWebView2Controller, r: u8, g: u8, b: u8) {
@@ -2534,28 +2697,48 @@ pub fn set_controller_muted(webview: &ICoreWebView2, muted: bool) {
     }
 }
 
-pub fn webview_go_back(webview: &ICoreWebView2) {
-    unsafe {
-        let _ = webview.GoBack();
+pub fn webview_go_back(webview: &ICoreWebView2) -> bool {
+    let res = unsafe { webview.GoBack() };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("webview_go_back failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
-pub fn webview_go_forward(webview: &ICoreWebView2) {
-    unsafe {
-        let _ = webview.GoForward();
+pub fn webview_go_forward(webview: &ICoreWebView2) -> bool {
+    let res = unsafe { webview.GoForward() };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("webview_go_forward failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
-pub fn webview_reload(webview: &ICoreWebView2) {
-    unsafe {
-        let _ = webview.Reload();
+pub fn webview_reload(webview: &ICoreWebView2) -> bool {
+    let res = unsafe { webview.Reload() };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("webview_reload failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
-pub fn webview_stop(webview: &ICoreWebView2) {
-    unsafe {
-        let _ = webview.Stop();
+pub fn webview_stop(webview: &ICoreWebView2) -> bool {
+    let res = unsafe { webview.Stop() };
+    if let Err(err) = res {
+        if is_webview_dead_hr(err.code().0) {
+            log_webview_error(&format!("webview_stop failed: {err:?}"));
+            return false;
+        }
     }
+    true
 }
 
 pub fn inject_auto_formatter(webview: &ICoreWebView2) {
@@ -2695,24 +2878,78 @@ pub fn profile_set_extension_enabled(
     }
 }
 
-pub fn profile_remove_extension(profile: &ICoreWebView2Profile7, runtime_id: &str) {
-    let target = runtime_id.to_string();
-    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
-        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
-        if hr.is_err() {
-            return Ok(());
-        }
-        if let Some(ext) = list.and_then(|l| find_extension_in_list(&l, &target)) {
-            let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(())));
-            unsafe {
-                let _ = ext.Remove(&rh);
+struct OnceCallback {
+    fired: AtomicBool,
+    cb: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl OnceCallback {
+    fn new(cb: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
+        Arc::new(Self {
+            fired: AtomicBool::new(false),
+            cb,
+        })
+    }
+
+    fn fire(&self) {
+        if self
+            .fired
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(ref f) = self.cb {
+                f();
             }
         }
-        Ok(())
-            })
+    }
+}
+
+pub fn profile_remove_extension(
+    profile: &ICoreWebView2Profile7,
+    runtime_id: &str,
+    on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let target = runtime_id.to_string();
+    let once = OnceCallback::new(on_done);
+    let once_sync = once.clone();
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
+        guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
+            if hr.is_err() {
+                log_webview_error(&format!("GetBrowserExtensions failed during remove({target}): {hr:?}"));
+                once.fire();
+                return Ok(());
+            }
+            if let Some(ext) = list.and_then(|l| find_extension_in_list(&l, &target)) {
+                let once_rm = once.clone();
+                let target_rm = target.clone();
+                let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |rhr| {
+                    guard_com_callback("BrowserExtensionRemoveCompletedHandler", || {
+                        if let Err(err) = rhr {
+                            log_webview_error(&format!(
+                                "BrowserExtension::Remove({target_rm}) failed: {err:?}"
+                            ));
+                        }
+                        once_rm.fire();
+                        Ok(())
+                    })
+                }));
+                let sync_rm = unsafe { ext.Remove(&rh) };
+                if let Err(err) = sync_rm {
+                    log_webview_error(&format!(
+                        "BrowserExtension::Remove({target}) sync failed: {err:?}"
+                    ));
+                    once.fire();
+                }
+            } else {
+                once.fire();
+            }
+            Ok(())
+        })
     }));
-    unsafe {
-        let _ = profile.GetBrowserExtensions(&handler);
+    let sync_get = unsafe { profile.GetBrowserExtensions(&handler) };
+    if let Err(err) = sync_get {
+        log_webview_error(&format!("GetBrowserExtensions sync failed during remove: {err:?}"));
+        once_sync.fire();
     }
 }
 
@@ -2882,16 +3119,27 @@ pub fn create_extension_popup_webview(
             let popup = HWND(popup_raw as *mut _);
             let _scope = enter_window_scope(owner);
             if let Err(err) = result {
+                let code = err.code().0;
                 log_webview_error(&format!(
                     "Extension popup async controller failed: {err:?} (0x{:08X})",
-                    err.code().0 as u32
+                    code as u32
                 ));
+                if is_webview_dead_hr(code) {
+                    enqueue_event_for(owner, AppEvent::TabControllerFailed { tab_id: 0, hresult: code });
+                } else {
+                    enqueue_event_for(owner, AppEvent::ExtensionPopupProcessFailed);
+                }
                 return Ok(());
             }
             let Some(controller) = controller else {
+                enqueue_event_for(owner, AppEvent::ExtensionPopupProcessFailed);
                 return Ok(());
             };
             let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+                unsafe {
+                    let _ = controller.Close();
+                }
+                enqueue_event_for(owner, AppEvent::ExtensionPopupProcessFailed);
                 return Ok(());
             };
             set_controller_bg_color(&controller, 0x14, 0x17, 0x1e);
@@ -2997,6 +3245,44 @@ pub fn create_extension_popup_webview(
                 let _ = controller.add_AcceleratorKeyPressed(&key_handler, &mut tok);
             }
 
+            let pf_handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("ProcessFailedEventHandler(ExtPopup)", || {
+                    let mut kind = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                    if let Some(args) = args {
+                        unsafe {
+                            let _ = args.ProcessFailedKind(&mut kind);
+                        }
+                    }
+                    let mapped = map_process_failed_kind(kind);
+                    log_webview_error(&format!("Extension popup ProcessFailed: {mapped:?}"));
+                    if mapped == WebViewProcessFailureKind::BrowserProcessExited {
+                        enqueue_event_for(
+                            owner,
+                            AppEvent::WebViewProcessFailed {
+                                tab_id: 0,
+                                kind: mapped,
+                            },
+                        );
+                    } else {
+                        enqueue_event_for(owner, AppEvent::ExtensionPopupProcessFailed);
+                    }
+                    Ok(())
+                })
+            }));
+            unsafe {
+                let _ = webview.add_ProcessFailed(&pf_handler, &mut tok);
+            }
+
+            let wcr_handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                guard_com_callback("WindowCloseRequestedEventHandler(ExtPopup)", || {
+                    enqueue_event_for(owner, AppEvent::ExtensionPopupProcessFailed);
+                    Ok(())
+                })
+            }));
+            unsafe {
+                let _ = webview.add_WindowCloseRequested(&wcr_handler, &mut tok);
+            }
+
             let url_h = HSTRING::from(&url);
             unsafe {
                 let _ = webview.Navigate(&url_h);
@@ -3020,9 +3306,22 @@ pub fn create_extension_popup_webview(
                     if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
                         let h = HSTRING::from(pname.trim());
                         let _ = opts.SetProfileName(&h);
-                        let _ = env10.CreateCoreWebView2ControllerWithOptions(
+                        let sync_res = env10.CreateCoreWebView2ControllerWithOptions(
                             popup_hwnd, &opts, &handler,
                         );
+                        if let Err(err) = sync_res {
+                            let code = err.code().0;
+                            log_webview_error(&format!(
+                                "Extension popup sync controller (profile) failed: {err:?} (0x{:08X})",
+                                code as u32
+                            ));
+                            if is_webview_dead_hr(code) {
+                                enqueue_event_for(
+                                    owner_hwnd,
+                                    AppEvent::TabControllerFailed { tab_id: 0, hresult: code },
+                                );
+                            }
+                        }
                         return;
                     }
                 }
@@ -3030,10 +3329,17 @@ pub fn create_extension_popup_webview(
         }
         let sync_res = env.CreateCoreWebView2Controller(popup_hwnd, &handler);
         if let Err(err) = sync_res {
+            let code = err.code().0;
             log_webview_error(&format!(
                 "Extension popup sync controller failed: {err:?} (0x{:08X})",
-                err.code().0 as u32
+                code as u32
             ));
+            if is_webview_dead_hr(code) {
+                enqueue_event_for(
+                    owner_hwnd,
+                    AppEvent::TabControllerFailed { tab_id: 0, hresult: code },
+                );
+            }
         }
     }
 }
@@ -4524,5 +4830,17 @@ mod tests {
         assert!(!html.contains("</script><img"));
         assert!(html.contains("\\u003c/script\\u003e"));
         assert!(html.contains("&#39;&lt;/script&gt;&lt;img"));
+    }
+
+    #[test]
+    fn is_webview_dead_hr_matches_closed_and_invalid_state_errors() {
+        assert!(is_webview_dead_hr(0x8007139Fu32 as i32)); // ERROR_INVALID_STATE
+        assert!(is_webview_dead_hr(0x80000013u32 as i32)); // RO_E_CLOSED
+        assert!(is_webview_dead_hr(0x800706BAu32 as i32)); // RPC_S_SERVER_UNAVAILABLE
+        assert!(is_webview_dead_hr(0x800706BEu32 as i32)); // RPC_S_CALL_FAILED
+        assert!(is_webview_dead_hr(0x80010108u32 as i32)); // RPC_E_DISCONNECTED
+        assert!(is_webview_dead_hr(0x80070006u32 as i32)); // E_HANDLE
+        assert!(!is_webview_dead_hr(0)); // S_OK
+        assert!(!is_webview_dead_hr(0x80070057u32 as i32)); // E_INVALIDARG
     }
 }

@@ -278,6 +278,24 @@ pub struct GestureContextPayload {
 pub enum AppEvent {
     // Lifecycle
     EnvironmentReady(ICoreWebView2Environment),
+    WebViewEnvironmentFailed {
+        hresult: i32,
+    },
+    WebViewBrowserProcessExited {
+        is_normal_exit: bool,
+        browser_pid: u32,
+    },
+    WebViewProcessFailed {
+        tab_id: u64,
+        kind: crate::webview::WebViewProcessFailureKind,
+    },
+    WebViewWindowCloseRequested {
+        tab_id: u64,
+    },
+    RecoverDeadTab {
+        tab_id: u64,
+    },
+    ExtensionPopupProcessFailed,
     RetryWebViewEnvironment {
         user_data_dir: PathBuf,
         args: String,
@@ -920,6 +938,7 @@ pub struct Tab {
     pub controller: Option<ICoreWebView2Controller>,
     pub webview: Option<ICoreWebView2>,
     pub is_creating: bool,
+    pub creating_since: Option<Instant>,
     pub title: String,
     pub url: String,
     pub favicon_uri: String,
@@ -1328,6 +1347,32 @@ thread_local! {
     static UI_EVENTS: RefCell<VecDeque<(isize, AppEvent)>> = const { RefCell::new(VecDeque::new()) };
     static SHARED_ENV: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
     static SPARE_POOL: RefCell<(Option<crate::webview::SpareWebView>, bool)> = const { RefCell::new((None, false)) };
+    static ENV_RECOVERY_IN_FLIGHT: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ENV_RECOVERY_WINDOW: Cell<(Option<Instant>, u32)> = const { Cell::new((None, 0)) };
+}
+
+pub(super) fn mark_env_recovery_finished() {
+    ENV_RECOVERY_IN_FLIGHT.with(|c| c.set(None));
+}
+
+pub(super) fn is_env_recovery_in_flight() -> bool {
+    ENV_RECOVERY_IN_FLIGHT
+        .with(|c| c.get())
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+}
+
+pub(super) fn is_extension_url_for_id(url: &str, ext_id: &str) -> bool {
+    if ext_id.is_empty() {
+        return false;
+    }
+    const PREFIX: &str = "chrome-extension://";
+    let trimmed = url.trim();
+    if trimmed.len() <= PREFIX.len() || !trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return false;
+    }
+    let rest = &trimmed[PREFIX.len()..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.eq_ignore_ascii_case(ext_id)
 }
 
 pub struct WindowScopeGuard(isize);
@@ -1995,7 +2040,7 @@ pub fn active_device_stage_layout(
 }
 
 pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
-    let (hwnd_to_repaint, cdp_sync) = {
+    let (hwnd_to_repaint, cdp_sync, dead_ctrls_to_close, dead_visible_tabs) = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
@@ -2041,17 +2086,22 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
 
         let active_id = st.active_tab_id;
         let mut cdp_sync = None;
+        let mut dead_ctrls: Vec<ICoreWebView2Controller> = Vec::new();
+        let mut dead_visible: Vec<u64> = Vec::new();
         let active_is_newtab = st
             .tabs
             .iter()
             .find(|t| t.id == active_id)
             .is_some_and(|t| t.url == NEWTAB_URL);
         for tab in &mut st.tabs {
+            let mut is_dead = false;
+            let mut is_visible_slot = false;
             if let Some(ref ctrl) = tab.controller {
                 if let (Some(_split), Some(sv)) = (split_layout, split_pair) {
                     if tab.id == sv.left_tab_id {
+                        is_visible_slot = true;
                         let show = tab.url != NEWTAB_URL && !tab.awaiting_first_load;
-                        set_controller_bounds(
+                        let ok_b = set_controller_bounds(
                             ctrl,
                             RECT {
                                 left: _split.left_rect.0,
@@ -2060,11 +2110,15 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                                 bottom: _split.left_rect.3,
                             },
                         );
-                        set_controller_visible(ctrl, show);
-                        continue;
+                        let ok_v = set_controller_visible(ctrl, show);
+                        is_dead = !ok_b || !ok_v;
+                        if !is_dead {
+                            continue;
+                        }
                     } else if tab.id == sv.right_tab_id {
+                        is_visible_slot = true;
                         let show = tab.url != NEWTAB_URL && !tab.awaiting_first_load;
-                        set_controller_bounds(
+                        let ok_b = set_controller_bounds(
                             ctrl,
                             RECT {
                                 left: _split.right_rect.0,
@@ -2073,43 +2127,78 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                                 bottom: _split.right_rect.3,
                             },
                         );
-                        set_controller_visible(ctrl, show);
-                        continue;
-                    }
-                }
-                if tab.id == active_id && !active_is_newtab {
-                    set_controller_bounds(ctrl, content_rect);
-                    set_controller_visible(ctrl, !tab.awaiting_first_load);
-                    if let Some(layout) = stage_layout {
-                        if let Some(wv) = tab.webview.clone() {
-                            if (tab.last_applied_cdp_scale - layout.render_scale).abs() > 0.005 {
-                                tab.last_applied_cdp_scale = layout.render_scale;
-                                cdp_sync = Some((wv, tab.dev_state.clone(), layout.render_scale));
-                            }
+                        let ok_v = set_controller_visible(ctrl, show);
+                        is_dead = !ok_b || !ok_v;
+                        if !is_dead {
+                            continue;
                         }
                     }
-                } else if tab.agent_accessible {
-                    let (vw, vh) = tab.agent_viewport;
-                    set_controller_bounds(
-                        ctrl,
-                        RECT {
-                            left: 0,
-                            top: 0,
-                            right: vw.max(320),
-                            bottom: vh.max(240),
-                        },
-                    );
-                    set_controller_visible(ctrl, false);
+                }
+                if !is_dead {
+                    if tab.id == active_id && !active_is_newtab {
+                        is_visible_slot = true;
+                        let ok_b = set_controller_bounds(ctrl, content_rect);
+                        let ok_v = set_controller_visible(ctrl, !tab.awaiting_first_load);
+                        is_dead = !ok_b || !ok_v;
+                        if !is_dead {
+                            if let Some(layout) = stage_layout {
+                                if let Some(wv) = tab.webview.clone() {
+                                    if (tab.last_applied_cdp_scale - layout.render_scale).abs() > 0.005 {
+                                        tab.last_applied_cdp_scale = layout.render_scale;
+                                        cdp_sync = Some((wv, tab.dev_state.clone(), layout.render_scale));
+                                    }
+                                }
+                            }
+                        }
+                    } else if tab.agent_accessible {
+                        let (vw, vh) = tab.agent_viewport;
+                        let ok_b = set_controller_bounds(
+                            ctrl,
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: vw.max(320),
+                                bottom: vh.max(240),
+                            },
+                        );
+                        let ok_v = set_controller_visible(ctrl, false);
+                        is_dead = !ok_b || !ok_v;
+                    } else {
+                        is_dead = !set_controller_visible(ctrl, false);
+                    }
+                }
+            }
+            if is_dead {
+                if is_visible_slot {
+                    dead_visible.push(tab.id);
                 } else {
-                    set_controller_visible(ctrl, false);
+                    if let Some(ctrl) = tab.controller.take() {
+                        dead_ctrls.push(ctrl);
+                    }
+                    tab.webview = None;
+                    tab.is_creating = false;
+                    tab.creating_since = None;
+                    tab.is_loading = false;
+                    tab.awaiting_first_load = false;
+                    tab.agent_cdp_attached = false;
                 }
             }
         }
-        (Some(st.hwnd), cdp_sync)
+        (Some(st.hwnd), cdp_sync, dead_ctrls, dead_visible)
     };
 
+    for ctrl in dead_ctrls_to_close {
+        unsafe {
+            let _ = ctrl.Close();
+        }
+    }
     if let Some((wv, dev, render_scale)) = cdp_sync {
         apply_tab_dev_overrides(&wv, &dev, render_scale);
+    }
+    if let Some(&tab_id) = dead_visible_tabs.first() {
+        if let Some(hwnd) = hwnd_to_repaint {
+            enqueue_event_for(hwnd, AppEvent::RecoverDeadTab { tab_id });
+        }
     }
     if let Some(hwnd) = hwnd_to_repaint {
         unsafe {
@@ -2611,15 +2700,180 @@ fn workspace_profile_name(st: &AppState, ws_id: i64) -> Option<String> {
         .and_then(|w| w.webview_profile_name())
 }
 
+pub(super) fn recover_browser_process_exit(
+    state_rc: &Rc<RefCell<AppState>>,
+    reason: &str,
+    force_user_initiated: bool,
+) {
+    if !force_user_initiated && is_env_recovery_in_flight() {
+        return;
+    }
+    if force_user_initiated {
+        ENV_RECOVERY_WINDOW.with(|w| w.set((None, 0)));
+    } else {
+        let too_many = ENV_RECOVERY_WINDOW.with(|w| {
+            let now = Instant::now();
+            let (start_opt, count) = w.get();
+            match start_opt {
+                Some(start) if now.duration_since(start) < std::time::Duration::from_secs(30) => {
+                    if count >= 5 {
+                        true
+                    } else {
+                        w.set((Some(start), count + 1));
+                        false
+                    }
+                }
+                _ => {
+                    w.set((Some(now), 1));
+                    false
+                }
+            }
+        });
+        if too_many {
+            crate::webview::log_webview_error(&format!(
+                "Skipping automatic WebView2 recovery (rate limit hit): {reason}"
+            ));
+            push_toast(
+                state_rc,
+                "WebView2 engine crashed repeatedly — click Reload to retry",
+            );
+            return;
+        }
+    }
+
+    ENV_RECOVERY_IN_FLIGHT.with(|c| c.set(Some(Instant::now())));
+    crate::webview::log_webview_error(&format!("Recovering WebView2 environment: {reason}"));
+    clear_shared_env();
+    close_spare_webview();
+
+    let mut ctrls_to_close: Vec<ICoreWebView2Controller> = Vec::new();
+    let mut popups_to_hide: Vec<HWND> = Vec::new();
+    for win_rc in all_window_states() {
+        if let Ok(mut s) = win_rc.try_borrow_mut() {
+            s.environment = None;
+            s.synced_ext_profiles.clear();
+            if let Some(ctrl) = s.ext_popup_controller.take() {
+                ctrls_to_close.push(ctrl);
+            }
+            s.ext_popup_webview = None;
+            s.ext_popup_visible = false;
+            s.ext_popup_ext_id = None;
+            if !s.ext_popup_hwnd.0.is_null() {
+                popups_to_hide.push(s.ext_popup_hwnd);
+            }
+            for tab in &mut s.tabs {
+                if let Some(ctrl) = tab.controller.take() {
+                    ctrls_to_close.push(ctrl);
+                }
+                tab.webview = None;
+                tab.is_creating = false;
+                tab.creating_since = None;
+                tab.is_loading = false;
+                tab.awaiting_first_load = false;
+                tab.agent_cdp_attached = false;
+                tab.sleep_state = TabSleepState::Active;
+            }
+        }
+    }
+    for ph in popups_to_hide {
+        crate::overlay::hide_ext_popup_window(ph);
+    }
+    for ctrl in ctrls_to_close {
+        unsafe {
+            let _ = ctrl.Close();
+        }
+    }
+
+    let doh = state_rc.borrow().config.doh_template_url();
+    let dir = crate::webview::current_webview_profile_dir();
+    let args = crate::webview::build_webview_args(doh.as_deref());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        enqueue_bg_event(BgEvent::RetryWebViewEnvironment {
+            user_data_dir: dir,
+            args,
+            enable_extensions: true,
+            retry_without_args: true,
+        });
+    });
+}
+
+pub(super) fn recover_single_tab(
+    state_rc: &Rc<RefCell<AppState>>,
+    tab_id: u64,
+    reason: &str,
+    force_user_initiated: bool,
+) {
+    crate::webview::log_webview_error(&format!("Recovering tab {tab_id}: {reason}"));
+    let (old_ctrl, env_is_none, is_newtab) = {
+        let mut st = state_rc.borrow_mut();
+        let env_none = st.environment.is_none();
+        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let ctrl = tab.controller.take();
+        tab.webview = None;
+        tab.is_creating = false;
+        tab.creating_since = None;
+        tab.is_loading = false;
+        tab.awaiting_first_load = false;
+        tab.agent_cdp_attached = false;
+        tab.sleep_state = TabSleepState::Active;
+        (ctrl, env_none, tab.url == NEWTAB_URL)
+    };
+    if let Some(ctrl) = old_ctrl {
+        unsafe {
+            let _ = ctrl.Close();
+        }
+    }
+    if is_newtab {
+        layout_webviews(state_rc);
+        push_chrome_state(state_rc);
+        return;
+    }
+    if env_is_none {
+        recover_browser_process_exit(state_rc, reason, force_user_initiated);
+        return;
+    }
+
+    let mut other_with_ctrl = 0usize;
+    let mut other_alive = 0usize;
+    for win_rc in all_window_states() {
+        if let Ok(s) = win_rc.try_borrow() {
+            for t in &s.tabs {
+                if let Some(ref ctrl) = t.controller {
+                    other_with_ctrl += 1;
+                    if crate::webview::is_controller_alive(ctrl) {
+                        other_alive += 1;
+                    }
+                }
+            }
+        }
+    }
+    if other_with_ctrl > 0 && other_alive == 0 {
+        recover_browser_process_exit(
+            state_rc,
+            &format!("{reason} (all remaining WebView2 controllers dead)"),
+            force_user_initiated,
+        );
+        return;
+    }
+
+    ensure_tab_loaded(state_rc, tab_id);
+    layout_webviews(state_rc);
+    push_chrome_state(state_rc);
+}
+
 fn handle_controller_failure(
     state_rc: &Rc<RefCell<AppState>>,
     tab_id_opt: Option<u64>,
     hresult: i32,
 ) {
-    if let Some(tid) = tab_id_opt {
+    if let Some(tid) = tab_id_opt.filter(|&id| id != 0) {
         let mut st = state_rc.borrow_mut();
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid) {
             tab.is_creating = false;
+            tab.creating_since = None;
         }
     }
 
@@ -2627,10 +2881,25 @@ fn handle_controller_failure(
         return;
     }
 
+    if crate::webview::is_webview_dead_hr(hresult) {
+        recover_browser_process_exit(
+            state_rc,
+            &format!("controller creation returned dead HRESULT 0x{:08X}", hresult as u32),
+            false,
+        );
+        return;
+    }
+
     let any_live_controller = all_window_states().iter().any(|win_rc| {
         win_rc
             .try_borrow()
-            .map(|s| s.tabs.iter().any(|t| t.controller.is_some()))
+            .map(|s| {
+                s.tabs.iter().any(|t| {
+                    t.controller
+                        .as_ref()
+                        .is_some_and(crate::webview::is_controller_alive)
+                })
+            })
             .unwrap_or(false)
     });
 
@@ -2639,16 +2908,41 @@ fn handle_controller_failure(
         if let Some((dir, args, enable_extensions, retry_without_args, delay_ms)) =
             crate::webview::next_primary_udf_recovery(doh.as_deref())
         {
+            ENV_RECOVERY_IN_FLIGHT.with(|c| c.set(Some(Instant::now())));
             clear_shared_env();
             close_spare_webview();
+            let mut ctrls_to_close: Vec<ICoreWebView2Controller> = Vec::new();
+            let mut popups_to_hide: Vec<HWND> = Vec::new();
             for win_rc in all_window_states() {
                 if let Ok(mut s) = win_rc.try_borrow_mut() {
                     s.environment = None;
-                    for tab in &mut s.tabs {
-                        if tab.controller.is_none() {
-                            tab.is_creating = false;
-                        }
+                    s.synced_ext_profiles.clear();
+                    if let Some(ctrl) = s.ext_popup_controller.take() {
+                        ctrls_to_close.push(ctrl);
                     }
+                    s.ext_popup_webview = None;
+                    s.ext_popup_visible = false;
+                    s.ext_popup_ext_id = None;
+                    if !s.ext_popup_hwnd.0.is_null() {
+                        popups_to_hide.push(s.ext_popup_hwnd);
+                    }
+                    for tab in &mut s.tabs {
+                        if let Some(ctrl) = tab.controller.take() {
+                            ctrls_to_close.push(ctrl);
+                        }
+                        tab.webview = None;
+                        tab.is_creating = false;
+                        tab.creating_since = None;
+                        tab.agent_cdp_attached = false;
+                    }
+                }
+            }
+            for ph in popups_to_hide {
+                crate::overlay::hide_ext_popup_window(ph);
+            }
+            for ctrl in ctrls_to_close {
+                unsafe {
+                    let _ = ctrl.Close();
                 }
             }
             let primary_hwnd = state_rc.borrow().hwnd;
@@ -2685,7 +2979,7 @@ fn handle_controller_failure(
             state_rc,
             &format!("WebView2 controller failed (0x{:08X})", hresult as u32),
         );
-    } else if tab_id_opt.is_some() {
+    } else if tab_id_opt.is_some_and(|id| id != 0) {
         push_toast(
             state_rc,
             &format!("Tab failed to load (0x{:08X})", hresult as u32),
@@ -2710,9 +3004,11 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
             profile_name: Option<String>,
             auto_dark_hosts: Vec<String>,
         },
+        RecoverEnv,
         None,
     }
 
+    let mut dead_ctrls_to_close: Vec<ICoreWebView2Controller> = Vec::new();
     let plan = {
         let mut st = state_rc.borrow_mut();
         let env = st.environment.clone();
@@ -2729,52 +3025,112 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
             if tab.url == NEWTAB_URL {
                 tab.is_creating = false;
+                tab.creating_since = None;
                 tab.awaiting_first_load = false;
                 tab.sleep_state = TabSleepState::Active;
                 tab.last_active_at = Instant::now();
                 LoadPlan::None
-            } else if tab.controller.is_none() && !tab.is_creating {
-                let is_default_profile = !is_private && profile_name.is_none();
-                let spare_opt = if is_default_profile {
-                    SPARE_POOL.with(|p| p.borrow_mut().0.take())
-                } else {
-                    None
-                };
-                if let Some(spare) = spare_opt {
-                    tab.is_creating = true;
-                    tab.sleep_state = TabSleepState::Active;
-                    tab.last_active_at = Instant::now();
-                    tab.profile_name = profile_name.clone();
-                    LoadPlan::ClaimSpare {
-                        spare,
-                        hwnd,
-                        url: tab.url.clone(),
-                        auto_dark_hosts,
+            } else {
+                if tab.is_creating
+                    && tab
+                        .creating_since
+                        .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+                {
+                    crate::webview::log_webview_error(&format!(
+                        "Tab {tab_id} timed out waiting for controller creation; resetting"
+                    ));
+                    tab.is_creating = false;
+                    tab.creating_since = None;
+                }
+                if tab.controller.is_some() {
+                    let ctrl_alive = tab
+                        .controller
+                        .as_ref()
+                        .is_some_and(crate::webview::is_controller_alive);
+                    let wv_alive = tab
+                        .webview
+                        .as_ref()
+                        .is_some_and(crate::webview::is_webview_alive);
+                    if !ctrl_alive || !wv_alive {
+                        crate::webview::log_webview_error(&format!(
+                            "Tab {tab_id} has dead WebView2 handle (ctrl_alive={ctrl_alive}, wv_alive={wv_alive}); recreating"
+                        ));
+                        if let Some(ctrl) = tab.controller.take() {
+                            dead_ctrls_to_close.push(ctrl);
+                        }
+                        tab.webview = None;
+                        tab.is_creating = false;
+                        tab.creating_since = None;
+                        tab.is_loading = false;
+                        tab.awaiting_first_load = false;
+                        tab.agent_cdp_attached = false;
                     }
-                } else if let Some(e) = env {
-                    tab.is_creating = true;
-                    tab.sleep_state = TabSleepState::Active;
-                    tab.last_active_at = Instant::now();
-                    tab.profile_name = profile_name.clone();
-                    LoadPlan::CreateNew {
-                        env: e,
-                        hwnd,
-                        url: tab.url.clone(),
-                        adblock,
-                        is_private,
-                        profile_name,
-                        auto_dark_hosts,
+                }
+                if tab.controller.is_none() && !tab.is_creating {
+                    let is_default_profile = !is_private && profile_name.is_none();
+                    let mut spare_opt = if is_default_profile {
+                        SPARE_POOL.with(|p| p.borrow_mut().0.take())
+                    } else {
+                        None
+                    };
+                    if let Some(spare) = spare_opt.take() {
+                        if crate::webview::is_controller_alive(&spare.controller)
+                            && crate::webview::is_webview_alive(&spare.webview)
+                        {
+                            spare_opt = Some(spare);
+                        } else {
+                            crate::webview::log_webview_error(
+                                "Discarding dead spare WebView2 controller from pool",
+                            );
+                            dead_ctrls_to_close.push(spare.controller);
+                        }
+                    }
+                    if let Some(spare) = spare_opt {
+                        tab.is_creating = true;
+                        tab.creating_since = Some(Instant::now());
+                        tab.sleep_state = TabSleepState::Active;
+                        tab.last_active_at = Instant::now();
+                        tab.profile_name = profile_name.clone();
+                        LoadPlan::ClaimSpare {
+                            spare,
+                            hwnd,
+                            url: tab.url.clone(),
+                            auto_dark_hosts,
+                        }
+                    } else if let Some(e) = env {
+                        tab.is_creating = true;
+                        tab.creating_since = Some(Instant::now());
+                        tab.sleep_state = TabSleepState::Active;
+                        tab.last_active_at = Instant::now();
+                        tab.profile_name = profile_name.clone();
+                        LoadPlan::CreateNew {
+                            env: e,
+                            hwnd,
+                            url: tab.url.clone(),
+                            adblock,
+                            is_private,
+                            profile_name,
+                            auto_dark_hosts,
+                        }
+                    } else if !is_env_recovery_in_flight() {
+                        LoadPlan::RecoverEnv
+                    } else {
+                        LoadPlan::None
                     }
                 } else {
                     LoadPlan::None
                 }
-            } else {
-                LoadPlan::None
             }
         } else {
             LoadPlan::None
         }
     };
+
+    for ctrl in dead_ctrls_to_close {
+        unsafe {
+            let _ = ctrl.Close();
+        }
+    }
 
     match plan {
         LoadPlan::ClaimSpare {
@@ -2817,6 +3173,13 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
                 },
             );
         }
+        LoadPlan::RecoverEnv => {
+            recover_browser_process_exit(
+                state_rc,
+                "ensure_tab_loaded with no WebView2 environment",
+                false,
+            );
+        }
         LoadPlan::None => {}
     }
 }
@@ -2840,6 +3203,7 @@ fn rebind_tab_profile_if_needed(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         let ctrl = tab.controller.take();
         tab.webview = None;
         tab.is_creating = false;
+        tab.creating_since = None;
         tab.agent_cdp_attached = false;
         tab.sleep_state = TabSleepState::DeepDiscarded;
         tab.profile_name = desired;
@@ -3059,6 +3423,7 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         controller: None,
         webview: None,
         is_creating: false,
+        creating_since: None,
         title,
         url,
         favicon_uri: String::new(),
@@ -3488,7 +3853,10 @@ fn run_local_flow_step(
     let step = steps[idx].clone();
     if step.action == "navigate" {
         if let Some(url) = step.url.clone() {
-            crate::webview::navigate_tab(&wv, &url);
+            if !crate::webview::navigate_tab(&wv, &url) {
+                recover_single_tab(&state_rc, tab_id, "flow replay navigate hit dead WebView2", false);
+                return;
+            }
             let wv_next = wv.clone();
             let state_next = state_rc.clone();
             cdp_eval_json(
@@ -4209,6 +4577,30 @@ mod tests {
         let cell = RefCell::new(42u32);
         let _mut_guard = cell.borrow_mut();
         assert!(cell.try_borrow().is_err());
+    }
+
+    #[test]
+    fn is_extension_url_for_id_matches_exact_extension_host() {
+        assert!(is_extension_url_for_id(
+            "chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb/src/options/index.html",
+            "lfoeajgcchlidpicbabpmckkejpckcfb"
+        ));
+        assert!(is_extension_url_for_id(
+            "CHROME-EXTENSION://LFOEAJGCCHLIDPICBABPMCKKEJPCKCFB?foo=1",
+            "lfoeajgcchlidpicbabpmckkejpckcfb"
+        ));
+        assert!(!is_extension_url_for_id(
+            "chrome-extension://otherextensionid/popup.html",
+            "lfoeajgcchlidpicbabpmckkejpckcfb"
+        ));
+        assert!(!is_extension_url_for_id(
+            "https://example.com/chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb",
+            "lfoeajgcchlidpicbabpmckkejpckcfb"
+        ));
+        assert!(!is_extension_url_for_id(
+            "chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb/index.html",
+            ""
+        ));
     }
 }
 

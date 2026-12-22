@@ -45,9 +45,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::EnvironmentReady(env) => {
+            mark_env_recovery_finished();
             set_shared_env(env.clone());
             let mut pending_magnet: Option<String> = None;
-            let (active_to_load, was_empty) = {
+            let (active_to_load, split_other_to_load, was_empty) = {
                 let mut st = state_rc.borrow_mut();
                 if st.environment.is_some() {
                     return;
@@ -60,7 +61,21 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     } else {
                         st.tabs[0].id
                     };
-                    (existing_active, false)
+                    let split_other = st.split_view.and_then(|sv| {
+                        let other = if sv.left_tab_id == existing_active {
+                            sv.right_tab_id
+                        } else if sv.right_tab_id == existing_active {
+                            sv.left_tab_id
+                        } else {
+                            0
+                        };
+                        if other != 0 && st.tabs.iter().any(|t| t.id == other) {
+                            Some(other)
+                        } else {
+                            None
+                        }
+                    });
+                    (existing_active, split_other, false)
                 } else {
                     let restored = if st.restore_existing_session
                         && st.save_session_enabled
@@ -127,7 +142,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         }
                         st.active_tab_id = chosen_active;
                         record_tab_active(&mut st.tab_mru, chosen_active);
-                        (chosen_active, true)
+                        (chosen_active, None, true)
                     } else {
                         let id = next_tab_id_global();
                         let url = st.initial_url.clone();
@@ -136,13 +151,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         st.tabs.push(make_tab(id, ws_id, url, title, false));
                         st.active_tab_id = id;
                         record_tab_active(&mut st.tab_mru, id);
-                        (id, true)
+                        (id, None, true)
                     }
                 }
             };
 
             layout_webviews(state_rc);
             ensure_tab_loaded(state_rc, active_to_load);
+            if let Some(other_id) = split_other_to_load {
+                ensure_tab_loaded(state_rc, other_id);
+            }
             let active_is_newtab = state_rc
                 .borrow()
                 .tabs
@@ -161,6 +179,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     state_rc,
                     "Running side-by-side with another Edgey instance (separate profile)",
                 );
+            } else if !was_empty {
+                push_toast(state_rc, "WebView2 engine recovered");
             }
             save_session_now(state_rc);
             push_chrome_state(state_rc);
@@ -227,6 +247,160 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
+        AppEvent::WebViewEnvironmentFailed { hresult } => {
+            mark_env_recovery_finished();
+            push_toast(
+                state_rc,
+                &format!(
+                    "WebView2 engine failed to start (0x{:08X}) — click Reload to retry",
+                    hresult as u32
+                ),
+            );
+        }
+
+        AppEvent::WebViewBrowserProcessExited {
+            is_normal_exit,
+            browser_pid,
+        } => {
+            recover_browser_process_exit(
+                state_rc,
+                &format!("BrowserProcessExited (normal={is_normal_exit}, pid={browser_pid})"),
+                false,
+            );
+        }
+
+        AppEvent::WebViewProcessFailed { tab_id, kind } => match kind {
+            crate::webview::WebViewProcessFailureKind::BrowserProcessExited => {
+                recover_browser_process_exit(
+                    state_rc,
+                    &format!("ProcessFailed::BrowserProcessExited (tab={tab_id})"),
+                    false,
+                );
+            }
+            crate::webview::WebViewProcessFailureKind::RenderProcessExited
+            | crate::webview::WebViewProcessFailureKind::RenderProcessUnresponsive => {
+                if tab_id == 0 {
+                    close_spare_webview();
+                    handle_event(state_rc, AppEvent::ExtensionPopupProcessFailed);
+                } else {
+                    let is_active = state_rc.borrow().active_tab_id == tab_id;
+                    recover_single_tab(state_rc, tab_id, &format!("ProcessFailed::{kind:?}"), false);
+                    if is_active {
+                        push_toast(state_rc, "Tab process crashed — reloading");
+                    }
+                }
+            }
+            crate::webview::WebViewProcessFailureKind::FrameRenderProcessExited => {
+                if tab_id != 0 {
+                    let (wv_opt, is_active) = {
+                        let st = state_rc.borrow();
+                        let wv = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.webview.clone());
+                        (wv, st.active_tab_id == tab_id)
+                    };
+                    if let Some(wv) = wv_opt {
+                        if !crate::webview::is_webview_alive(&wv) {
+                            recover_single_tab(
+                                state_rc,
+                                tab_id,
+                                "FrameRenderProcessExited with dead WebView2",
+                                false,
+                            );
+                        } else if is_active && !webview_reload(&wv) {
+                            recover_single_tab(
+                                state_rc,
+                                tab_id,
+                                "FrameRenderProcessExited reload failed",
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+            crate::webview::WebViewProcessFailureKind::Other(_) => {}
+        },
+
+        AppEvent::WebViewWindowCloseRequested { tab_id } => {
+            let (is_ext, ctrl_to_close, needs_recover) = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                if tab
+                    .url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("chrome-extension://")
+                {
+                    tab.url = NEWTAB_URL.to_string();
+                    tab.title = default_title_for_url(NEWTAB_URL);
+                    tab.favicon_uri.clear();
+                    tab.is_loading = false;
+                    tab.is_creating = false;
+                    tab.creating_since = None;
+                    tab.awaiting_first_load = false;
+                    tab.can_go_back = false;
+                    tab.can_go_forward = false;
+                    tab.webview = None;
+                    let c = tab.controller.take();
+                    (true, c, false)
+                } else {
+                    let dead = tab
+                        .controller
+                        .as_ref()
+                        .is_some_and(|c| !crate::webview::is_controller_alive(c));
+                    (false, None, dead)
+                }
+            };
+            if let Some(ctrl) = ctrl_to_close {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            if is_ext {
+                refresh_speed_dial_cache(state_rc);
+                layout_webviews(state_rc);
+                push_chrome_state(state_rc);
+            } else if needs_recover {
+                recover_single_tab(
+                    state_rc,
+                    tab_id,
+                    "WindowCloseRequested with dead controller",
+                    false,
+                );
+            }
+        }
+
+        AppEvent::RecoverDeadTab { tab_id } => {
+            recover_single_tab(state_rc, tab_id, "detected dead WebView2 controller", false);
+        }
+
+        AppEvent::ExtensionPopupProcessFailed => {
+            let (old_ctrl, ph, was_visible) = {
+                let mut st = state_rc.borrow_mut();
+                let c = st.ext_popup_controller.take();
+                st.ext_popup_webview = None;
+                let vis = st.ext_popup_visible;
+                st.ext_popup_visible = false;
+                st.ext_popup_ext_id = None;
+                (c, st.ext_popup_hwnd, vis)
+            };
+            if !ph.0.is_null() {
+                crate::overlay::hide_ext_popup_window(ph);
+            }
+            if let Some(ctrl) = old_ctrl {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
+            if was_visible {
+                push_chrome_state(state_rc);
+            }
+        }
+
         AppEvent::TabReady {
             tab_id,
             controller,
@@ -240,6 +414,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
                     tab.is_creating = false;
+                    tab.creating_since = None;
                     // Internal edgey:// pages already render on dark #0c0e13 controller background,
                     // so keep them visible immediately to prevent ever getting stuck hidden.
                     tab.awaiting_first_load = false;
@@ -316,7 +491,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 apply_tab_dev_overrides(&wv_for_nav, &dev, scale);
             }
             resolve_pending_agent_tab_waits(state_rc, tab_id, false);
-            crate::webview::navigate_tab(&wv_for_nav, &nav_url);
+            if !crate::webview::navigate_tab(&wv_for_nav, &nav_url) {
+                recover_single_tab(
+                    state_rc,
+                    tab_id,
+                    "TabReady navigate failed with dead WebView2",
+                    false,
+                );
+                return;
+            }
             layout_webviews(state_rc);
             if activate && !awaiting_first_load {
                 let st = state_rc.borrow();
@@ -996,38 +1179,124 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ExtensionRemove { id } => {
-            let (removed, popup_to_hide) = {
+            let (removed, ext_root) = {
                 let mut st = state_rc.borrow_mut();
+                let root = st.extensions_dir.clone();
                 if let Some(idx) = st
                     .extensions
                     .iter()
                     .position(|e| e.id == id || e.source.store_id() == Some(id.as_str()))
                 {
-                    let rec = st.extensions.remove(idx);
-                    let ph = if st.ext_popup_ext_id.as_deref() == Some(rec.id.as_str()) {
-                        st.ext_popup_visible = false;
-                        st.ext_popup_ext_id = None;
-                        Some(st.ext_popup_hwnd)
-                    } else {
-                        None
-                    };
-                    (Some(rec), ph)
+                    (Some(st.extensions.remove(idx)), root)
                 } else {
-                    (None, None)
+                    (None, root)
                 }
             };
-            if let Some(ph) = popup_to_hide {
-                crate::overlay::hide_ext_popup_window(ph);
-            }
             if let Some(rec) = removed {
-                for p7 in collect_synced_ext_profiles_across_windows() {
-                    crate::webview::profile_remove_extension(&p7, &rec.id);
+                let store_id = rec.source.store_id().map(str::to_string);
+                let mut ctrls_to_close: Vec<ICoreWebView2Controller> = Vec::new();
+                let mut popups_to_hide: Vec<HWND> = Vec::new();
+                let mut affected_windows: Vec<Rc<RefCell<AppState>>> = Vec::new();
+                for win_rc in all_window_states() {
+                    let mut touched_tabs = false;
+                    if let Ok(mut s) = win_rc.try_borrow_mut() {
+                        if let Some(ctrl) = s.ext_popup_controller.take() {
+                            ctrls_to_close.push(ctrl);
+                        }
+                        s.ext_popup_webview = None;
+                        s.ext_popup_visible = false;
+                        s.ext_popup_ext_id = None;
+                        if !s.ext_popup_hwnd.0.is_null() {
+                            popups_to_hide.push(s.ext_popup_hwnd);
+                        }
+                        for tab in &mut s.tabs {
+                            let matches_id = is_extension_url_for_id(&tab.url, &rec.id)
+                                || store_id
+                                    .as_deref()
+                                    .is_some_and(|sid| is_extension_url_for_id(&tab.url, sid));
+                            if matches_id {
+                                tab.url = NEWTAB_URL.to_string();
+                                tab.title = default_title_for_url(NEWTAB_URL);
+                                tab.favicon_uri.clear();
+                                tab.is_loading = false;
+                                tab.is_creating = false;
+                                tab.creating_since = None;
+                                tab.awaiting_first_load = false;
+                                tab.can_go_back = false;
+                                tab.can_go_forward = false;
+                                tab.webview = None;
+                                if let Some(ctrl) = tab.controller.take() {
+                                    ctrls_to_close.push(ctrl);
+                                }
+                                touched_tabs = true;
+                            }
+                        }
+                    }
+                    if touched_tabs {
+                        affected_windows.push(win_rc);
+                    }
                 }
-                // Only delete files managed inside Edgey's extensions directory
+                for ph in popups_to_hide {
+                    crate::overlay::hide_ext_popup_window(ph);
+                }
+                for ctrl in ctrls_to_close {
+                    unsafe {
+                        let _ = ctrl.Close();
+                    }
+                }
+                for win_rc in affected_windows {
+                    refresh_speed_dial_cache(&win_rc);
+                    layout_webviews(&win_rc);
+                    push_chrome_state(&win_rc);
+                }
+
+                let profs = collect_synced_ext_profiles_across_windows();
                 let p = PathBuf::from(&rec.path);
-                let ext_root = state_rc.borrow().extensions_dir.clone();
-                if p.starts_with(&ext_root) {
-                    let _ = std::fs::remove_dir_all(&p);
+                let delete_dir = if p.starts_with(&ext_root) {
+                    Some(p)
+                } else {
+                    None
+                };
+                let spawn_delete = |dir: PathBuf| {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        for _ in 0..5 {
+                            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                    });
+                };
+                if profs.is_empty() {
+                    if let Some(dir) = delete_dir {
+                        spawn_delete(dir);
+                    }
+                } else {
+                    let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(profs.len()));
+                    let dir_for_cb = delete_dir;
+                    let on_done: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            if let Some(dir) = dir_for_cb.clone() {
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(200));
+                                    for _ in 0..5 {
+                                        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(250));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    for p7 in profs {
+                        crate::webview::profile_remove_extension(
+                            &p7,
+                            &rec.id,
+                            Some(on_done.clone()),
+                        );
+                    }
                 }
                 save_and_sync_extensions_across_windows(state_rc, false);
                 broadcast_extensions_status(true, &format!("Removed {}", rec.name));
@@ -1036,6 +1305,29 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ExtensionReload { id } => {
+            let mut popup_ctrls: Vec<ICoreWebView2Controller> = Vec::new();
+            let mut popup_hwnds: Vec<HWND> = Vec::new();
+            for win_rc in all_window_states() {
+                if let Ok(mut s) = win_rc.try_borrow_mut() {
+                    if let Some(ctrl) = s.ext_popup_controller.take() {
+                        popup_ctrls.push(ctrl);
+                    }
+                    s.ext_popup_webview = None;
+                    s.ext_popup_visible = false;
+                    s.ext_popup_ext_id = None;
+                    if !s.ext_popup_hwnd.0.is_null() {
+                        popup_hwnds.push(s.ext_popup_hwnd);
+                    }
+                }
+            }
+            for ph in popup_hwnds {
+                crate::overlay::hide_ext_popup_window(ph);
+            }
+            for ctrl in popup_ctrls {
+                unsafe {
+                    let _ = ctrl.Close();
+                }
+            }
             let info = {
                 let st = state_rc.borrow();
                 st.extensions.iter().find(|e| e.id == id).map(|e| {
@@ -1166,7 +1458,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .find(|t| t.id == st.active_tab_id)
                     .and_then(|t| t.profile_name.clone());
                 let need_recreate = st.ext_popup_webview.is_none()
-                    || st.ext_popup_profile != active_prof;
+                    || st.ext_popup_profile != active_prof
+                    || !st
+                        .ext_popup_controller
+                        .as_ref()
+                        .is_some_and(crate::webview::is_controller_alive)
+                    || !st
+                        .ext_popup_webview
+                        .as_ref()
+                        .is_some_and(crate::webview::is_webview_alive);
                 (
                     popup_url,
                     options_url,
@@ -1228,11 +1528,46 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         active_profile,
                         url,
                     );
+                } else {
+                    recover_browser_process_exit(
+                        state_rc,
+                        "extension popup requested with no environment",
+                        true,
+                    );
+                    return;
                 }
             } else if let Some(wv) = existing_wv {
                 let h = windows_core::HSTRING::from(&url);
-                unsafe {
-                    let _ = wv.Navigate(&h);
+                let nav_res = unsafe { wv.Navigate(&h) };
+                if let Err(err) = nav_res {
+                    if crate::webview::is_webview_dead_hr(err.code().0) {
+                        let dead_ctrl = {
+                            let mut st = state_rc.borrow_mut();
+                            st.ext_popup_webview = None;
+                            st.ext_popup_controller.take()
+                        };
+                        if let Some(ctrl) = dead_ctrl {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        }
+                        if let Some(env) = env_opt {
+                            crate::webview::create_extension_popup_webview(
+                                &env,
+                                popup_hwnd,
+                                owner_hwnd,
+                                active_profile,
+                                url,
+                            );
+                        } else {
+                            recover_browser_process_exit(
+                                state_rc,
+                                "extension popup navigate hit dead WebView2 with no environment",
+                                true,
+                            );
+                            return;
+                        }
+                    }
                 }
             }
             push_chrome_state(state_rc);
@@ -1295,8 +1630,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 handle_event(state_rc, AppEvent::AddTorrentSource(raw));
                 return;
             }
-            let (wv_opt, old_ctrl_to_close, target, active_id) = {
+            let (wv_opt, old_ctrl_to_close, target, active_id, env_is_none) = {
                 let mut st = state_rc.borrow_mut();
+                let env_none = st.environment.is_none();
                 let target = resolve_input_with_keywords(&raw, &st.search_keywords);
                 let active_id = st.active_tab_id;
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == active_id) else {
@@ -1312,12 +1648,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     tab.blocked_breakdown.clear();
                     tab.blocked_domains.clear();
                     tab.is_loading = false;
+                    tab.is_creating = false;
+                    tab.creating_since = None;
                     tab.can_go_back = false;
                     tab.can_go_forward = false;
                     tab.awaiting_first_load = false;
                     tab.webview = None;
                     let old_ctrl = tab.controller.take();
-                    (None, old_ctrl, target, active_id)
+                    (None, old_ctrl, target, active_id, env_none)
                 } else {
                     if is_internal_url(&target) {
                         tab.title = default_title_for_url(&target);
@@ -1325,7 +1663,17 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         tab.blocked_breakdown.clear();
                         tab.blocked_domains.clear();
                     }
-                    (tab.webview.clone(), None, target, active_id)
+                    let stuck = tab.webview.is_none()
+                        && tab.is_creating
+                        && (tab.controller.is_none()
+                            || tab
+                                .creating_since
+                                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(2)));
+                    if stuck {
+                        tab.is_creating = false;
+                        tab.creating_since = None;
+                    }
+                    (tab.webview.clone(), None, target, active_id, env_none)
                 }
             };
             if let Some(ctrl) = old_ctrl_to_close {
@@ -1337,7 +1685,20 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 refresh_speed_dial_cache(state_rc);
                 layout_webviews(state_rc);
             } else if let Some(wv) = wv_opt {
-                crate::webview::navigate_tab(&wv, &target);
+                if !crate::webview::navigate_tab(&wv, &target) {
+                    recover_single_tab(
+                        state_rc,
+                        active_id,
+                        "NavigateInput hit dead WebView2",
+                        true,
+                    );
+                }
+            } else if env_is_none {
+                recover_browser_process_exit(
+                    state_rc,
+                    "NavigateInput with no WebView2 environment",
+                    true,
+                );
             } else {
                 ensure_tab_loaded(state_rc, active_id);
                 layout_webviews(state_rc);
@@ -1348,56 +1709,140 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::GoBack => {
+            let active_id = state_rc.borrow().active_tab_id;
             if let Some(wv) = active_webview(state_rc) {
-                webview_go_back(&wv);
+                if !webview_go_back(&wv) {
+                    recover_single_tab(state_rc, active_id, "GoBack hit dead WebView2", true);
+                }
             }
         }
 
         AppEvent::GoForward => {
+            let active_id = state_rc.borrow().active_tab_id;
             if let Some(wv) = active_webview(state_rc) {
-                webview_go_forward(&wv);
+                if !webview_go_forward(&wv) {
+                    recover_single_tab(state_rc, active_id, "GoForward hit dead WebView2", true);
+                }
             }
         }
 
         AppEvent::ReloadOrStop => {
-            let action = {
+            let info = {
                 let st = state_rc.borrow();
+                let active_id = st.active_tab_id;
+                let has_env = st.environment.is_some();
                 st.tabs
                     .iter()
-                    .find(|t| t.id == st.active_tab_id)
-                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.is_loading, t.url.clone())))
+                    .find(|t| t.id == active_id)
+                    .map(|t| (active_id, t.webview.clone(), t.is_loading, t.url.clone(), has_env))
             };
-            if let Some((wv, loading, url)) = action {
-                if loading {
-                    webview_stop(&wv);
-                } else if url.starts_with("edgey://") {
-                    crate::webview::navigate_tab(&wv, &url);
+            if let Some((active_id, wv_opt, loading, url, has_env)) = info {
+                if url == NEWTAB_URL {
+                    refresh_speed_dial_cache(state_rc);
+                } else if let Some(wv) = wv_opt {
+                    let ok = if loading {
+                        webview_stop(&wv)
+                    } else if url.starts_with("edgey://") {
+                        crate::webview::navigate_tab(&wv, &url)
+                    } else {
+                        webview_reload(&wv)
+                    };
+                    if !ok {
+                        recover_single_tab(
+                            state_rc,
+                            active_id,
+                            "ReloadOrStop hit dead WebView2",
+                            true,
+                        );
+                    }
                 } else {
-                    webview_reload(&wv);
+                    let stale_ctrl = {
+                        let mut st = state_rc.borrow_mut();
+                        st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
+                            t.is_creating = false;
+                            t.creating_since = None;
+                            t.sleep_state = TabSleepState::Active;
+                            t.controller.take()
+                        })
+                    };
+                    if let Some(ctrl) = stale_ctrl {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    if !has_env {
+                        recover_browser_process_exit(
+                            state_rc,
+                            "ReloadOrStop with no WebView2 environment",
+                            true,
+                        );
+                    } else {
+                        ensure_tab_loaded(state_rc, active_id);
+                        layout_webviews(state_rc);
+                        push_chrome_state(state_rc);
+                    }
                 }
             }
         }
 
         AppEvent::Reload => {
-            let target = {
+            let info = {
                 let st = state_rc.borrow();
+                let active_id = st.active_tab_id;
+                let has_env = st.environment.is_some();
                 st.tabs
                     .iter()
-                    .find(|t| t.id == st.active_tab_id)
-                    .and_then(|t| t.webview.clone().map(|wv| (wv, t.url.clone())))
+                    .find(|t| t.id == active_id)
+                    .map(|t| (active_id, t.webview.clone(), t.url.clone(), has_env))
             };
-            if let Some((wv, url)) = target {
-                if url.starts_with("edgey://") {
-                    crate::webview::navigate_tab(&wv, &url);
+            if let Some((active_id, wv_opt, url, has_env)) = info {
+                if url == NEWTAB_URL {
+                    refresh_speed_dial_cache(state_rc);
+                } else if let Some(wv) = wv_opt {
+                    let ok = if url.starts_with("edgey://") {
+                        crate::webview::navigate_tab(&wv, &url)
+                    } else {
+                        webview_reload(&wv)
+                    };
+                    if !ok {
+                        recover_single_tab(state_rc, active_id, "Reload hit dead WebView2", true);
+                    }
                 } else {
-                    webview_reload(&wv);
+                    let stale_ctrl = {
+                        let mut st = state_rc.borrow_mut();
+                        st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
+                            t.is_creating = false;
+                            t.creating_since = None;
+                            t.sleep_state = TabSleepState::Active;
+                            t.controller.take()
+                        })
+                    };
+                    if let Some(ctrl) = stale_ctrl {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    if !has_env {
+                        recover_browser_process_exit(
+                            state_rc,
+                            "Reload with no WebView2 environment",
+                            true,
+                        );
+                    } else {
+                        ensure_tab_loaded(state_rc, active_id);
+                        layout_webviews(state_rc);
+                        push_chrome_state(state_rc);
+                    }
                 }
             }
         }
 
         AppEvent::Stop => {
+            let active_id = state_rc.borrow().active_tab_id;
             if let Some(wv) = active_webview(state_rc) {
-                webview_stop(&wv);
+                if !webview_stop(&wv) {
+                    recover_single_tab(state_rc, active_id, "Stop hit dead WebView2", true);
+                }
             }
         }
 
@@ -2965,7 +3410,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.webview.clone()
             };
             if let Some(wv) = wv {
-                crate::webview::navigate_tab(&wv, &https_url);
+                if !crate::webview::navigate_tab(&wv, &https_url) {
+                    recover_single_tab(
+                        state_rc,
+                        tab_id,
+                        "HttpsUpgrade navigate hit dead WebView2",
+                        false,
+                    );
+                }
             }
             push_chrome_state(state_rc);
         }
@@ -2984,7 +3436,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.webview.clone()
             };
             if let Some(wv) = wv {
-                crate::webview::navigate_tab(&wv, &url);
+                if !crate::webview::navigate_tab(&wv, &url) {
+                    recover_single_tab(
+                        state_rc,
+                        tab_id,
+                        "AllowHttpHost navigate hit dead WebView2",
+                        false,
+                    );
+                }
             }
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
@@ -3097,6 +3556,38 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             if any_tab_changed {
                 push_chrome_state(state_rc);
+            }
+            let watchdog_recover = {
+                let st = state_rc.borrow();
+                let active_id = st.active_tab_id;
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == active_id && t.url != NEWTAB_URL)
+                    .and_then(|tab| {
+                        if st.environment.is_none() {
+                            if !is_env_recovery_in_flight() {
+                                Some((st.hwnd, active_id))
+                            } else {
+                                None
+                            }
+                        } else if (tab.controller.is_none()
+                            && (!tab.is_creating
+                                || tab.creating_since.is_some_and(|t| {
+                                    t.elapsed() >= std::time::Duration::from_secs(12)
+                                })))
+                            || tab
+                                .controller
+                                .as_ref()
+                                .is_some_and(|c| !crate::webview::is_controller_alive(c))
+                        {
+                            Some((st.hwnd, active_id))
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some((hwnd, tab_id)) = watchdog_recover {
+                enqueue_event_for(hwnd, AppEvent::RecoverDeadTab { tab_id });
             }
         }
 
@@ -4310,7 +4801,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 })
             };
             if let Some(wv) = wv {
-                crate::webview::navigate_tab(&wv, &cleaned_url);
+                if !crate::webview::navigate_tab(&wv, &cleaned_url) {
+                    recover_single_tab(
+                        state_rc,
+                        tab_id,
+                        "TrackingStrippedNavigate hit dead WebView2",
+                        false,
+                    );
+                }
             }
         }
 

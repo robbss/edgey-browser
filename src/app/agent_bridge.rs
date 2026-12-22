@@ -980,7 +980,11 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                     deadline: Instant::now() + std::time::Duration::from_millis(timeout_ms),
                 });
             }
-            crate::webview::navigate_tab(&wv, &url);
+            if !crate::webview::navigate_tab(&wv, &url) {
+                recover_single_tab(state_rc, tab_id, "agent navigate hit dead WebView2", false);
+                rpc.reply_err("WebView2 instance died; recovering tab. Please retry.");
+                return;
+            }
             if wait_until != "load" {
                 rpc.reply_ok(serde_json::json!({ "ok": true, "tab_id": tab_id, "url": url }));
             }
