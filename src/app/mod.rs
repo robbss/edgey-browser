@@ -946,6 +946,9 @@ pub enum AppEvent {
         width: f32,
         height: f32,
     },
+    ExtensionActionFallback {
+        id: String,
+    },
     HideExtensionPopup,
     ExtensionRegisteredInProfile {
         lookup_key: String,

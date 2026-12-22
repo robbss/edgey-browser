@@ -2988,6 +2988,13 @@ pub fn inject_auto_formatter(webview: &ICoreWebView2) {
     }
 }
 
+pub fn inject_cws_hook(webview: &ICoreWebView2) {
+    let h = HSTRING::from(CWS_INJECT_JS);
+    unsafe {
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
 pub fn post_string_to_webview(webview: &ICoreWebView2, text: &str) {
     let h = HSTRING::from(text);
     unsafe {
@@ -3071,8 +3078,28 @@ pub fn profile_add_extension(
     desired_enabled: bool,
     lookup_key: String,
 ) {
+    profile_add_extension_with_cb(
+        profile,
+        owner_hwnd,
+        folder_path,
+        desired_enabled,
+        lookup_key,
+        None,
+    );
+}
+
+fn profile_add_extension_with_cb(
+    profile: &ICoreWebView2Profile7,
+    owner_hwnd: HWND,
+    folder_path: &str,
+    desired_enabled: bool,
+    lookup_key: String,
+    on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     let owner_raw = owner_hwnd.0 as isize;
     let folder_h = HSTRING::from(folder_path);
+    let once = OnceCallback::new(on_done);
+    let once_sync = once.clone();
     let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
         guard_com_callback("ProfileAddBrowserExtensionCompletedHandler", || {
         let owner = HWND(owner_raw as *mut _);
@@ -3086,6 +3113,7 @@ pub fn profile_add_extension(
                     error: Some(format!("AddBrowserExtension failed: {hr:?}")),
                 },
             );
+            once.fire();
             return Ok(());
         }
         let Some(ext) = ext else {
@@ -3098,6 +3126,7 @@ pub fn profile_add_extension(
                     error: Some("WebView2 returned no extension handle".to_string()),
                 },
             );
+            once.fire();
             return Ok(());
         };
         let mut id_pw = windows_core::PWSTR::null();
@@ -3125,11 +3154,16 @@ pub fn profile_add_extension(
                 error: None,
             },
         );
+        once.fire();
         Ok(())
             })
     }));
-    unsafe {
-        let _ = profile.AddBrowserExtension(&folder_h, &handler);
+    let sync_res = unsafe { profile.AddBrowserExtension(&folder_h, &handler) };
+    if let Err(err) = sync_res {
+        log_webview_error(&format!(
+            "AddBrowserExtension sync failed for {folder_path}: {err:?}"
+        ));
+        once_sync.fire();
     }
 }
 
@@ -3296,16 +3330,28 @@ pub fn profile_reinstall_extension(
 
 /// Synchronizes a WebView2 profile so its installed extensions match `desired`
 /// `(lookup_key, runtime_id, folder_path, enabled)`.
+/// When `on_complete` is provided, it runs once after all missing extensions finish registering
+/// (or immediately if none needed to be added or enumeration failed).
 pub fn profile_sync_extensions(
     profile: &ICoreWebView2Profile7,
     owner_hwnd: HWND,
     desired: Vec<(String, String, String, bool)>,
+    on_complete: Option<Box<dyn FnOnce()>>,
 ) {
     let p_clone = profile.clone();
     let owner_raw = owner_hwnd.0 as isize;
+    type OnCompleteSlot = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+    let cb_slot: OnCompleteSlot = std::rc::Rc::new(std::cell::RefCell::new(on_complete));
+    let cb_sync = cb_slot.clone();
+    let fire_cb = move |slot: &OnCompleteSlot| {
+        if let Some(f) = slot.borrow_mut().take() {
+            f();
+        }
+    };
     let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list| {
         guard_com_callback("ProfileGetBrowserExtensionsCompletedHandler", || {
         if hr.is_err() {
+            fire_cb(&cb_slot);
             return Ok(());
         }
         let owner = HWND(owner_raw as *mut _);
@@ -3343,6 +3389,7 @@ pub fn profile_sync_extensions(
             }
         }
 
+        let mut to_add: Vec<(String, String, bool)> = Vec::new();
         for (lookup_key, runtime_id, folder_path, want_enabled) in desired {
             if let Some((ext, cur_enabled)) = installed.get(&runtime_id) {
                 if *cur_enabled != want_enabled {
@@ -3352,24 +3399,150 @@ pub fn profile_sync_extensions(
                     }
                 }
             } else {
-                profile_add_extension(
+                to_add.push((lookup_key, folder_path, want_enabled));
+            }
+        }
+        if to_add.is_empty() {
+            fire_cb(&cb_slot);
+        } else {
+            // Note: WebView2 COM callbacks run on the UI STA thread; track remaining adds with Rc<Cell<usize>>.
+            let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(to_add.len()));
+            let cb_for_adds = cb_slot.clone();
+            let done_flag = Arc::new(AtomicBool::new(false));
+            // Enqueue a self-owned completion trigger on the owner window if needed, or run directly on STA.
+            struct SendSlot(OnCompleteSlot);
+            // SAFETY: WebView2 profile callbacks are always invoked on the creating UI STA thread.
+            unsafe impl Send for SendSlot {}
+            unsafe impl Sync for SendSlot {}
+            let send_slot = Arc::new(SendSlot(cb_for_adds));
+            let on_each: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && done_flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    if let Some(f) = send_slot.0.borrow_mut().take() {
+                        f();
+                    }
+                }
+            });
+            for (lookup_key, folder_path, want_enabled) in to_add {
+                profile_add_extension_with_cb(
                     &p_clone,
                     owner,
                     &folder_path,
                     want_enabled,
                     lookup_key,
+                    Some(on_each.clone()),
                 );
             }
         }
         Ok(())
             })
     }));
+    let sync_res = unsafe { profile.GetBrowserExtensions(&handler) };
+    if let Err(err) = sync_res {
+        log_webview_error(&format!("profile_sync_extensions GetBrowserExtensions sync failed: {err:?}"));
+        if let Some(f) = cb_sync.borrow_mut().take() {
+            f();
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTabSummary {
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+    pub pinned: bool,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveTabContextForExt {
+    pub has_web_view: bool,
+    pub url: String,
+    pub title: String,
+    pub index: usize,
+    pub tabs: Vec<ExtTabSummary>,
+}
+
+thread_local! {
+    static EXT_POPUP_CTX_SCRIPT_ID: std::cell::RefCell<std::collections::HashMap<isize, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn build_ext_active_tab_context_script(active_ctx: &ActiveTabContextForExt) -> String {
+    let json = serde_json::to_string(active_ctx).unwrap_or_else(|_| "null".to_string());
+    format!(
+        "window.__edgeyActiveTabContext = {json};\nif (typeof window.__edgeyPushActiveTabContext === 'function') {{ window.__edgeyPushActiveTabContext(); }}"
+    )
+}
+
+/// Replaces the preloaded active-tab context script on the extension popup WebView2
+/// and navigates to `url` once the preload script is registered.
+pub fn navigate_extension_popup_with_context(
+    popup_hwnd: HWND,
+    webview: &ICoreWebView2,
+    url: &str,
+    active_ctx: &ActiveTabContextForExt,
+) -> bool {
+    let key = popup_hwnd.0 as isize;
+    let old_id = EXT_POPUP_CTX_SCRIPT_ID.with(|m| m.borrow_mut().remove(&key));
+    if let Some(id) = old_id {
+        let h = HSTRING::from(id);
+        unsafe {
+            let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&h);
+        }
+    }
+    let script = build_ext_active_tab_context_script(active_ctx);
+    let script_h = HSTRING::from(script);
+    let wv_for_nav = webview.clone();
+    let url_owned = url.to_string();
+    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+        move |hr, id_str| {
+            guard_com_callback("AddScriptToExecuteOnDocumentCreated(ExtCtx)", || {
+                if hr.is_ok() && !id_str.is_empty() {
+                    EXT_POPUP_CTX_SCRIPT_ID.with(|m| {
+                        m.borrow_mut().insert(key, id_str);
+                    });
+                }
+                let url_h = HSTRING::from(&url_owned);
+                unsafe {
+                    let _ = wv_for_nav.Navigate(&url_h);
+                }
+                Ok(())
+            })
+        },
+    ));
+    let sync_res = unsafe { webview.AddScriptToExecuteOnDocumentCreated(&script_h, &handler) };
+    if let Err(err) = sync_res {
+        if is_webview_dead_hr(err.code().0) {
+            return false;
+        }
+        let url_h = HSTRING::from(url);
+        let nav_res = unsafe { webview.Navigate(&url_h) };
+        if let Err(nerr) = nav_res {
+            if is_webview_dead_hr(nerr.code().0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn reset_extension_popup_to_blank(webview: &ICoreWebView2) {
+    let blank = HSTRING::from("about:blank");
     unsafe {
-        let _ = profile.GetBrowserExtensions(&handler);
+        let _ = webview.Navigate(&blank);
     }
 }
 
 const EXT_POPUP_RESIZE_JS: &str = r#"(function(){
+  if (!location.href.startsWith('chrome-extension://')) return;
+  if (location.pathname.endsWith('/edgey_action_trigger.html')) return;
   if (window.__edgeyExtResizeInstalled) return;
   window.__edgeyExtResizeInstalled = true;
   let lastW = 0, lastH = 0, timer = 0;
@@ -3389,17 +3562,24 @@ const EXT_POPUP_RESIZE_JS: &str = r#"(function(){
   function schedule() {
     if (!timer) timer = setTimeout(sendSize, 40);
   }
-  if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(schedule);
-    if (document.documentElement) ro.observe(document.documentElement);
-    if (document.body) ro.observe(document.body);
+  function attach() {
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(schedule);
+      if (document.documentElement) ro.observe(document.documentElement);
+      if (document.body) ro.observe(document.body);
+    }
+    if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+      new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+    }
+    schedule();
+    setTimeout(sendSize, 180);
   }
-  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', attach, { once: true });
+  } else {
+    attach();
   }
   window.addEventListener('load', schedule);
-  schedule();
-  setTimeout(sendSize, 180);
 })();"#;
 
 pub fn create_extension_popup_webview(
@@ -3408,6 +3588,8 @@ pub fn create_extension_popup_webview(
     owner_hwnd: HWND,
     profile_name: Option<String>,
     url: String,
+    active_ctx: ActiveTabContextForExt,
+    show_visible: bool,
 ) {
     let owner_raw = owner_hwnd.0 as isize;
     let popup_raw = popup_hwnd.0 as isize;
@@ -3446,7 +3628,11 @@ pub fn create_extension_popup_webview(
                 let mut rc = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(popup, &mut rc);
                 let _ = controller.SetBounds(rc);
-                let _ = controller.SetIsVisible(true);
+                let _ = controller.SetIsVisible(show_visible);
+                let shim_h = HSTRING::from(crate::extensions::EXT_COMPAT_SHIM_JS);
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&shim_h, None);
+                let resize_h = HSTRING::from(EXT_POPUP_RESIZE_JS);
+                let _ = webview.AddScriptToExecuteOnDocumentCreated(&resize_h, None);
             }
 
             let mut tok = 0i64;
@@ -3474,15 +3660,54 @@ pub fn create_extension_popup_webview(
                 }
                 let raw = take_pwstr(pw);
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if v.get("type").and_then(|t| t.as_str()) == Some("ext_popup_resize") {
-                        let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                        let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                        if w.is_finite() && h.is_finite() && w > 20.0 && h > 20.0 {
-                            enqueue_event_for(
-                                owner,
-                                AppEvent::ExtensionPopupResize { width: w, height: h },
-                            );
+                    match v.get("type").and_then(|t| t.as_str()) {
+                        Some("ext_popup_resize") => {
+                            let w = v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                            let h = v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                            if w.is_finite() && h.is_finite() && w > 20.0 && h > 20.0 {
+                                enqueue_event_for(
+                                    owner,
+                                    AppEvent::ExtensionPopupResize { width: w, height: h },
+                                );
+                            }
                         }
+                        Some("ext_open_tab") => {
+                            let target_url = v
+                                .get("url")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let activate = v
+                                .get("active")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(true);
+                            if !target_url.is_empty() {
+                                enqueue_event_for(
+                                    owner,
+                                    AppEvent::NewTab {
+                                        url: target_url,
+                                        activate,
+                                    },
+                                );
+                                if activate {
+                                    enqueue_event_for(owner, AppEvent::HideExtensionPopup);
+                                }
+                            }
+                        }
+                        Some("ext_action_fallback") => {
+                            if let Some(ext_id) = v.get("extId").and_then(|x| x.as_str()) {
+                                if !ext_id.is_empty() {
+                                    enqueue_event_for(
+                                        owner,
+                                        AppEvent::ExtensionActionFallback {
+                                            id: ext_id.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
@@ -3582,10 +3807,7 @@ pub fn create_extension_popup_webview(
                 let _ = webview.add_WindowCloseRequested(&wcr_handler, &mut tok);
             }
 
-            let url_h = HSTRING::from(&url);
-            unsafe {
-                let _ = webview.Navigate(&url_h);
-            }
+            let _ = navigate_extension_popup_with_context(popup, &webview, &url, &active_ctx);
             enqueue_event_for(
                 owner,
                 AppEvent::ExtensionPopupReady {
@@ -5153,5 +5375,442 @@ mod tests {
         assert!(FORMAT_JS.contains("BUCKET_SIZE"));
         assert!(FORMAT_JS.contains("MAX_SCROLL_H"));
         assert!(FORMAT_JS.contains("content-visibility: auto"));
+    }
+
+    #[test]
+    fn cws_inject_js_handles_spa_multiple_mains_and_reentry() {
+        assert!(CWS_INJECT_JS.contains("querySelectorAll('main')"));
+        assert!(CWS_INJECT_JS.contains("function isVisible("));
+        assert!(CWS_INJECT_JS.contains("window.__edgeyCwsSync"));
+        assert!(CWS_INJECT_JS.contains("navigatesuccess"));
+    }
+
+    #[test]
+    fn ext_compat_shim_and_context_script_are_well_formed() {
+        let shim = crate::extensions::EXT_COMPAT_SHIM_JS;
+        assert!(shim.contains("__edgeyExtShimInstalled"));
+        assert!(shim.contains("resolveTabsAndActive"));
+        assert!(shim.contains("__edgeyPushActiveTabContext"));
+        let ctx = ActiveTabContextForExt {
+            has_web_view: true,
+            url: "https://example.com/page".to_string(),
+            title: "Example Page".to_string(),
+            index: 0,
+            tabs: vec![ExtTabSummary {
+                url: "https://example.com/page".to_string(),
+                title: "Example Page".to_string(),
+                active: true,
+                pinned: false,
+                index: 0,
+            }],
+        };
+        let script = build_ext_active_tab_context_script(&ctx);
+        assert!(script.contains("\"hasWebView\":true"));
+        assert!(script.contains("https://example.com/page"));
+    }
+
+    #[test]
+    #[ignore = "requires live WebView2 runtime; run with --ignored --nocapture"]
+    fn test_extension_page_access_live() {
+        use std::cell::RefCell;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        use webview2_com::ExecuteScriptCompletedHandler;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW,
+            ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOW, WNDCLASSW, WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW,
+        };
+        use windows_core::w;
+
+        fn pump_until(pred: &dyn Fn() -> bool, timeout: Duration) -> bool {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < timeout {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if pred() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pred()
+        }
+
+        fn pump_for(dur: Duration) {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < dur {
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn create_env(udf: &Path) -> ICoreWebView2Environment {
+            let opts = CoreWebView2EnvironmentOptions::default();
+            unsafe {
+                opts.set_are_browser_extensions_enabled(true);
+            }
+            let out: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
+            let cb = out.clone();
+            let eh = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, e| {
+                assert!(hr.is_ok(), "env err: {hr:?}");
+                *cb.borrow_mut() = e;
+                Ok(())
+            }));
+            let opts_iface = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions::from(opts);
+            unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &HSTRING::from(udf.to_string_lossy().as_ref()),
+                    &opts_iface,
+                    &eh,
+                )
+                .unwrap();
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let env_val = out.borrow_mut().take().expect("env creation timed out");
+            env_val
+        }
+
+        fn create_ctrl(env: &ICoreWebView2Environment, hwnd: HWND) -> (ICoreWebView2Controller, ICoreWebView2) {
+            let out: Rc<RefCell<Option<ICoreWebView2Controller>>> = Rc::new(RefCell::new(None));
+            let cb = out.clone();
+            let ch = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, c| {
+                assert!(hr.is_ok(), "ctrl err: {hr:?}");
+                *cb.borrow_mut() = c;
+                Ok(())
+            }));
+            unsafe {
+                env.CreateCoreWebView2Controller(hwnd, &ch).unwrap();
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(12));
+            let ctrl = out.borrow_mut().take().expect("ctrl creation timed out");
+            let wv = unsafe { ctrl.CoreWebView2().unwrap() };
+            (ctrl, wv)
+        }
+
+        // Tiny local HTTP server so the test does not depend on external internet access.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local http");
+        let port = listener.local_addr().unwrap().port();
+        let server_url = format!("http://127.0.0.1:{port}/hello");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = "<!doctype html><html><head><title>Edgey Live Test Page</title></head><body><h1 id=\"hdr\">Original</h1></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!("edgey_ext_live_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let udf = base.join("udf");
+        let ext_dir = base.join("ext");
+        std::fs::create_dir_all(&udf).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+  "manifest_version": 3,
+  "name": "Edgey Compat Probe",
+  "version": "1.0.0",
+  "permissions": ["activeTab", "scripting"],
+  "background": { "service_worker": "bg.js" },
+  "action": { "default_popup": "popup.html" }
+}"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ext_dir.join("bg.js"),
+            r#"
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === 'sw_probe') {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      sendResponse({ tabs: (tabs || []).map(t => ({ id: t.id, url: t.url, title: t.title, active: t.active })) });
+    });
+    return true;
+  }
+  return false;
+});
+chrome.action.onClicked.addListener((tab) => {
+  if (tab && tab.id) {
+    chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => { document.body.setAttribute('data-action-clicked', '1'); }
+    });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ext_dir.join("popup.html"),
+            r#"<!doctype html><html><head><meta charset="utf-8"><script src="popup.js"></script></head><body>Probe</body></html>"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ext_dir.join("popup.js"),
+            r#"
+window.__probeResult = { stage: 'start' };
+(async () => {
+  try {
+    const tabs = await new Promise((resolve) => chrome.tabs.query({ active: true, currentWindow: true }, resolve));
+    const active = tabs && tabs[0];
+    if (!active) {
+      window.__probeResult = { stage: 'no_active', tabs };
+      return;
+    }
+    const execRes = await chrome.scripting.executeScript({
+      target: { tabId: active.id },
+      func: () => {
+        document.body.setAttribute('data-popup-injected', '1');
+        return document.title;
+      }
+    });
+    const swRes = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'sw_probe' }, (resp) => resolve({ resp, err: chrome.runtime.lastError && chrome.runtime.lastError.message }));
+    });
+    window.__probeResult = {
+      stage: 'done',
+      popupTab: { id: active.id, url: active.url, title: active.title, active: active.active },
+      execResult: execRes && execRes[0] && execRes[0].result,
+      swRes
+    };
+  } catch (e) {
+    window.__probeResult = { stage: 'error', error: String(e && e.stack || e) };
+  }
+})();
+"#,
+        )
+        .unwrap();
+
+        let patched = crate::extensions::apply_webview2_compat_patches(&ext_dir).unwrap();
+        assert!(patched, "expected compat patches to modify temp extension");
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+        let cls = w!("EdgeyExtLiveTestWnd");
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: cls,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        }
+        let page_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("ext-live-page"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -2000,
+                -2000,
+                800,
+                600,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+        let popup_hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("ext-live-popup"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                -2000,
+                -2000,
+                400,
+                300,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap()
+        };
+        unsafe {
+            let _ = ShowWindow(page_hwnd, SW_SHOW);
+            let _ = ShowWindow(popup_hwnd, SW_SHOW);
+        }
+
+        let env = create_env(&udf);
+        let (page_ctrl, page_wv) = create_ctrl(&env, page_hwnd);
+        let (popup_ctrl, popup_wv) = create_ctrl(&env, popup_hwnd);
+        unsafe {
+            let _ = page_ctrl.SetBounds(RECT { left: 0, top: 0, right: 800, bottom: 600 });
+            let _ = page_ctrl.SetIsVisible(true);
+            let _ = popup_ctrl.SetBounds(RECT { left: 0, top: 0, right: 400, bottom: 300 });
+            let _ = popup_ctrl.SetIsVisible(true);
+        }
+
+        // Load patched extension into profile
+        let (_pname, profile7) = get_webview_profile7(&page_wv).expect("profile7 missing");
+        let ext_id_out: Rc<RefCell<Option<Result<String, String>>>> = Rc::new(RefCell::new(None));
+        let ext_id_cb = ext_id_out.clone();
+        let add_h = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+            if let Err(e) = hr {
+                *ext_id_cb.borrow_mut() = Some(Err(format!("{e:?}")));
+            } else if let Some(ext) = ext {
+                let mut pw = windows_core::PWSTR::null();
+                let id = if unsafe { ext.Id(&mut pw) }.is_ok() {
+                    take_pwstr(pw)
+                } else {
+                    String::new()
+                };
+                *ext_id_cb.borrow_mut() = Some(Ok(id));
+            } else {
+                *ext_id_cb.borrow_mut() = Some(Err("no ext".to_string()));
+            }
+            Ok(())
+        }));
+        unsafe {
+            profile7
+                .AddBrowserExtension(&HSTRING::from(ext_dir.to_string_lossy().as_ref()), &add_h)
+                .unwrap();
+        }
+        pump_until(&|| ext_id_out.borrow().is_some(), Duration::from_secs(12));
+        let ext_id = ext_id_out
+            .borrow()
+            .clone()
+            .expect("AddBrowserExtension timed out")
+            .expect("AddBrowserExtension failed");
+        println!("[ext-live] installed id={ext_id}");
+
+        // Navigate page WebView2 to local HTTP test server
+        let nav_done: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let nav_cb = nav_done.clone();
+        let mut tok = 0i64;
+        let nh = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            *nav_cb.borrow_mut() = true;
+            Ok(())
+        }));
+        unsafe {
+            page_wv.add_NavigationCompleted(&nh, &mut tok).unwrap();
+            page_wv.Navigate(&HSTRING::from(&server_url)).unwrap();
+        }
+        pump_until(&|| *nav_done.borrow(), Duration::from_secs(10));
+        pump_for(Duration::from_millis(500));
+
+        let ctx = ActiveTabContextForExt {
+            has_web_view: true,
+            url: server_url.clone(),
+            title: "Edgey Live Test Page".to_string(),
+            index: 0,
+            tabs: vec![ExtTabSummary {
+                url: server_url.clone(),
+                title: "Edgey Live Test Page".to_string(),
+                active: true,
+                pinned: false,
+                index: 0,
+            }],
+        };
+
+        // Install shim preload on popup WebView2 and navigate to popup.html with context
+        unsafe {
+            let shim_h = HSTRING::from(crate::extensions::EXT_COMPAT_SHIM_JS);
+            popup_wv.AddScriptToExecuteOnDocumentCreated(&shim_h, None).unwrap();
+        }
+        let popup_url = format!("chrome-extension://{ext_id}/popup.html");
+        assert!(navigate_extension_popup_with_context(popup_hwnd, &popup_wv, &popup_url, &ctx));
+
+        let eval_str = |wv: &ICoreWebView2, js: &str| -> String {
+            let out: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let cb = out.clone();
+            let h = ExecuteScriptCompletedHandler::create(Box::new(move |_, json| {
+                *cb.borrow_mut() = Some(json);
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv.ExecuteScript(&HSTRING::from(js), &h);
+            }
+            pump_until(&|| out.borrow().is_some(), Duration::from_secs(5));
+            let res = out.borrow().clone().unwrap_or_default();
+            res
+        };
+
+        let mut probe_json = String::new();
+        for _ in 0..40 {
+            pump_for(Duration::from_millis(200));
+            probe_json = eval_str(&popup_wv, "JSON.stringify(window.__probeResult || null)");
+            if probe_json.contains("\\\"stage\\\":\\\"done\\\"")
+                || probe_json.contains("\\\"stage\\\":\\\"error\\\"")
+                || probe_json.contains("\\\"stage\\\":\\\"no_active\\\"")
+            {
+                break;
+            }
+        }
+        println!("[ext-live] popup probe={probe_json}");
+        let page_marker_popup = eval_str(&page_wv, "document.body.getAttribute('data-popup-injected')");
+        println!("[ext-live] page data-popup-injected={page_marker_popup}");
+
+        // Now trigger action.onClicked via edgey_action_trigger.html
+        let trigger_url = format!("chrome-extension://{ext_id}/edgey_action_trigger.html?extId={ext_id}");
+        assert!(navigate_extension_popup_with_context(popup_hwnd, &popup_wv, &trigger_url, &ctx));
+        let mut page_marker_action = String::new();
+        for _ in 0..30 {
+            pump_for(Duration::from_millis(200));
+            page_marker_action = eval_str(&page_wv, "document.body.getAttribute('data-action-clicked')");
+            if page_marker_action == "\"1\"" {
+                break;
+            }
+        }
+        println!("[ext-live] page data-action-clicked={page_marker_action}");
+
+        unsafe {
+            let _ = popup_ctrl.Close();
+            let _ = page_ctrl.Close();
+            let _ = DestroyWindow(popup_hwnd);
+            let _ = DestroyWindow(page_hwnd);
+        }
+        drop(env);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(
+            probe_json.contains(&server_url),
+            "expected popup chrome.tabs.query to return {server_url}, got {probe_json}"
+        );
+        assert!(
+            probe_json.contains("Edgey Live Test Page"),
+            "expected popup chrome.scripting.executeScript to read document.title, got {probe_json}"
+        );
+        assert_eq!(page_marker_popup, "\"1\"", "expected popup executeScript DOM marker on page");
+        assert_eq!(page_marker_action, "\"1\"", "expected action.onClicked DOM marker on page");
     }
 }

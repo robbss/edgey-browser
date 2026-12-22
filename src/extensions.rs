@@ -21,10 +21,14 @@ use windows_core::{HSTRING, PCWSTR};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const EXT_UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
-const CWS_PROD_VERSION: &str = "134.0.0.0";
+const CWS_PROD_VERSION: &str = "144.0.0.0";
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 const MAX_SINGLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) const EXT_COMPAT_SHIM_JS: &str = include_str!("../assets/ext_compat_shim.js");
+const EXT_ACTION_TRIGGER_JS: &str = include_str!("../assets/ext_action_trigger.js");
+const EXT_ACTION_TRIGGER_HTML: &str = "<!doctype html><meta charset=\"utf-8\"><script src=\"/edgey_ext_shim.js\"></script><script src=\"/edgey_action_trigger.js\"></script>";
 
 static EXT_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -66,6 +70,8 @@ pub struct ExtensionRecord {
     pub pinned: bool,
     pub popup_path: Option<String>,
     pub options_path: Option<String>,
+    #[serde(default)]
+    pub has_background: bool,
     pub icon_data_uri: String,
     pub manifest_version: u32,
     pub installed_at: i64,
@@ -101,6 +107,8 @@ pub struct ParsedManifest {
     pub manifest_version: u32,
     pub popup_path: Option<String>,
     pub options_path: Option<String>,
+    #[serde(default)]
+    pub has_background: bool,
     pub icon_data_uri: String,
 }
 
@@ -379,8 +387,11 @@ pub fn parse_extension_manifest(dir: &Path) -> Result<ParsedManifest, String> {
         .pointer("/action/default_popup")
         .or_else(|| val.pointer("/browser_action/default_popup"))
         .or_else(|| val.pointer("/page_action/default_popup"))
+        .or_else(|| val.pointer("/side_panel/default_path"))
         .and_then(|v| v.as_str())
         .and_then(clean_rel_path);
+
+    let has_background = val.get("background").is_some_and(|v| v.is_object());
 
     let options_path = val
         .pointer("/options_ui/page")
@@ -407,6 +418,7 @@ pub fn parse_extension_manifest(dir: &Path) -> Result<ParsedManifest, String> {
         manifest_version,
         popup_path,
         options_path,
+        has_background,
         icon_data_uri,
     })
 }
@@ -562,6 +574,147 @@ fn inject_manifest_key_if_missing(dir: &Path, pubkey: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
+fn write_if_changed(path: &Path, content: &[u8]) -> Result<bool, String> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent dir for {}: {e}", path.display()))?;
+    }
+    fs::write(path, content)
+        .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Applies WebView2 extension compatibility patches to an Edgey-managed unpacked extension directory.
+/// NEVER call this on user-owned `ExtensionSource::Unpacked` folders.
+pub fn apply_webview2_compat_patches(dir: &Path) -> Result<bool, String> {
+    let mut changed = false;
+    // Remove legacy underscore-prefixed helper files (Chromium reserves leading '_' in extensions).
+    for legacy in [
+        "__edgey_ext_shim.js",
+        "__edgey_action_trigger.html",
+        "__edgey_action_trigger.js",
+        "__edgey_sw_loader.js",
+    ] {
+        let lp = dir.join(legacy);
+        if lp.exists() {
+            let _ = fs::remove_file(&lp);
+            changed = true;
+        }
+    }
+    changed |= write_if_changed(&dir.join("edgey_ext_shim.js"), EXT_COMPAT_SHIM_JS.as_bytes())?;
+    changed |= write_if_changed(
+        &dir.join("edgey_action_trigger.html"),
+        EXT_ACTION_TRIGGER_HTML.as_bytes(),
+    )?;
+    changed |= write_if_changed(
+        &dir.join("edgey_action_trigger.js"),
+        EXT_ACTION_TRIGGER_JS.as_bytes(),
+    )?;
+
+    let manifest_path = dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed reading manifest.json: {e}"))?;
+    let mut val: Value = serde_json::from_str(strip_utf8_bom(&raw))
+        .map_err(|e| format!("Invalid manifest.json: {e}"))?;
+    let Some(obj) = val.as_object_mut() else {
+        return Err("manifest.json root must be a JSON object".to_string());
+    };
+
+    let mut manifest_changed = false;
+    let mv = obj
+        .get("manifest_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3);
+
+    // Patch A: WebView2 has no native activeTab grant, so upgrade activeTab to <all_urls>.
+    let has_active_tab = obj
+        .get("permissions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("activeTab")));
+    if has_active_tab {
+        if mv >= 3 {
+            let hp_val = obj
+                .entry("host_permissions".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(hp) = hp_val.as_array_mut() {
+                if !hp.iter().any(|x| x.as_str() == Some("<all_urls>")) {
+                    hp.push(Value::String("<all_urls>".to_string()));
+                    manifest_changed = true;
+                }
+            }
+        } else if let Some(perms) = obj.get_mut("permissions").and_then(|v| v.as_array_mut()) {
+            if !perms.iter().any(|x| x.as_str() == Some("<all_urls>")) {
+                perms.push(Value::String("<all_urls>".to_string()));
+                manifest_changed = true;
+            }
+        }
+    }
+
+    // Patch B: Preload edgey_ext_shim.js in background service workers / MV2 background scripts.
+    if let Some(bg) = obj.get_mut("background").and_then(|v| v.as_object_mut()) {
+        if let Some(sw_rel_raw) = bg
+            .get("service_worker")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        {
+            if !sw_rel_raw.ends_with("edgey_sw_loader.js") {
+                if let Some(sw_clean) = clean_rel_path(&sw_rel_raw) {
+                    let sw_path = Path::new(&sw_clean);
+                    let file_name = sw_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("background.js");
+                    let parent_rel = sw_path
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or("")
+                        .replace('\\', "/");
+                    let loader_rel = if parent_rel.is_empty() {
+                        "edgey_sw_loader.js".to_string()
+                    } else {
+                        format!("{parent_rel}/edgey_sw_loader.js")
+                    };
+                    let is_module = bg.get("type").and_then(|v| v.as_str()) == Some("module");
+                    let loader_js = if is_module {
+                        format!("import '/edgey_ext_shim.js';\nimport './{file_name}';\n")
+                    } else {
+                        format!("importScripts('/edgey_ext_shim.js', './{file_name}');\n")
+                    };
+                    let loader_fs_path =
+                        dir.join(loader_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    changed |= write_if_changed(&loader_fs_path, loader_js.as_bytes())?;
+                    bg.insert("service_worker".to_string(), Value::String(loader_rel));
+                    manifest_changed = true;
+                }
+            }
+        } else if let Some(scripts) = bg.get_mut("scripts").and_then(|v| v.as_array_mut()) {
+            let already = scripts.iter().any(|s| {
+                s.as_str()
+                    .is_some_and(|p| p.trim_start_matches('/') == "edgey_ext_shim.js")
+            });
+            if !already {
+                scripts.insert(0, Value::String("edgey_ext_shim.js".to_string()));
+                manifest_changed = true;
+            }
+        }
+    }
+
+    if manifest_changed {
+        let serialized = serde_json::to_string_pretty(&val)
+            .map_err(|e| format!("Failed serializing manifest.json: {e}"))?;
+        fs::write(&manifest_path, serialized)
+            .map_err(|e| format!("Failed writing manifest.json: {e}"))?;
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
 fn replace_dir_atomically(src_tmp: &Path, dest_dir: &Path) -> Result<(), String> {
     if dest_dir.exists() {
         let mut backup_os = dest_dir.as_os_str().to_os_string();
@@ -681,6 +834,7 @@ pub fn unpack_crx_or_zip(bytes: &[u8], dest_dir: &Path) -> Result<(), String> {
         if let Some(ref pk) = pubkey {
             let _ = inject_manifest_key_if_missing(&root, pk);
         }
+        let _ = apply_webview2_compat_patches(&root);
         Ok(root)
     })();
 
@@ -1096,6 +1250,7 @@ mod tests {
                 pinned: true,
                 popup_path: Some("popup.html".to_string()),
                 options_path: Some("options.html".to_string()),
+                has_background: false,
                 icon_data_uri: String::new(),
                 manifest_version: 3,
                 installed_at: 100,
@@ -1138,5 +1293,75 @@ mod tests {
         let msgs = load_locale_messages(&base, Some("../../evil"));
         assert_eq!(msgs.get("ok").map(String::as_str), Some("Safe"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_compat_patches_mv3_active_tab_and_sw_loader_idempotent() {
+        let base = std::env::temp_dir().join(format!("edgey_ext_patch_mv3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("scripts")).unwrap();
+        fs::write(base.join("scripts/bg.js"), "console.log('bg');").unwrap();
+        fs::write(
+            base.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Test","version":"1.0","permissions":["activeTab","scripting"],"background":{"service_worker":"scripts/bg.js"}}"#,
+        )
+        .unwrap();
+
+        assert!(apply_webview2_compat_patches(&base).unwrap());
+        assert!(base.join("edgey_ext_shim.js").is_file());
+        assert!(base.join("edgey_action_trigger.html").is_file());
+        assert!(base.join("edgey_action_trigger.js").is_file());
+        assert!(base.join("scripts/edgey_sw_loader.js").is_file());
+        let loader = fs::read_to_string(base.join("scripts/edgey_sw_loader.js")).unwrap();
+        assert_eq!(loader, "importScripts('/edgey_ext_shim.js', './bg.js');\n");
+
+        let v: Value = serde_json::from_str(&fs::read_to_string(base.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            v.pointer("/background/service_worker").and_then(|x| x.as_str()),
+            Some("scripts/edgey_sw_loader.js")
+        );
+        assert!(v.get("host_permissions").and_then(|x| x.as_array()).unwrap().iter().any(|x| x.as_str() == Some("<all_urls>")));
+
+        // Second run must be a no-op
+        assert!(!apply_webview2_compat_patches(&base).unwrap());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_compat_patches_module_sw_and_mv2_and_side_panel() {
+        let base_mod = std::env::temp_dir().join(format!("edgey_ext_patch_mod_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_mod);
+        fs::create_dir_all(&base_mod).unwrap();
+        fs::write(base_mod.join("sw.js"), "export {};").unwrap();
+        fs::write(
+            base_mod.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Mod","version":"1.0","background":{"service_worker":"sw.js","type":"module"},"side_panel":{"default_path":"panel.html"}}"#,
+        )
+        .unwrap();
+        assert!(apply_webview2_compat_patches(&base_mod).unwrap());
+        let loader = fs::read_to_string(base_mod.join("edgey_sw_loader.js")).unwrap();
+        assert_eq!(loader, "import '/edgey_ext_shim.js';\nimport './sw.js';\n");
+        let parsed = parse_extension_manifest(&base_mod).unwrap();
+        assert_eq!(parsed.popup_path.as_deref(), Some("panel.html"));
+        assert!(parsed.has_background);
+        let _ = fs::remove_dir_all(&base_mod);
+
+        let base_mv2 = std::env::temp_dir().join(format!("edgey_ext_patch_mv2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_mv2);
+        fs::create_dir_all(&base_mv2).unwrap();
+        fs::write(
+            base_mv2.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"MV2","version":"1.0","permissions":["activeTab"],"background":{"scripts":["bg.js"]}}"#,
+        )
+        .unwrap();
+        assert!(apply_webview2_compat_patches(&base_mv2).unwrap());
+        let v: Value = serde_json::from_str(&fs::read_to_string(base_mv2.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            v.pointer("/background/scripts/0").and_then(|x| x.as_str()),
+            Some("edgey_ext_shim.js")
+        );
+        assert!(v.get("permissions").and_then(|x| x.as_array()).unwrap().iter().any(|x| x.as_str() == Some("<all_urls>")));
+        assert!(!apply_webview2_compat_patches(&base_mv2).unwrap());
+        let _ = fs::remove_dir_all(&base_mv2);
     }
 }

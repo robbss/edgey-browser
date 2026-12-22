@@ -691,7 +691,32 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         crate::extensions::ExtensionsRegistry::default()
     } else {
         let _ = std::fs::create_dir_all(&extensions_dir);
-        crate::extensions::load_registry(&extensions_meta_path)
+        let mut reg = crate::extensions::load_registry(&extensions_meta_path);
+        let mut reg_changed = false;
+        for ext in &mut reg.extensions {
+            if matches!(ext.source, crate::extensions::ExtensionSource::Unpacked) {
+                continue;
+            }
+            let dir = std::path::Path::new(&ext.path);
+            if dir.starts_with(&extensions_dir) && dir.is_dir() {
+                let patched = crate::extensions::apply_webview2_compat_patches(dir).unwrap_or(false);
+                if patched || ext.popup_path.is_none() {
+                    if let Ok(manifest) = crate::extensions::parse_extension_manifest(dir) {
+                        if ext.popup_path != manifest.popup_path
+                            || ext.has_background != manifest.has_background
+                        {
+                            ext.popup_path = manifest.popup_path;
+                            ext.has_background = manifest.has_background;
+                            reg_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if reg_changed {
+            crate::extensions::save_registry(&extensions_meta_path, &reg);
+        }
+        reg
     };
 
     let tab_groups = storage.list_tab_groups();

@@ -5,11 +5,17 @@
     (host === 'chrome.google.com' && (location.pathname || '').startsWith('/webstore'));
   if (!isCws || window !== window.top) return;
 
-  if (window.__edgeyCwsHookInstalled) return;
+  if (window.__edgeyCwsHookInstalled) {
+    if (typeof window.__edgeyCwsSync === 'function') {
+      window.__edgeyCwsSync();
+    }
+    return;
+  }
   window.__edgeyCwsHookInstalled = true;
 
   const installedIds = new Set();
   const installingIds = new Set();
+  let lastExtId = null;
 
   const MATCH_LABELS = new Set([
     'add to chrome',
@@ -47,16 +53,53 @@
     return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) {
+        return false;
+      }
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+        return false;
+      }
+      if (typeof getComputedStyle === 'function') {
+        const cs = getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
   function setButtonLabel(btn, text) {
     const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT, null);
     let node;
-    let target = null;
+    let matchedNode = null;
+    let longestNode = null;
+    let longestLen = 0;
     while ((node = walker.nextNode())) {
-      if (normText(node.nodeValue).length > 0) {
-        target = node;
+      const nt = normText(node.nodeValue);
+      if (!nt) continue;
+      if (
+        MATCH_LABELS.has(nt) ||
+        nt.includes('chrome') ||
+        nt.includes('edgey') ||
+        nt.includes('install')
+      ) {
+        matchedNode = node;
         break;
       }
+      if (nt.length > longestLen) {
+        longestLen = nt.length;
+        longestNode = node;
+      }
     }
+    const target = matchedNode || longestNode;
     if (target) {
       if (target.nodeValue.trim() !== text) {
         target.nodeValue = text;
@@ -64,39 +107,37 @@
     } else {
       const span = btn.querySelector('span');
       if (span) {
-        span.textContent = text;
-      } else {
+        if (span.textContent !== text) span.textContent = text;
+      } else if (btn.textContent !== text) {
         btn.textContent = text;
       }
     }
-    btn.setAttribute('aria-label', text);
+    if (btn.getAttribute('aria-label') !== text) {
+      btn.setAttribute('aria-label', text);
+    }
   }
 
-  function findInstallButton() {
-    const existing = document.querySelector('[data-edgey-cws-btn="1"]');
-    if (existing && document.contains(existing)) {
-      return existing;
-    }
-
-    const scope = document.querySelector('main') || document.body;
+  function findBestInScope(scope) {
     if (!scope) return null;
-
     const candidates = Array.from(
       scope.querySelectorAll('button, [role="button"], a[role="button"]')
     );
+    const visH1s = Array.from(scope.querySelectorAll('h1')).filter(isVisible);
+    const h1 =
+      visH1s[visH1s.length - 1] ||
+      Array.from(document.querySelectorAll('h1')).filter(isVisible).pop() ||
+      null;
 
-    const h1 = scope.querySelector('h1') || document.querySelector('h1');
     let best = null;
     let bestScore = -1;
-
     for (const el of candidates) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) continue;
+      if (!isVisible(el)) continue;
       const t = normText(el.innerText || el.textContent);
       const aria = normText(el.getAttribute('aria-label'));
       const matched = MATCH_LABELS.has(t) || MATCH_LABELS.has(aria);
       if (!matched) continue;
 
+      const rect = el.getBoundingClientRect();
       let score = 10;
       if (t.includes('chrome') || aria.includes('chrome')) score += 20;
       if (t.includes('edgey') || aria.includes('edgey')) score += 25;
@@ -114,47 +155,82 @@
     return best;
   }
 
+  function findInstallButton(extId) {
+    const existingList = Array.from(document.querySelectorAll('[data-edgey-cws-btn="1"]'));
+    let activeExisting = null;
+    for (const el of existingList) {
+      const sameExt = el.getAttribute('data-edgey-ext-id') === extId;
+      if (isVisible(el) && sameExt && !activeExisting) {
+        activeExisting = el;
+      } else {
+        el.removeAttribute('data-edgey-cws-btn');
+        el.removeAttribute('data-edgey-ext-id');
+      }
+    }
+    if (activeExisting) {
+      return activeExisting;
+    }
+
+    const visibleMains = Array.from(document.querySelectorAll('main')).filter(isVisible);
+    for (let i = visibleMains.length - 1; i >= 0; i--) {
+      const hit = findBestInScope(visibleMains[i]);
+      if (hit) return hit;
+    }
+    return findBestInScope(document.body);
+  }
+
   function syncButton() {
     const extId = extractExtId();
-    if (!extId) return;
+    if (!extId) {
+      lastExtId = null;
+      return;
+    }
+    if (extId !== lastExtId) {
+      lastExtId = extId;
+      send({ type: 'extensions_cws_get_state' });
+    }
 
-    const btn = findInstallButton();
+    const btn = findInstallButton(extId);
     if (!btn) return;
 
     const wasHooked = btn.getAttribute('data-edgey-cws-btn') === '1';
-    btn.setAttribute('data-edgey-cws-btn', '1');
-    btn.setAttribute('data-edgey-ext-id', extId);
+    if (!wasHooked) {
+      btn.setAttribute('data-edgey-cws-btn', '1');
+    }
+    if (btn.getAttribute('data-edgey-ext-id') !== extId) {
+      btn.setAttribute('data-edgey-ext-id', extId);
+    }
 
     const isInstalling = installingIds.has(extId);
     const isInstalled = installedIds.has(extId);
 
     if (isInstalling) {
       setButtonLabel(btn, 'Installing…');
-      btn.setAttribute('aria-disabled', 'true');
-      btn.disabled = true;
-      btn.style.pointerEvents = 'none';
-      btn.style.opacity = '0.78';
-      btn.style.cursor = 'wait';
+      if (btn.getAttribute('aria-disabled') !== 'true') btn.setAttribute('aria-disabled', 'true');
+      if (!btn.disabled) btn.disabled = true;
+      if (btn.style.pointerEvents !== 'none') btn.style.pointerEvents = 'none';
+      if (btn.style.opacity !== '0.78') btn.style.opacity = '0.78';
+      if (btn.style.cursor !== 'wait') btn.style.cursor = 'wait';
     } else {
       const label = isInstalled ? 'Remove from Edgey' : 'Add to Edgey';
       setButtonLabel(btn, label);
-      btn.removeAttribute('disabled');
-      btn.disabled = false;
-      btn.setAttribute('aria-disabled', 'false');
-      btn.style.pointerEvents = 'auto';
-      btn.style.cursor = 'pointer';
-      btn.style.opacity = '1';
+      if (btn.hasAttribute('disabled')) btn.removeAttribute('disabled');
+      if (btn.disabled) btn.disabled = false;
+      if (btn.getAttribute('aria-disabled') !== 'false') btn.setAttribute('aria-disabled', 'false');
+      if (btn.style.pointerEvents !== 'auto') btn.style.pointerEvents = 'auto';
+      if (btn.style.cursor !== 'pointer') btn.style.cursor = 'pointer';
+      if (btn.style.opacity !== '1') btn.style.opacity = '1';
 
       if (!wasHooked || btn.style.backgroundColor === '' || btn.dataset.edgeyStyled === '1') {
-        btn.dataset.edgeyStyled = '1';
+        if (btn.dataset.edgeyStyled !== '1') btn.dataset.edgeyStyled = '1';
         if (isInstalled) {
-          btn.style.backgroundColor = '#2a2f3a';
-          btn.style.color = '#f1f5f9';
+          if (btn.style.backgroundColor !== 'rgb(42, 47, 58)') btn.style.backgroundColor = '#2a2f3a';
+          if (btn.style.color !== 'rgb(241, 245, 249)') btn.style.color = '#f1f5f9';
           btn.style.border = '1px solid rgba(255,255,255,0.18)';
         } else {
-          btn.style.backgroundColor = '#0b57d0';
-          btn.style.color = '#ffffff';
-          btn.style.border = 'none';
+          if (btn.style.backgroundColor !== 'rgb(11, 87, 208)') btn.style.backgroundColor = '#0b57d0';
+          if (btn.style.color !== 'rgb(255, 255, 255)') btn.style.color = '#ffffff';
+          if (btn.style.border !== 'none') btn.style.border = 'none';
         }
       }
     }
@@ -234,13 +310,21 @@
     return res;
   };
   window.addEventListener('popstate', scheduleSync);
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigatesuccess', scheduleSync);
+  }
 
   if (typeof MutationObserver !== 'undefined') {
     const startObserver = () => {
       const root = document.documentElement || document.body;
       if (!root) return;
       const obs = new MutationObserver(scheduleSync);
-      obs.observe(root, { childList: true, subtree: true });
+      obs.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
+      });
     };
     if (document.documentElement) {
       startObserver();
@@ -249,14 +333,16 @@
     }
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  window.__edgeyCwsSync = () => {
     syncButton();
     send({ type: 'extensions_cws_get_state' });
-  });
-  window.addEventListener('load', () => {
-    syncButton();
-    send({ type: 'extensions_cws_get_state' });
-  });
+  };
+
+  document.addEventListener('DOMContentLoaded', window.__edgeyCwsSync);
+  window.addEventListener('load', window.__edgeyCwsSync);
   setInterval(syncButton, 1200);
+  if (document.readyState !== 'loading') {
+    syncButton();
+  }
   send({ type: 'extensions_cws_get_state' });
 })();

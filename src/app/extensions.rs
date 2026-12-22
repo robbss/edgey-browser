@@ -1,16 +1,61 @@
 use super::*;
 
 pub fn hide_extension_popup(state_rc: &Rc<RefCell<AppState>>) {
-    let (popup_hwnd, was_visible) = {
+    let (popup_hwnd, was_visible, wv_opt) = {
         let mut st = state_rc.borrow_mut();
         let vis = st.ext_popup_visible;
         st.ext_popup_visible = false;
         st.ext_popup_ext_id = None;
-        (st.ext_popup_hwnd, vis)
+        (st.ext_popup_hwnd, vis, st.ext_popup_webview.clone())
     };
     crate::overlay::hide_ext_popup_window(popup_hwnd);
     if was_visible {
+        if let Some(wv) = wv_opt {
+            crate::webview::reset_extension_popup_to_blank(&wv);
+        }
         push_chrome_state(state_rc);
+    }
+}
+
+pub(super) fn build_active_tab_context_for_ext(st: &AppState) -> crate::webview::ActiveTabContextForExt {
+    let active_tab = st.tabs.iter().find(|t| t.id == st.active_tab_id);
+    let active_profile = active_tab.and_then(|t| t.profile_name.as_deref());
+    let mut tabs = Vec::new();
+    let mut active_index = 0usize;
+    let mut active_url = String::new();
+    let mut active_title = String::new();
+    let mut has_web_view = false;
+
+    for t in &st.tabs {
+        if t.profile_name.as_deref() != active_profile {
+            continue;
+        }
+        if t.webview.is_none() || t.url == NEWTAB_URL {
+            continue;
+        }
+        let idx = tabs.len();
+        let is_active = t.id == st.active_tab_id;
+        if is_active {
+            has_web_view = true;
+            active_index = idx;
+            active_url = t.url.clone();
+            active_title = t.title.clone();
+        }
+        tabs.push(crate::webview::ExtTabSummary {
+            url: t.url.clone(),
+            title: t.title.clone(),
+            active: is_active,
+            pinned: t.pinned,
+            index: idx,
+        });
+    }
+
+    crate::webview::ActiveTabContextForExt {
+        has_web_view,
+        url: active_url,
+        title: active_title,
+        index: active_index,
+        tabs,
     }
 }
 
@@ -312,7 +357,7 @@ pub(super) fn save_and_sync_extensions_across_windows(
                     .map(|e| (e.lookup_key(), e.id.clone(), e.path.clone(), e.enabled))
                     .collect();
                 for (_pname, p7) in profiles {
-                    crate::webview::profile_sync_extensions(&p7, owner_hwnd, desired.clone());
+                    crate::webview::profile_sync_extensions(&p7, owner_hwnd, desired.clone(), None);
                 }
             }
         }

@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
     match event {
         AppEvent::SpareWebViewReady(spare) => {
+            let spare_wv = spare.webview.clone();
             let old = SPARE_POOL.with(|p| {
                 let mut g = p.borrow_mut();
                 g.1 = false;
@@ -11,6 +12,28 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some(prev) = old {
                 unsafe {
                     let _ = prev.controller.Close();
+                }
+            }
+            if !state_rc.borrow().is_private && crate::webview::extensions_runtime_enabled() {
+                if let Some((pname, profile7)) = crate::webview::get_webview_profile7(&spare_wv) {
+                    let sync_args = {
+                        let mut st = state_rc.borrow_mut();
+                        if !st.synced_ext_profiles.contains_key(&pname) && !st.extensions.is_empty() {
+                            st.synced_ext_profiles
+                                .insert(pname, profile7.clone());
+                            let desired: Vec<(String, String, String, bool)> = st
+                                .extensions
+                                .iter()
+                                .map(|e| (e.lookup_key(), e.id.clone(), e.path.clone(), e.enabled))
+                                .collect();
+                            Some((st.hwnd, desired))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((owner_hwnd, desired)) = sync_args {
+                        crate::webview::profile_sync_extensions(&profile7, owner_hwnd, desired, None);
+                    }
                 }
             }
         }
@@ -445,6 +468,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if restore_cookies {
                 crate::webview::restore_session_cookies(&wv_for_nav);
             }
+            type PendingExtSync = (
+                webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7,
+                HWND,
+                Vec<(String, String, String, bool)>,
+            );
+            let mut defer_nav_until_ext_sync: Option<PendingExtSync> = None;
             if !state_rc.borrow().is_private && crate::webview::extensions_runtime_enabled() {
                 if let Some((pname, profile7)) = crate::webview::get_webview_profile7(&wv_for_nav) {
                     let sync_args = {
@@ -464,9 +493,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     };
                     if let Some((owner_hwnd, _pname, desired)) = sync_args {
                         if !desired.is_empty() {
-                            crate::webview::profile_sync_extensions(
-                                &profile7, owner_hwnd, desired,
-                            );
+                            defer_nav_until_ext_sync = Some((profile7, owner_hwnd, desired));
                         }
                     }
                 }
@@ -491,7 +518,31 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 apply_tab_dev_overrides(&wv_for_nav, &dev, scale);
             }
             resolve_pending_agent_tab_waits(state_rc, tab_id, false);
-            if !crate::webview::navigate_tab(&wv_for_nav, &nav_url) {
+            if let Some((profile7, owner_hwnd, desired)) = defer_nav_until_ext_sync {
+                let wv_cb = wv_for_nav.clone();
+                let url_cb = nav_url.clone();
+                let owner_raw = owner_hwnd.0 as isize;
+                crate::webview::profile_sync_extensions(
+                    &profile7,
+                    owner_hwnd,
+                    desired,
+                    Some(Box::new(move || {
+                        if !crate::webview::is_webview_alive(&wv_cb) {
+                            enqueue_event_for(
+                                HWND(owner_raw as *mut _),
+                                AppEvent::RecoverDeadTab { tab_id },
+                            );
+                            return;
+                        }
+                        if !crate::webview::navigate_tab(&wv_cb, &url_cb) {
+                            enqueue_event_for(
+                                HWND(owner_raw as *mut _),
+                                AppEvent::RecoverDeadTab { tab_id },
+                            );
+                        }
+                    })),
+                );
+            } else if !crate::webview::navigate_tab(&wv_for_nav, &nav_url) {
                 recover_single_tab(
                     state_rc,
                     tab_id,
@@ -997,6 +1048,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     e.description = manifest.description;
                     e.popup_path = manifest.popup_path;
                     e.options_path = manifest.options_path;
+                    e.has_background = manifest.has_background;
                     e.icon_data_uri = manifest.icon_data_uri;
                     e.manifest_version = manifest.manifest_version;
                     e.updated_at = now;
@@ -1017,6 +1069,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         pinned: true,
                         popup_path: manifest.popup_path,
                         options_path: manifest.options_path,
+                        has_background: manifest.has_background,
                         icon_data_uri: manifest.icon_data_uri,
                         manifest_version: manifest.manifest_version,
                         installed_at: now,
@@ -1336,6 +1389,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         e.enabled,
                         e.lookup_key(),
                         st.hwnd,
+                        st.extensions_dir.clone(),
+                        !matches!(e.source, crate::extensions::ExtensionSource::Unpacked),
                         st.synced_ext_profiles
                             .iter()
                             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1343,10 +1398,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     )
                 })
             };
-            let Some((path_str, enabled, lookup_key, owner_hwnd, profs)) = info else {
+            let Some((path_str, enabled, lookup_key, owner_hwnd, ext_root, is_managed, profs)) = info else {
                 return;
             };
-            match crate::extensions::parse_extension_manifest(std::path::Path::new(&path_str)) {
+            let path_obj = std::path::Path::new(&path_str);
+            if is_managed && path_obj.starts_with(&ext_root) {
+                let _ = crate::extensions::apply_webview2_compat_patches(path_obj);
+            }
+            match crate::extensions::parse_extension_manifest(path_obj) {
                 Ok(manifest) => {
                     let name = manifest.name.clone();
                     {
@@ -1357,6 +1416,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             e.description = manifest.description;
                             e.popup_path = manifest.popup_path;
                             e.options_path = manifest.options_path;
+                            e.has_background = manifest.has_background;
                             e.icon_data_uri = manifest.icon_data_uri;
                             e.manifest_version = manifest.manifest_version;
                             e.updated_at = unix_timestamp_now();
@@ -1436,7 +1496,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 hide_extension_popup(state_rc);
                 return;
             }
-            let (popup_url, options_url, is_enabled, active_profile, env_opt, popup_hwnd, need_recreate, existing_wv, owner_hwnd, dpi) = {
+            let (popup_url, trigger_url, options_url, is_enabled, active_profile, active_ctx, env_opt, popup_hwnd, need_recreate, existing_wv, existing_ctrl, owner_hwnd, dpi) = {
                 let st = state_rc.borrow();
                 if st.is_private {
                     return;
@@ -1448,6 +1508,19 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .popup_path
                     .as_deref()
                     .map(|p| format!("chrome-extension://{}/{}", ext.id, p));
+                let is_managed = !matches!(ext.source, crate::extensions::ExtensionSource::Unpacked);
+                let has_trigger = is_managed
+                    && std::path::Path::new(&ext.path)
+                        .join("edgey_action_trigger.html")
+                        .is_file();
+                let trigger_url = if has_trigger {
+                    Some(format!(
+                        "chrome-extension://{}/edgey_action_trigger.html?extId={}",
+                        ext.id, ext.id
+                    ))
+                } else {
+                    None
+                };
                 let options_url = ext
                     .options_path
                     .as_deref()
@@ -1457,6 +1530,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .iter()
                     .find(|t| t.id == st.active_tab_id)
                     .and_then(|t| t.profile_name.clone());
+                let active_ctx = build_active_tab_context_for_ext(&st);
                 let need_recreate = st.ext_popup_webview.is_none()
                     || st.ext_popup_profile != active_prof
                     || !st
@@ -1469,13 +1543,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         .is_some_and(crate::webview::is_webview_alive);
                 (
                     popup_url,
+                    trigger_url,
                     options_url,
                     ext.enabled,
                     active_prof,
+                    active_ctx,
                     st.environment.clone(),
                     st.ext_popup_hwnd,
                     need_recreate,
                     st.ext_popup_webview.clone(),
+                    st.ext_popup_controller.clone(),
                     st.hwnd,
                     st.dpi,
                 )
@@ -1484,7 +1561,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 handle_event(state_rc, AppEvent::OpenExtensions);
                 return;
             }
-            let Some(url) = popup_url else {
+            let (url, show_visible) = if let Some(u) = popup_url {
+                (u, true)
+            } else if let Some(tu) = trigger_url {
+                (tu, false)
+            } else {
                 if let Some(opt_u) = options_url {
                     handle_event(state_rc, AppEvent::NewTab { url: opt_u, activate: true });
                 } else {
@@ -1499,11 +1580,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             let rect = compute_ext_popup_screen_rect(owner_hwnd, dpi, anchor_right_dip, init_w, init_h);
             let old_ctrl = {
                 let mut st = state_rc.borrow_mut();
-                st.ext_popup_ext_id = Some(id);
-                st.ext_popup_anchor_right_dip = anchor_right_dip;
-                st.ext_popup_size_dip = (init_w, init_h);
-                st.ext_popup_visible = true;
-                st.ext_popup_opened_at = Instant::now();
+                if show_visible {
+                    st.ext_popup_ext_id = Some(id);
+                    st.ext_popup_anchor_right_dip = anchor_right_dip;
+                    st.ext_popup_size_dip = (init_w, init_h);
+                    st.ext_popup_visible = true;
+                    st.ext_popup_opened_at = Instant::now();
+                } else {
+                    st.ext_popup_ext_id = None;
+                    st.ext_popup_visible = false;
+                }
                 if need_recreate {
                     let prev = st.ext_popup_controller.take();
                     st.ext_popup_webview = None;
@@ -1518,7 +1604,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let _ = ctrl.Close();
                 }
             }
-            crate::overlay::show_ext_popup_window(popup_hwnd, rect);
+            if show_visible {
+                crate::overlay::show_ext_popup_window(popup_hwnd, rect);
+            } else {
+                crate::overlay::hide_ext_popup_window(popup_hwnd);
+                if let Some(ref ctrl) = existing_ctrl {
+                    unsafe {
+                        let _ = ctrl.SetIsVisible(false);
+                    }
+                }
+            }
             if need_recreate {
                 if let Some(env) = env_opt {
                     crate::webview::create_extension_popup_webview(
@@ -1527,6 +1622,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         owner_hwnd,
                         active_profile,
                         url,
+                        active_ctx,
+                        show_visible,
                     );
                 } else {
                     recover_browser_process_exit(
@@ -1537,40 +1634,74 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     return;
                 }
             } else if let Some(wv) = existing_wv {
-                let h = windows_core::HSTRING::from(&url);
-                let nav_res = unsafe { wv.Navigate(&h) };
-                if let Err(err) = nav_res {
-                    if crate::webview::is_webview_dead_hr(err.code().0) {
-                        let dead_ctrl = {
-                            let mut st = state_rc.borrow_mut();
-                            st.ext_popup_webview = None;
-                            st.ext_popup_controller.take()
-                        };
-                        if let Some(ctrl) = dead_ctrl {
-                            unsafe {
-                                let _ = ctrl.Close();
-                            }
+                if show_visible {
+                    if let Some(ref ctrl) = existing_ctrl {
+                        unsafe {
+                            let _ = ctrl.SetIsVisible(true);
                         }
-                        if let Some(env) = env_opt {
-                            crate::webview::create_extension_popup_webview(
-                                &env,
-                                popup_hwnd,
-                                owner_hwnd,
-                                active_profile,
-                                url,
-                            );
-                        } else {
-                            recover_browser_process_exit(
-                                state_rc,
-                                "extension popup navigate hit dead WebView2 with no environment",
-                                true,
-                            );
-                            return;
+                    }
+                }
+                if !crate::webview::navigate_extension_popup_with_context(
+                    popup_hwnd,
+                    &wv,
+                    &url,
+                    &active_ctx,
+                ) {
+                    let dead_ctrl = {
+                        let mut st = state_rc.borrow_mut();
+                        st.ext_popup_webview = None;
+                        st.ext_popup_controller.take()
+                    };
+                    if let Some(ctrl) = dead_ctrl {
+                        unsafe {
+                            let _ = ctrl.Close();
                         }
+                    }
+                    if let Some(env) = env_opt {
+                        crate::webview::create_extension_popup_webview(
+                            &env,
+                            popup_hwnd,
+                            owner_hwnd,
+                            active_profile,
+                            url,
+                            active_ctx,
+                            show_visible,
+                        );
+                    } else {
+                        recover_browser_process_exit(
+                            state_rc,
+                            "extension popup navigate hit dead WebView2 with no environment",
+                            true,
+                        );
+                        return;
                     }
                 }
             }
             push_chrome_state(state_rc);
+        }
+
+        AppEvent::ExtensionActionFallback { id } => {
+            let options_url = state_rc
+                .borrow()
+                .extensions
+                .iter()
+                .find(|e| e.id == id)
+                .and_then(|e| {
+                    e.options_path
+                        .as_deref()
+                        .map(|p| format!("chrome-extension://{}/{}", e.id, p))
+                });
+            if let Some(opt_u) = options_url {
+                handle_event(
+                    state_rc,
+                    AppEvent::NewTab {
+                        url: opt_u,
+                        activate: true,
+                    },
+                );
+            } else {
+                handle_event(state_rc, AppEvent::OpenExtensions);
+            }
         }
 
         AppEvent::ExtensionPopupReady {
@@ -4655,7 +4786,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if success {
                 maybe_apply_video_resume(state_rc, tab_id);
             }
-            let (fmt_wv, rec_wv_count, shield_sync, sync_split_wv) = {
+            let (fmt_wv, rec_wv_count, shield_sync, sync_split_wv, cws_sync_wv) = {
                 let st = state_rc.borrow();
                 let tab_opt = st.tabs.iter().find(|t| t.id == tab_id);
                 let wv = tab_opt.and_then(|t| t.webview.clone());
@@ -4694,13 +4825,25 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         None
                     }
                 });
-                (fmt, rec, sync, sync_split)
+                let cws_wv = if success
+                    && !st.is_private
+                    && tab_opt.is_some_and(|t| is_cws_url(&t.url))
+                {
+                    wv.clone()
+                } else {
+                    None
+                };
+                (fmt, rec, sync, sync_split, cws_wv)
             };
             if let Some((wv, paused)) = shield_sync {
                 crate::webview::set_popup_shield_paused(&wv, paused);
             }
             if let Some(wv) = fmt_wv {
                 crate::webview::inject_auto_formatter(&wv);
+            }
+            if let Some(wv) = cws_sync_wv {
+                crate::webview::inject_cws_hook(&wv);
+                push_cws_extensions_state_to_tab(state_rc, tab_id);
             }
             if let Some(wv) = sync_split_wv {
                 crate::webview::set_split_scroll_sync(&wv, true);
@@ -4720,8 +4863,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             can_go_back,
             can_go_forward,
         } => {
-            let rec_update = {
+            let (rec_update, cws_sync_wv) = {
                 let mut st = state_rc.borrow_mut();
+                let cws_wv = if !st.is_private && is_cws_url(&url) {
+                    st.tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.webview.clone())
+                } else {
+                    None
+                };
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if !url.starts_with("data:") && url != "about:blank" {
                         let new_origin = crate::cert::extract_https_origin(&url);
@@ -4749,7 +4900,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         }
                     }
                 }
-                if url.starts_with("http://") || url.starts_with("https://") {
+                let rec_u = if url.starts_with("http://") || url.starts_with("https://") {
                     if let Some(ref mut rec) = st.recording {
                         if rec.tab_id == tab_id && url != rec.start_url {
                             let same_last = rec
@@ -4790,10 +4941,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 } else {
                     None
-                }
+                };
+                (rec_u, cws_wv)
             };
             if let Some((Some(wv), count)) = rec_update {
                 crate::webview::update_recorder_count(&wv, count);
+            }
+            if let Some(wv) = cws_sync_wv {
+                crate::webview::inject_cws_hook(&wv);
+                push_cws_extensions_state_to_tab(state_rc, tab_id);
             }
             update_pdf_mouse_hook(state_rc);
             maybe_apply_video_resume(state_rc, tab_id);
