@@ -1172,24 +1172,29 @@ fn attach_webview_handlers(
                 let Ok(op) = args.DownloadOperation() else {
                     return Ok(());
                 };
-                let _ = args.SetHandled(true);
                 let mut path_pw = windows_core::PWSTR::null();
                 let path = if op.ResultFilePath(&mut path_pw).is_ok() {
                     take_pwstr(path_pw)
                 } else {
                     String::new()
                 };
+                let mut uri_pw = windows_core::PWSTR::null();
+                let source_url = if op.Uri(&mut uri_pw).is_ok() {
+                    take_pwstr(uri_pw)
+                } else {
+                    String::new()
+                };
+                if is_internal_webstore_crx_download(&source_url, &path) {
+                    let _ = args.SetCancel(true);
+                    let _ = args.SetHandled(true);
+                    return Ok(());
+                }
+                let _ = args.SetHandled(true);
                 let mut total_bytes = 0i64;
                 let _ = op.TotalBytesToReceive(&mut total_bytes);
                 let mut mime_pw = windows_core::PWSTR::null();
                 let mime = if op.MimeType(&mut mime_pw).is_ok() {
                     take_pwstr(mime_pw)
-                } else {
-                    String::new()
-                };
-                let mut uri_pw = windows_core::PWSTR::null();
-                let source_url = if op.Uri(&mut uri_pw).is_ok() {
-                    take_pwstr(uri_pw)
                 } else {
                     String::new()
                 };
@@ -1296,6 +1301,17 @@ pub struct CreateTabWebViewSpec {
     pub is_private: bool,
     pub profile_name: Option<String>,
     pub auto_dark_hosts: Vec<String>,
+}
+
+pub(crate) fn is_internal_webstore_crx_download(source_url: &str, path: &str) -> bool {
+    if source_url
+        .to_ascii_lowercase()
+        .contains("permanently-removed.invalid")
+    {
+        return true;
+    }
+    let norm_path = path.to_ascii_lowercase().replace('/', "\\");
+    norm_path.contains("\\ebwebview\\webstore downloads\\") && norm_path.ends_with(".crx")
 }
 
 pub fn create_tab_webview(
@@ -5407,6 +5423,26 @@ mod tests {
         let script = build_ext_active_tab_context_script(&ctx);
         assert!(script.contains("\"hasWebView\":true"));
         assert!(script.contains("https://example.com/page"));
+    }
+
+    #[test]
+    fn filters_internal_webstore_crx_downloads_only() {
+        assert!(is_internal_webstore_crx_download(
+            "https://permanently-removed.invalid/?response=redirect&x=id%3Dabc",
+            "C:\\Users\\me\\Downloads\\abc.crx"
+        ));
+        assert!(is_internal_webstore_crx_download(
+            "https://clients2.google.com/service/update2/crx",
+            "C:\\Users\\me\\AppData\\Local\\Edgey\\profile\\EBWebView\\Webstore Downloads\\hdhinadidafjejdhmfkjgnolgimiaplp_18547.crx"
+        ));
+        assert!(!is_internal_webstore_crx_download(
+            "https://example.com/ext.crx",
+            "C:\\Users\\me\\Downloads\\ext.crx"
+        ));
+        assert!(!is_internal_webstore_crx_download(
+            "https://example.com/setup.exe",
+            "C:\\Users\\me\\Downloads\\setup.exe"
+        ));
     }
 
     #[test]

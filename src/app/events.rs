@@ -3324,15 +3324,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         })
                         .collect();
                     for (tid, name, out_dir, total, recv) in newly_done {
-                        let hid = st.storage.insert_download_history(&NewDownloadHistory {
-                            filename: &name,
-                            path: &out_dir,
-                            source_url: "",
-                            total_bytes: total,
-                            received_bytes: recv,
-                            status: "Complete",
-                            is_torrent: true,
-                        });
+                        let hid = st.storage.upsert_completed_torrent_history(
+                            &name,
+                            &out_dir,
+                            total,
+                            recv,
+                        );
                         if hid > 0 {
                             st.recorded_torrent_history.insert(tid, hid);
                         }

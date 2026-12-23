@@ -2480,11 +2480,16 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
         }
 
         let now_ts = unix_timestamp_now();
+        let mut seen_live_torrents = std::collections::HashSet::new();
         for t in &st.torrents {
             let hid = st.recorded_torrent_history.get(&t.torrent_id).copied();
             if let Some(h) = hid {
                 seen_history_ids.insert(h);
             }
+            seen_live_torrents.insert((
+                t.name.to_ascii_lowercase(),
+                t.output_dir.to_ascii_lowercase(),
+            ));
             items.push(DownloadItem {
                 id: 1_000_000_000 + t.torrent_id as u64,
                 history_id: hid,
@@ -2508,9 +2513,19 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
         }
 
         if !st.is_private {
+            let mut seen_torrent_history_keys = std::collections::HashSet::new();
             for rec in st.storage.list_download_history(200) {
                 if seen_history_ids.contains(&rec.id) {
                     continue;
+                }
+                if rec.is_torrent {
+                    let key = (
+                        rec.filename.to_ascii_lowercase(),
+                        rec.path.to_ascii_lowercase(),
+                    );
+                    if seen_live_torrents.contains(&key) || !seen_torrent_history_keys.insert(key) {
+                        continue;
+                    }
                 }
                 items.push(DownloadItem {
                     id: 0,

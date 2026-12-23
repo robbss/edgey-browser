@@ -55,10 +55,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CW_USEDEFAULT, GWL_STYLE, HHOOK, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, MSG,
     MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     WH_MOUSE_LL, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
@@ -1217,6 +1218,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     })
 }
 
+fn compute_maximized_client_rect(
+    proposed: RECT,
+    monitor_work: RECT,
+    frame_x: i32,
+    frame_y: i32,
+) -> RECT {
+    let clamped = RECT {
+        left: monitor_work.left.max(proposed.left),
+        top: monitor_work.top.max(proposed.top),
+        right: monitor_work.right.min(proposed.right),
+        bottom: monitor_work.bottom.min(proposed.bottom),
+    };
+    if clamped.right > clamped.left && clamped.bottom > clamped.top {
+        clamped
+    } else {
+        RECT {
+            left: proposed.left + frame_x,
+            top: proposed.top + frame_y,
+            right: (proposed.right - frame_x).max(proposed.left + frame_x + 1),
+            bottom: (proposed.bottom - frame_y).max(proposed.top + frame_y + 1),
+        }
+    }
+}
+
 fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _scope = enter_window_scope(hwnd);
     match msg {
@@ -1227,21 +1252,33 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 }
                 unsafe {
                     let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let proposed = params.rgrc[0];
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                     if IsZoomed(hwnd).as_bool() {
-                        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        // Use the proposed target rectangle, not the stale HWND position,
+                        // so a maximized window moving between monitors gets the target monitor's work area.
+                        let monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
                         let mut mi = MONITORINFO {
                             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                             ..Default::default()
                         };
                         if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                            params.rgrc[0] = mi.rcWork;
+                            params.rgrc[0] = compute_maximized_client_rect(
+                                proposed, mi.rcWork, frame_x, frame_y,
+                            );
+                        } else {
+                            params.rgrc[0] = RECT {
+                                left: proposed.left + frame_x,
+                                top: proposed.top + frame_y,
+                                right: (proposed.right - frame_x).max(proposed.left + frame_x + 1),
+                                bottom: (proposed.bottom - frame_y).max(proposed.top + frame_y + 1),
+                            };
                         }
                     } else {
-                        let dpi = GetDpiForWindow(hwnd).max(96);
-                        let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
-                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-                        let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
-                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
                         params.rgrc[0].left += frame_x;
                         params.rgrc[0].right -= frame_x;
                         params.rgrc[0].bottom -= frame_y;
@@ -3130,12 +3167,61 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
+        WM_DISPLAYCHANGE => {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+                let new_dpi = GetDpiForWindow(hwnd).max(96);
+                with_app_state(|st| {
+                    st.borrow_mut().dpi = new_dpi;
+                    layout_webviews(st);
+                    push_chrome_state(st);
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            unsafe {
+                if !IsZoomed(hwnd).as_bool() && lparam.0 != 0 {
+                    let r = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(640),
+                        (r.bottom - r.top).max(480),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            }
             with_app_state(|st| {
                 st.borrow_mut().dpi = new_dpi.max(96);
                 layout_webviews(st);
             });
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
 
@@ -3373,6 +3459,46 @@ mod tests {
         assert_eq!(clamped_huge.width, 1280);
         assert_eq!(clamped_huge.height, 720);
         assert!(clamped_huge.maximized);
+    }
+
+    #[test]
+    fn maximized_client_rect_stays_within_proposed_monitor_rect() {
+        let proposed_mon2 = RECT {
+            left: 2552,
+            top: -8,
+            right: 4488,
+            bottom: 1040,
+        };
+        let work_mon2 = RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1032,
+        };
+        let ok = compute_maximized_client_rect(proposed_mon2, work_mon2, 8, 8);
+        assert_eq!(
+            (ok.left, ok.top, ok.right, ok.bottom),
+            (2560, 0, 4480, 1032)
+        );
+
+        // Even if a stale monitor work area from Monitor 1 is passed, never place client rect outside proposed.
+        let proposed_strict_mon2 = RECT {
+            left: 2560,
+            top: -8,
+            right: 4488,
+            bottom: 1040,
+        };
+        let stale_mon1 = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let fallback = compute_maximized_client_rect(proposed_strict_mon2, stale_mon1, 8, 8);
+        assert!(fallback.left >= proposed_strict_mon2.left);
+        assert!(fallback.top >= proposed_strict_mon2.top);
+        assert!(fallback.right <= proposed_strict_mon2.right);
+        assert!(fallback.bottom <= proposed_strict_mon2.bottom);
     }
 
 }

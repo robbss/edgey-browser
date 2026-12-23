@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CLOSED_TABS: usize = 100;
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 enum BgDbOp {
     RecordVisit {
@@ -588,6 +588,7 @@ impl Storage {
 
         self.seed_defaults()?;
         self.migrate_legacy_session();
+        self.cleanup_download_history();
         let _ = self
             .conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
@@ -1939,6 +1940,59 @@ impl Storage {
             .execute("DELETE FROM download_history WHERE id = ?1", params![id]);
     }
 
+    pub fn upsert_completed_torrent_history(
+        &self,
+        filename: &str,
+        path: &str,
+        total_bytes: u64,
+        received_bytes: u64,
+    ) -> i64 {
+        let existing_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM download_history WHERE is_torrent = 1 AND lower(filename) = lower(?1) AND lower(path) = lower(?2) ORDER BY id DESC LIMIT 1",
+                params![filename, path],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(id) = existing_id {
+            let now = unix_now();
+            let _ = self.conn.execute(
+                "UPDATE download_history SET received_bytes = ?2, total_bytes = CASE WHEN ?3 > 0 THEN ?3 ELSE total_bytes END, status = 'Complete', completed_at = CASE WHEN completed_at > 0 THEN completed_at ELSE ?4 END WHERE id = ?1",
+                params![id, received_bytes as i64, total_bytes as i64, now],
+            );
+            return id;
+        }
+        self.insert_download_history(&NewDownloadHistory {
+            filename,
+            path,
+            source_url: "",
+            total_bytes,
+            received_bytes,
+            status: "Complete",
+            is_torrent: true,
+        })
+    }
+
+    pub fn cleanup_download_history(&self) {
+        let _ = self.conn.execute(
+            "DELETE FROM download_history
+             WHERE is_torrent = 1
+               AND id NOT IN (
+                   SELECT MAX(id) FROM download_history
+                   WHERE is_torrent = 1
+                   GROUP BY lower(filename), lower(path)
+               )",
+            [],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM download_history
+             WHERE lower(source_url) LIKE '%permanently-removed.invalid%'
+                OR (lower(replace(path, '/', '\\')) LIKE '%\\ebwebview\\webstore downloads\\%' AND lower(filename) LIKE '%.crx')",
+            [],
+        );
+    }
+
     pub fn clear_completed_download_history(&self) {
         let _ = self.conn.execute(
             "DELETE FROM download_history WHERE status IN ('Complete', 'Interrupted')",
@@ -3279,6 +3333,60 @@ mod tests {
 
         db.delete_download_history(id2);
         assert!(db.list_download_history(20).is_empty());
+    }
+
+    #[test]
+    fn download_history_dedups_torrents_and_cleans_webstore_crx() {
+        let db = Storage::open_in_memory().unwrap();
+        let t1 = db.upsert_completed_torrent_history(
+            "Show.S01.COMPLETE",
+            "C:\\Downloads\\Show.S01.COMPLETE",
+            1000,
+            1000,
+        );
+        let t2 = db.upsert_completed_torrent_history(
+            "show.s01.complete",
+            "c:\\downloads\\show.s01.complete",
+            1000,
+            1000,
+        );
+        assert_eq!(t1, t2);
+        assert_eq!(db.list_download_history(20).len(), 1);
+
+        // Insert legacy duplicates and bogus internal WebStore CRX rows
+        db.insert_download_history(&NewDownloadHistory {
+            filename: "Show.S01.COMPLETE",
+            path: "C:\\Downloads\\Show.S01.COMPLETE",
+            source_url: "",
+            total_bytes: 1000,
+            received_bytes: 1000,
+            status: "Complete",
+            is_torrent: true,
+        });
+        db.insert_download_history(&NewDownloadHistory {
+            filename: "hdhinadidafjejdhmfkjgnolgimiaplp_18547.crx",
+            path: "C:\\Users\\u\\AppData\\Local\\Edgey\\profile\\EBWebView\\Webstore Downloads\\hdhinadidafjejdhmfkjgnolgimiaplp_18547.crx",
+            source_url: "https://permanently-removed.invalid/?response=redirect",
+            total_bytes: 0,
+            received_bytes: 0,
+            status: "Interrupted",
+            is_torrent: false,
+        });
+        db.insert_download_history(&NewDownloadHistory {
+            filename: "custom.crx",
+            path: "C:\\Users\\u\\Downloads\\custom.crx",
+            source_url: "https://example.com/custom.crx",
+            total_bytes: 2048,
+            received_bytes: 2048,
+            status: "Complete",
+            is_torrent: false,
+        });
+
+        db.cleanup_download_history();
+        let rows = db.list_download_history(20);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.filename == "Show.S01.COMPLETE" && r.is_torrent));
+        assert!(rows.iter().any(|r| r.filename == "custom.crx" && !r.is_torrent));
     }
 
     #[test]
