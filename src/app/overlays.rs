@@ -840,6 +840,16 @@ pub(super) fn build_palette_entries_ex(
 
     let mut cmds: Vec<(String, String, OverlayAction)> = vec![
         ("Settings".to_string(), "Privacy, Gestures, Keywords, Adblock & Import (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
+        ("Settings: Privacy & Network".to_string(), "HTTPS-Only Mode, Strip Tracking Parameters, DNS-over-HTTPS (DoH), UI & Motion".to_string(), OverlayAction::OpenSettingsSection("privacy")),
+        ("Settings: Gestures".to_string(), "Enable/disable mouse gestures, right-click drag mappings, page, link, text, image".to_string(), OverlayAction::OpenSettingsSection("gestures")),
+        ("Settings: Search Keywords".to_string(), "Custom omnibox search shortcuts and URL templates".to_string(), OverlayAction::OpenSettingsSection("keywords")),
+        ("Settings: Hibernation & Vault".to_string(), "Tab soft sleep, deep discard, Windows Hello PIN, Vault Auto-Lock, Passwords".to_string(), OverlayAction::OpenSettingsSection("hibernation")),
+        ("Settings: Adblock & Filters".to_string(), "EasyList, EasyPrivacy, uBlock, Cookie Banners & Annoyances, Paused Hosts, Zapper".to_string(), OverlayAction::OpenSettingsSection("adblock")),
+        ("Settings: Sites & Custom CSS".to_string(), "Per-site zoom, auto-dark mode, disable JavaScript, custom user CSS".to_string(), OverlayAction::OpenSettingsSection("sites")),
+        ("Settings: Backup & Import".to_string(), "Export/import setup JSON, bookmarks, Opera/Chrome/Edge passwords CSV".to_string(), OverlayAction::OpenSettingsSection("import")),
+        ("Settings: AI Agents".to_string(), "MCP server, agent permissions, read-only mode, eval, file URLs".to_string(), OverlayAction::OpenSettingsSection("agents")),
+        ("Settings: Automation & Dev".to_string(), "Macros, recorded flows, auto-format JSON/Markdown, isolated workspaces".to_string(), OverlayAction::OpenSettingsSection("automation")),
+        ("Settings: Updates".to_string(), "Check for Edgey updates, release notes, about version".to_string(), OverlayAction::OpenSettingsSection("updates")),
         ("New Tab".to_string(), "Open Speed Dial (Ctrl+T / Gesture: D)".to_string(), OverlayAction::NewTab),
         ("New Window".to_string(), "Open a new browser window (Ctrl+N)".to_string(), OverlayAction::NewWindow),
         ("New Private Window".to_string(), "Ephemeral InPrivate browsing (Ctrl+Shift+N)".to_string(), OverlayAction::NewPrivateWindow),
@@ -1093,6 +1103,36 @@ pub(super) fn build_palette_entries_ex(
         "Edit one-click browser macros directly".to_string(),
         OverlayAction::OpenMacrosToml,
     ));
+
+    let dup_ids = find_duplicate_tab_ids(&st.tabs, st.active_workspace_id, st.active_tab_id);
+    if dup_ids.is_empty() {
+        cmds.push((
+            "Close Duplicate Tabs".to_string(),
+            "No duplicate tabs in active workspace".to_string(),
+            OverlayAction::CloseDuplicateTabs,
+        ));
+    } else {
+        let mut hosts: Vec<String> = Vec::new();
+        for &did in &dup_ids {
+            if let Some(t) = st.tabs.iter().find(|t| t.id == did) {
+                let h = crate::omnibox::extract_host(&t.url);
+                let label = if h.is_empty() { t.url.clone() } else { h };
+                if !hosts.contains(&label) {
+                    hosts.push(label);
+                }
+                if hosts.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        let n = dup_ids.len();
+        let suffix = if n == 1 { "" } else { "s" };
+        cmds.push((
+            format!("Close Duplicate Tabs ({n} duplicate{suffix})"),
+            format!("Dedupe active workspace · {}", hosts.join(", ")),
+            OverlayAction::CloseDuplicateTabs,
+        ));
+    }
 
     if let Some(ref blocked_url) = st
         .tabs
@@ -1605,6 +1645,12 @@ pub(super) fn execute_overlay_action(
             handle_event(state_rc, AppEvent::TogglePin(id));
         }
         OverlayAction::OpenSettings => handle_event(state_rc, AppEvent::OpenSettings),
+        OverlayAction::OpenSettingsSection(sec) => {
+            handle_event(state_rc, AppEvent::OpenSettingsSection(sec.to_string()));
+        }
+        OverlayAction::CloseDuplicateTabs => {
+            handle_event(state_rc, AppEvent::CloseDuplicateTabs);
+        }
         OverlayAction::OpenFind => handle_event(state_rc, AppEvent::OpenFind),
         OverlayAction::HibernateIdleTabs => handle_event(state_rc, AppEvent::HibernateIdleTabs),
         OverlayAction::LockVault => handle_event(state_rc, AppEvent::VaultLock),
@@ -2506,7 +2552,6 @@ pub(super) fn show_autofill_overlay(
             return;
         }
 
-        let unlocked = st.vault.is_unlocked();
         let mut dtos = Vec::new();
         let mut actions = Vec::new();
         for r in recs.into_iter().take(5) {
@@ -2515,17 +2560,13 @@ pub(super) fn show_autofill_overlay(
                 .trim_start_matches("https://")
                 .trim_start_matches("http://");
             dtos.push(OverlayItemDto {
-                kind: if unlocked { "Fill" } else { "Unlock" },
+                kind: "Fill",
                 title: if r.username.is_empty() {
                     "(saved login)".to_string()
                 } else {
                     r.username
                 },
-                sub: if unlocked {
-                    format!("Autofill login · {host}")
-                } else {
-                    format!("Unlock with Windows Hello · {host}")
-                },
+                sub: format!("Autofill login · {host}"),
             });
             actions.push(OverlayAction::FillVaultCredential(r.id));
         }

@@ -12,10 +12,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
     ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
-    ICoreWebView2Environment10, ICoreWebView2Environment5, ICoreWebView2Profile7,
-    ICoreWebView2Settings2, ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_15,
-    ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2Environment10, ICoreWebView2Environment5, ICoreWebView2Environment9,
+    ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4, ICoreWebView2_11,
+    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3,
+    ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
@@ -40,9 +43,10 @@ use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BrowserProcessExitedEventHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
-    CoreWebView2EnvironmentOptions,
+    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    CustomItemSelectedEventHandler, DevToolsProtocolEventReceivedEventHandler,
+    DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, FaviconChangedEventHandler,
     FocusChangedEventHandler, GetCookiesCompletedHandler, GetFaviconCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler,
@@ -55,7 +59,7 @@ use webview2_com::{
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_ESCAPE, VK_F, VK_F11, VK_F5, VK_H, VK_J,
+    GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_ESCAPE, VK_F, VK_F11, VK_F2, VK_F5, VK_H, VK_J,
     VK_K, VK_L,
     VK_LEFT, VK_LMENU, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_R, VK_RIGHT, VK_RMENU, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_V, VK_W, VK_X,
@@ -1042,6 +1046,90 @@ fn attach_webview_handlers(
         let _ = webview.add_ProcessFailed(&pf_handler, &mut token);
         let _ = webview.add_WindowCloseRequested(&wcr_handler, &mut token);
 
+        if let (Ok(wv11), Ok(env9)) = (
+            webview.cast::<ICoreWebView2_11>(),
+            env_for_block.cast::<ICoreWebView2Environment9>(),
+        ) {
+            let own_cm = owner_hwnd_cell.clone();
+            let cm_handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                guard_com_callback("ContextMenuRequestedEventHandler", || {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(target) = args.ContextMenuTarget() else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND(0);
+                    if target.Kind(&mut kind).is_err()
+                        || kind != COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE
+                    {
+                        return Ok(());
+                    }
+                    let mut has_uri = windows_core::BOOL(0);
+                    if target.HasSourceUri(&mut has_uri).is_err() || !has_uri.as_bool() {
+                        return Ok(());
+                    }
+                    let mut pw = windows_core::PWSTR::null();
+                    if target.SourceUri(&mut pw).is_err() {
+                        return Ok(());
+                    }
+                    let source_uri = take_pwstr(pw);
+                    let lower = source_uri.trim().to_ascii_lowercase();
+                    if source_uri.trim().is_empty()
+                        || !(lower.starts_with("http://")
+                            || lower.starts_with("https://")
+                            || lower.starts_with("data:image/"))
+                    {
+                        return Ok(());
+                    }
+                    let Ok(items) = args.MenuItems() else {
+                        return Ok(());
+                    };
+                    let label_text = "Open image in new tab";
+                    let mut count = 0u32;
+                    let _ = items.Count(&mut count);
+                    for i in 0..count {
+                        if let Ok(existing) = items.GetValueAtIndex(i) {
+                            let mut lpw = windows_core::PWSTR::null();
+                            if existing.Label(&mut lpw).is_ok()
+                                && take_pwstr(lpw).eq_ignore_ascii_case(label_text)
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let label_h = HSTRING::from(label_text);
+                    let Ok(item) = env9.CreateContextMenuItem(
+                        &label_h,
+                        None,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    ) else {
+                        return Ok(());
+                    };
+                    let own_sel = own_cm.clone();
+                    let img_url = source_uri.trim().to_string();
+                    let sel_handler = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                        guard_com_callback("CustomItemSelectedEventHandler", || {
+                            let owner = HWND(own_sel.load(Ordering::Acquire) as *mut _);
+                            enqueue_event_for(
+                                owner,
+                                AppEvent::NewTab {
+                                    url: img_url.clone(),
+                                    activate: true,
+                                },
+                            );
+                            Ok(())
+                        })
+                    }));
+                    let mut item_token = 0i64;
+                    let _ = item.add_CustomItemSelected(&sel_handler, &mut item_token);
+                    let _ = items.InsertValueAtIndex(0, &item);
+                    Ok(())
+                })
+            }));
+            let _ = wv11.add_ContextMenuRequested(&cm_handler, &mut token);
+        }
+
         let http_filter = HSTRING::from("http://*");
         let _ = webview.AddWebResourceRequestedFilter(
             &http_filter,
@@ -1746,6 +1834,10 @@ pub fn handle_accelerator_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> bo
             enqueue_event(AppEvent::Reload);
             true
         }
+        (false, false, false, v) if v == VK_F2.0 => {
+            enqueue_event(AppEvent::FocusOmnibox);
+            true
+        }
         (false, false, false, v) if v == VK_F5.0 => {
             enqueue_event(AppEvent::Reload);
             true
@@ -2043,6 +2135,17 @@ pub fn inject_cosmetic_script(webview: &ICoreWebView2, script: &str) {
     if script.trim().is_empty() {
         return;
     }
+    unsafe {
+        let h = HSTRING::from(script);
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
+pub fn set_gestures_enabled(webview: &ICoreWebView2, enabled: bool) {
+    let script = format!(
+        "window.__edgeyGesturesEnabled = {};",
+        if enabled { "true" } else { "false" }
+    );
     unsafe {
         let h = HSTRING::from(script);
         let _ = webview.ExecuteScript(&h, None);

@@ -1157,6 +1157,57 @@ impl NativeTextInput {
         self.caret_visible = true;
     }
 
+    pub fn select_word_at(&mut self, byte_idx: usize) {
+        if self.text.is_empty() {
+            self.anchor = 0;
+            self.caret = 0;
+            return;
+        }
+        let is_delim = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '?' | '&' | '=' | '#' | '.' | ':' | '-' | '_' | ',' | ';' | '@' | '+'
+                )
+        };
+        let mut idx = byte_idx.min(self.text.len());
+        while idx > 0 && !self.text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        // Pick the char at `idx`, or immediately before `idx` if at end of string
+        let target_char = self.text[idx..]
+            .chars()
+            .next()
+            .or_else(|| self.text[..idx].chars().last());
+        let Some(ch) = target_char else {
+            return;
+        };
+        let want_delim = is_delim(ch);
+        let mut start = idx;
+        while start > 0 {
+            let Some(prev) = self.text[..start].chars().last() else {
+                break;
+            };
+            if is_delim(prev) != want_delim {
+                break;
+            }
+            start -= prev.len_utf8();
+        }
+        let mut end = idx;
+        while end < self.text.len() {
+            let Some(next) = self.text[end..].chars().next() else {
+                break;
+            };
+            if is_delim(next) != want_delim {
+                break;
+            }
+            end += next.len_utf8();
+        }
+        self.anchor = start;
+        self.caret = end;
+        self.caret_visible = true;
+    }
+
     pub fn selection_range(&self) -> (usize, usize) {
         if self.anchor <= self.caret {
             (self.anchor, self.caret)
@@ -1394,7 +1445,7 @@ impl NativeTextInput {
             if layout
                 .HitTestPoint(
                     (local_x + self.scroll_x).max(0.0),
-                    10.0,
+                    32.0,
                     &mut trailing,
                     &mut inside,
                     &mut metrics,
@@ -1441,8 +1492,10 @@ impl NativeTextInput {
         unsafe {
             let _ = layout.HitTestTextPosition(caret_u16, false, &mut caret_x, &mut caret_y, &mut hm);
         }
-        // Keep caret visible within [l, r]
-        if caret_x - self.scroll_x > view_w - 4.0 {
+        // Keep caret visible within [l, r]; anchor select-all at start so domain stays visible
+        if self.anchor == 0 && self.caret == self.text.len() {
+            self.scroll_x = 0.0;
+        } else if caret_x - self.scroll_x > view_w - 4.0 {
             self.scroll_x = (caret_x - view_w + 12.0).max(0.0);
         } else if caret_x - self.scroll_x < 0.0 {
             self.scroll_x = (caret_x - 8.0).max(0.0);
@@ -1629,6 +1682,15 @@ mod tests {
         assert_eq!(inp.caret, 0);
         inp.move_end(true);
         assert_eq!(inp.selected_text(), "rust");
+
+        // Token selection for URL segments
+        inp.set_text("https://github.com/robbss/edgey-browser");
+        inp.select_word_at(10); // inside "github"
+        assert_eq!(inp.selected_text(), "github");
+        inp.select_word_at(20); // inside "robbss"
+        assert_eq!(inp.selected_text(), "robbss");
+        inp.select_word_at(6); // inside "://"
+        assert_eq!(inp.selected_text(), "://");
     }
 
     #[test]

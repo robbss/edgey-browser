@@ -124,6 +124,13 @@ pub enum OverlayMode {
     SiteInfoMenu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabCloseMode {
+    #[default]
+    History,
+    Simple,
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingVaultAction {
     JustUnlock,
@@ -131,6 +138,16 @@ pub enum PendingVaultAction {
     FillCredential(i64),
     SavePendingLogin,
     ImportCsv(String),
+}
+
+impl PendingVaultAction {
+    pub fn requires_windows_hello(&self) -> bool {
+        matches!(self, Self::JustUnlock)
+    }
+
+    pub fn unlocks_manager(&self) -> bool {
+        matches!(self, Self::JustUnlock)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +200,8 @@ pub enum OverlayAction {
     OpenExtensions,
     TogglePinActive,
     OpenSettings,
+    OpenSettingsSection(&'static str),
+    CloseDuplicateTabs,
     OpenFind,
     HibernateIdleTabs,
     LockVault,
@@ -377,6 +396,9 @@ pub enum AppEvent {
     ToggleShieldForTab,
     ShieldAllowDomain(String),
     OpenAdblockSettings,
+    OpenSettingsSection(String),
+    CloseDuplicateTabs,
+    SettingsSetGesturesEnabled(bool),
     SettingsSetCookieBanners(bool),
     SettingsRemoveAllowedDomain(String),
     PaletteSetFilter(crate::overlay_ui::PaletteFilter),
@@ -615,6 +637,9 @@ pub enum AppEvent {
     SpeedDialAddToFolder {
         tile_id: i64,
         folder_name: String,
+    },
+    SpeedDialRemoveFromFolder {
+        tile_id: i64,
     },
     SpeedDialRenameFolder {
         old_name: String,
@@ -1272,6 +1297,7 @@ pub struct AppState {
     pub active_tab_id: u64,
     pub split_view: Option<SplitViewState>,
     pub tab_mru: Vec<u64>,
+    pub tab_close_mode: TabCloseMode,
     pub workspaces: Vec<WorkspaceEntry>,
     pub active_workspace_id: i64,
     pub tab_groups: Vec<TabGroup>,
@@ -2379,7 +2405,7 @@ fn push_passwords_state(state_rc: &Rc<RefCell<AppState>>) {
         if targets.is_empty() {
             return;
         }
-        let unlocked = st.vault.is_unlocked();
+        let unlocked = st.vault.is_manager_unlocked();
         let entries = if unlocked {
             st.storage
                 .list_vault_credentials()
@@ -4198,15 +4224,84 @@ fn record_tab_active(tab_mru: &mut Vec<u64>, tab_id: u64) {
     tab_mru.push(tab_id);
 }
 
-fn pick_next_active_tab(remaining_ids: &[u64], closed_idx: usize, tab_mru: &[u64]) -> Option<u64> {
+fn pick_next_active_tab_with_mode(
+    remaining_ids: &[u64],
+    closed_idx: usize,
+    tab_mru: &[u64],
+    mode: TabCloseMode,
+) -> Option<u64> {
     if remaining_ids.is_empty() {
         return None;
+    }
+    if mode == TabCloseMode::Simple {
+        let next_idx = closed_idx.min(remaining_ids.len() - 1);
+        return Some(remaining_ids[next_idx]);
     }
     if let Some(&mru_id) = tab_mru.iter().rev().find(|id| remaining_ids.contains(id)) {
         return Some(mru_id);
     }
     let fallback_idx = closed_idx.saturating_sub(1).min(remaining_ids.len() - 1);
     Some(remaining_ids[fallback_idx])
+}
+
+#[cfg(test)]
+fn pick_next_active_tab(remaining_ids: &[u64], closed_idx: usize, tab_mru: &[u64]) -> Option<u64> {
+    pick_next_active_tab_with_mode(remaining_ids, closed_idx, tab_mru, TabCloseMode::History)
+}
+
+fn normalize_url_for_dedupe(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        if parsed.path() == "/" && parsed.query().is_none() {
+            let scheme = parsed.scheme().to_ascii_lowercase();
+            let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+            return match parsed.port() {
+                Some(p) => format!("{scheme}://{host}:{p}"),
+                None => format!("{scheme}://{host}"),
+            };
+        }
+        return parsed.to_string();
+    }
+    trimmed.trim_end_matches('#').to_ascii_lowercase()
+}
+
+pub fn find_duplicate_tab_ids(tabs: &[Tab], workspace_id: i64, active_tab_id: u64) -> Vec<u64> {
+    let mut groups: std::collections::HashMap<String, Vec<(u64, bool)>> =
+        std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for t in tabs {
+        if t.workspace_id != workspace_id || t.url.trim().is_empty() || t.url == NEWTAB_URL {
+            continue;
+        }
+        let key = normalize_url_for_dedupe(&t.url);
+        let entry = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            Vec::new()
+        });
+        entry.push((t.id, t.pinned));
+    }
+    let mut to_close = Vec::new();
+    for key in order {
+        let Some(list) = groups.get(&key) else {
+            continue;
+        };
+        if list.len() < 2 {
+            continue;
+        }
+        let keep_id = list
+            .iter()
+            .find(|(id, _)| *id == active_tab_id)
+            .or_else(|| list.iter().find(|(_, pinned)| *pinned))
+            .map(|(id, _)| *id)
+            .unwrap_or(list[0].0);
+        for &(id, pinned) in list {
+            if id != keep_id && !pinned {
+                to_close.push(id);
+            }
+        }
+    }
+    to_close
 }
 
 static FAVICON_FETCHED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
@@ -4834,6 +4929,62 @@ mod tests {
             "chrome-extension://lfoeajgcchlidpicbabpmckkejpckcfb/index.html",
             ""
         ));
+    }
+
+    #[test]
+    fn pending_vault_action_limits_windows_hello_to_passwords_page() {
+        assert!(PendingVaultAction::JustUnlock.requires_windows_hello());
+        assert!(PendingVaultAction::JustUnlock.unlocks_manager());
+
+        for action in [
+            PendingVaultAction::AutofillActive,
+            PendingVaultAction::FillCredential(1),
+            PendingVaultAction::SavePendingLogin,
+            PendingVaultAction::ImportCsv(String::new()),
+        ] {
+            assert!(!action.requires_windows_hello());
+            assert!(!action.unlocks_manager());
+        }
+    }
+
+    #[test]
+    fn tab_close_mode_history_vs_simple() {
+        // Tabs were [1, 2, 3, 4], closed tab 2 (index 1) -> remaining [1, 3, 4]
+        let remaining = vec![1, 3, 4];
+        let mru = vec![4, 1];
+        // History mode picks MRU (1)
+        assert_eq!(
+            pick_next_active_tab_with_mode(&remaining, 1, &mru, TabCloseMode::History),
+            Some(1)
+        );
+        // Simple mode picks tab immediately to the right (3)
+        assert_eq!(
+            pick_next_active_tab_with_mode(&remaining, 1, &mru, TabCloseMode::Simple),
+            Some(3)
+        );
+        // Simple mode closing rightmost tab (was index 3) falls back to new rightmost (4)
+        assert_eq!(
+            pick_next_active_tab_with_mode(&remaining, 3, &mru, TabCloseMode::Simple),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn find_duplicate_tab_ids_keeps_active_and_pinned_within_workspace() {
+        let mk = |id: u64, ws: i64, url: &str, pinned: bool| {
+            make_tab(id, ws, url.to_string(), String::new(), pinned)
+        };
+        let tabs = vec![
+            mk(1, 1, "https://github.com/", false),
+            mk(2, 1, "https://github.com", false),
+            mk(3, 1, "https://example.com/a", true),
+            mk(4, 1, "https://example.com/a", false),
+            mk(5, 2, "https://github.com/", false), // different workspace
+            mk(6, 1, NEWTAB_URL, false),
+            mk(7, 1, NEWTAB_URL, false),
+        ];
+        // Active is 2 -> keep 2 (close 1), keep pinned 3 (close 4), skip ws 2 and newtabs
+        assert_eq!(find_duplicate_tab_ids(&tabs, 1, 2), vec![1, 4]);
     }
 }
 

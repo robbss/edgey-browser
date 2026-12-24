@@ -87,6 +87,8 @@ pub struct TabDragState {
     pub active: bool,
 }
 
+pub const OMNIBOX_TEXT_INSET_X: f32 = 26.0;
+
 pub struct ChromeUiState {
     pub omnibox: NativeTextInput,
     pub dev_width_input: NativeTextInput,
@@ -105,6 +107,8 @@ pub struct ChromeUiState {
     pub preview_shown_for: Option<u64>,
     pub toast: Option<ChromeToast>,
     pub mouse_selecting: bool,
+    pub omnibox_pending_drag: Option<(f32, usize)>,
+    pub omnibox_last_click: Option<(Instant, f32, u8)>,
     pub bitmaps: BitmapCache,
 }
 
@@ -128,6 +132,8 @@ impl Default for ChromeUiState {
             preview_shown_for: None,
             toast: None,
             mouse_selecting: false,
+            omnibox_pending_drag: None,
+            omnibox_last_click: None,
             bitmaps: BitmapCache::default(),
         }
     }
@@ -221,6 +227,7 @@ impl ChromeUiState {
         self.dev_width_input.focused = false;
         self.dev_height_input.focused = false;
         self.mouse_selecting = false;
+        self.omnibox_pending_drag = None;
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<ChromeHitAction> {
@@ -512,7 +519,7 @@ pub fn paint_window_d2d(
             }
             ctx.draw_brand_logo(23.0, 18.0, rgb_f(226, 232, 240));
             ui.hit_boxes.push(ChromeHitBox {
-                rect: brand_rect,
+                rect: if maximized { (brand_rect.0, 0.0, brand_rect.2, 33.0) } else { brand_rect },
                 action: ChromeHitAction::BrandMenu,
             });
 
@@ -635,7 +642,10 @@ pub fn paint_window_d2d(
                         ctx.stroke_rounded(gr.0, gr.1, gr.2, gr.3, 5.0, rgba(255, 255, 255, 0.12), 1.0);
                         ctx.fill_circle(gr.0 + 8.0, 17.5, 3.0, col);
                         ctx.draw_text(&g.name, &shared.formats.ui_11_semi, gr.0 + 15.0, gr.1, gr.2 - 5.0, gr.3, rgb_f(226, 232, 240));
-                        ui.hit_boxes.push(ChromeHitBox { rect: gr, action: ChromeHitAction::TabGroup(g.id) });
+                        ui.hit_boxes.push(ChromeHitBox {
+                            rect: if maximized { (gr.0, 0.0, gr.2, 33.0) } else { gr },
+                            action: ChromeHitAction::TabGroup(g.id),
+                        });
                         x += gw + 4.0;
                     }
                     if g.collapsed && tid != active_id {
@@ -695,7 +705,13 @@ pub fn paint_window_d2d(
                 let is_active = tid == active_id;
                 let tx = item.tx;
                 let tw = item.tw;
-                let top_y = if is_active || item.is_dragged { 3.0 } else { 4.0 };
+                let top_y = if maximized {
+                    0.0
+                } else if is_active || item.is_dragged {
+                    3.0
+                } else {
+                    4.0
+                };
                 let bot_y = if is_active || item.is_dragged { 34.0 } else { 33.0 };
                 let tr = (tx, top_y, tx + tw, bot_y);
                 let is_hov = !item.is_dragged
@@ -711,27 +727,47 @@ pub fn paint_window_d2d(
                         ctx.fill_rect(tr.0 + 5.0, tr.1, tr.2 - 5.0, tr.1 + 2.0, gc);
                     }
                 } else if is_active {
-                    ctx.fill_rounded(tr.0, tr.1, tr.2, tr.3 + 2.0, 3.0, rgb_f(22, 25, 34));
-                    // Flat bottom seamlessly blends into the #161922 nav strip, covering the y=33.5 hairline
-                    ctx.fill_rect(tr.0, 27.0, tr.2, 34.5, rgb_f(22, 25, 34));
-                    let edge = rgba(255, 255, 255, 0.09);
-                    ctx.draw_line(tr.0 + 0.5, tr.1 + 2.0, tr.0 + 0.5, 34.0, edge, 1.0);
-                    ctx.draw_line(tr.0 + 2.0, tr.1 + 0.5, tr.2 - 2.0, tr.1 + 0.5, edge, 1.0);
-                    ctx.draw_line(tr.2 - 0.5, tr.1 + 2.0, tr.2 - 0.5, 34.0, edge, 1.0);
-                    if let Some(gc) = item.grp_color {
-                        ctx.fill_rect(tr.0 + 5.0, tr.1 + 0.5, tr.2 - 5.0, tr.1 + 2.5, gc);
+                    if maximized {
+                        ctx.fill_rect(tr.0, 0.0, tr.2, tr.3 + 1.0, rgb_f(22, 25, 34));
+                        let edge = rgba(255, 255, 255, 0.09);
+                        ctx.draw_line(tr.0 + 0.5, 0.0, tr.0 + 0.5, 34.0, edge, 1.0);
+                        ctx.draw_line(tr.2 - 0.5, 0.0, tr.2 - 0.5, 34.0, edge, 1.0);
+                        if let Some(gc) = item.grp_color {
+                            ctx.fill_rect(tr.0, 0.0, tr.2, 2.5, gc);
+                        }
+                    } else {
+                        ctx.fill_rounded(tr.0, tr.1, tr.2, tr.3 + 2.0, 3.0, rgb_f(22, 25, 34));
+                        // Flat bottom seamlessly blends into the #161922 nav strip, covering the y=33.5 hairline
+                        ctx.fill_rect(tr.0, 27.0, tr.2, 34.5, rgb_f(22, 25, 34));
+                        let edge = rgba(255, 255, 255, 0.09);
+                        ctx.draw_line(tr.0 + 0.5, tr.1 + 2.0, tr.0 + 0.5, 34.0, edge, 1.0);
+                        ctx.draw_line(tr.0 + 2.0, tr.1 + 0.5, tr.2 - 2.0, tr.1 + 0.5, edge, 1.0);
+                        ctx.draw_line(tr.2 - 0.5, tr.1 + 2.0, tr.2 - 0.5, 34.0, edge, 1.0);
+                        if let Some(gc) = item.grp_color {
+                            ctx.fill_rect(tr.0 + 5.0, tr.1 + 0.5, tr.2 - 5.0, tr.1 + 2.5, gc);
+                        }
                     }
                 } else {
                     if is_hov {
-                        ctx.fill_rounded(tr.0, tr.1, tr.2, tr.3, 3.0, rgba(255, 255, 255, 0.045));
+                        if maximized {
+                            ctx.fill_rect(tr.0, 0.0, tr.2, tr.3, rgba(255, 255, 255, 0.045));
+                        } else {
+                            ctx.fill_rounded(tr.0, tr.1, tr.2, tr.3, 3.0, rgba(255, 255, 255, 0.045));
+                        }
                     }
                     if let Some(gc) = item.grp_color {
-                        ctx.fill_rect(tr.0 + 5.0, tr.1 + 0.5, tr.2 - 5.0, tr.1 + 2.5, gc);
+                        ctx.fill_rect(
+                            if maximized { tr.0 } else { tr.0 + 5.0 },
+                            if maximized { 0.0 } else { tr.1 + 0.5 },
+                            if maximized { tr.2 } else { tr.2 - 5.0 },
+                            if maximized { 2.5 } else { tr.1 + 2.5 },
+                            gc,
+                        );
                     }
                 }
 
                 ui.hit_boxes.push(ChromeHitBox {
-                    rect: (item.target_x, 3.0, item.target_x + tw, 34.0),
+                    rect: (item.target_x, if maximized { 0.0 } else { 3.0 }, item.target_x + tw, 34.0),
                     action: ChromeHitAction::Tab(tid),
                 });
 
@@ -778,10 +814,14 @@ pub fn paint_window_d2d(
                     let show_close = (is_active || is_hov) && tw >= 56.0 && !item.is_dragged;
                     if show_close {
                         let cr = (tr.2 - 23.0, 9.5, tr.2 - 5.0, 27.5);
-                        if hover.as_ref() == Some(&ChromeHitAction::TabClose(tid)) {
+                        let close_hov = hover.as_ref() == Some(&ChromeHitAction::TabClose(tid));
+                        let close_prs = pressed.as_ref() == Some(&ChromeHitAction::TabClose(tid));
+                        if close_prs && close_hov {
+                            ctx.fill_rounded(cr.0, cr.1, cr.2, cr.3, 3.0, rgba(244, 63, 94, 0.45));
+                        } else if close_hov {
                             ctx.fill_rounded(cr.0, cr.1, cr.2, cr.3, 3.0, rgba(255, 255, 255, 0.14));
                         }
-                        let ccol = if hover.as_ref() == Some(&ChromeHitAction::TabClose(tid)) {
+                        let ccol = if close_hov {
                             rgb_f(248, 250, 252)
                         } else {
                             rgb_f(176, 185, 200)
@@ -906,7 +946,10 @@ pub fn paint_window_d2d(
                 ctx.fill_rounded(nr.0, nr.1, nr.2, nr.3, 4.0, rgba(255, 255, 255, 0.08));
             }
             ctx.draw_icon_plus((nr.0 + nr.2) * 0.5, 18.0, rgb_f(166, 174, 189));
-            ui.hit_boxes.push(ChromeHitBox { rect: nr, action: ChromeHitAction::NewTab });
+            ui.hit_boxes.push(ChromeHitBox {
+                rect: if maximized { (nr.0, 0.0, nr.2, 33.0) } else { nr },
+                action: ChromeHitAction::NewTab,
+            });
 
             // Drag spacer covers empty tab strip area up to right_limit
             if nr.2 + 4.0 < right_limit {
@@ -1156,7 +1199,7 @@ pub fn paint_window_d2d(
                 rgb_f(130, 140, 158)
             };
             ctx.draw_icon_lock(omni_r.0 + 13.0, 52.0, lock_col);
-            let text_l = omni_r.0 + 26.0;
+            let text_l = omni_r.0 + OMNIBOX_TEXT_INSET_X;
             let text_r = omni_r.2 - 10.0;
             if omni_focused {
                 ui.omnibox.draw(

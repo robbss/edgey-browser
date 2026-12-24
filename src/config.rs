@@ -116,6 +116,8 @@ pub struct Config {
     pub adblock_paused_hosts: Vec<String>,
     #[serde(default)]
     pub adblock_block_cookie_banners: bool,
+    #[serde(default = "default_true")]
+    pub gestures_enabled: bool,
 }
 
 impl Default for Config {
@@ -138,6 +140,7 @@ impl Default for Config {
             auto_format_json_md: true,
             adblock_paused_hosts: Vec::new(),
             adblock_block_cookie_banners: false,
+            gestures_enabled: true,
         }
     }
 }
@@ -339,9 +342,12 @@ mod tests {
         cfg.add_https_exception("http.badssl.com");
         cfg.adblock_paused_hosts.push("example.com".into());
         cfg.adblock_block_cookie_banners = true;
+        assert!(cfg.gestures_enabled);
+        cfg.gestures_enabled = false;
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed, cfg);
+        assert!(!parsed.gestures_enabled);
         assert!(!cfg.toggle_https_exception("http.badssl.com"));
         assert!(cfg.toggle_https_exception("legacy.local"));
     }

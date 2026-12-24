@@ -54,6 +54,7 @@
         postGesture({ type: "bg_open_hint" });
       }
       if (e.button !== 2) return;
+      if (window.__edgeyGesturesEnabled === false) return;
       suppressNextContextMenu = false;
       state = {
         startX: e.clientX,

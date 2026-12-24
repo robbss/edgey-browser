@@ -18,6 +18,7 @@ const MASTER_KEY_META: &str = "vault_master_key";
 
 pub struct VaultService {
     unlocked_key: Option<[u8; 32]>,
+    manager_unlocked: bool,
     last_activity: Option<Instant>,
 }
 
@@ -40,6 +41,7 @@ impl VaultService {
     pub fn new() -> Self {
         Self {
             unlocked_key: None,
+            manager_unlocked: false,
             last_activity: None,
         }
     }
@@ -48,8 +50,12 @@ impl VaultService {
         self.unlocked_key.is_some()
     }
 
+    pub fn is_manager_unlocked(&self) -> bool {
+        self.unlocked_key.is_some() && self.manager_unlocked
+    }
+
     pub fn touch(&mut self) {
-        if self.unlocked_key.is_some() {
+        if self.is_manager_unlocked() {
             self.last_activity = Some(Instant::now());
         }
     }
@@ -59,6 +65,7 @@ impl VaultService {
             zeroize_bytes(key);
         }
         self.unlocked_key = None;
+        self.manager_unlocked = false;
         self.last_activity = None;
     }
 
@@ -78,6 +85,9 @@ impl VaultService {
     }
 
     pub fn unlock_with_dpapi(&mut self, storage: &Storage) -> Result<(), String> {
+        if self.unlocked_key.is_some() {
+            return Ok(());
+        }
         let key: [u8; 32] = if let Some(hex_str) = storage.get_meta(MASTER_KEY_META) {
             let wrapped = hex_decode(&hex_str)?;
             let mut plain = dpapi_unprotect(&wrapped)?;
@@ -97,6 +107,12 @@ impl VaultService {
             k
         };
         self.unlocked_key = Some(key);
+        Ok(())
+    }
+
+    pub fn unlock_manager_with_dpapi(&mut self, storage: &Storage) -> Result<(), String> {
+        self.unlock_with_dpapi(storage)?;
+        self.manager_unlocked = true;
         self.last_activity = Some(Instant::now());
         Ok(())
     }
@@ -472,10 +488,53 @@ mod tests {
 
         let mut vault = VaultService::new();
         vault.unlocked_key = Some([0x7fu8; 32]);
+        vault.manager_unlocked = true;
         vault.last_activity = Some(Instant::now());
         assert!(vault.is_unlocked());
+        assert!(vault.is_manager_unlocked());
         vault.lock();
         assert!(!vault.is_unlocked());
+        assert!(!vault.is_manager_unlocked());
         assert!(vault.last_activity.is_none());
+    }
+
+    #[test]
+    fn dpapi_unlock_keeps_manager_locked_until_manager_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_vault_manager_lock_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(&dir.join("test.db")).expect("open temp storage");
+
+        let mut vault = VaultService::new();
+        vault.unlock_with_dpapi(&storage).expect("dpapi unlock");
+        assert!(vault.is_unlocked());
+        assert!(!vault.is_manager_unlocked());
+        assert!(vault.last_activity.is_none());
+
+        let (nonce, ct) = vault
+            .encrypt_password("https://example.com", "alice", "hunter2")
+            .expect("encrypt after dpapi unlock");
+        let dec = vault
+            .decrypt_password("https://example.com", "alice", &nonce, &ct)
+            .expect("decrypt after dpapi unlock");
+        assert_eq!(dec, "hunter2");
+
+        vault
+            .unlock_manager_with_dpapi(&storage)
+            .expect("manager unlock");
+        assert!(vault.is_unlocked());
+        assert!(vault.is_manager_unlocked());
+        assert!(vault.last_activity.is_some());
+
+        vault.lock();
+        assert!(!vault.is_unlocked());
+        assert!(!vault.is_manager_unlocked());
+        assert!(vault.last_activity.is_none());
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

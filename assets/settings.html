@@ -275,6 +275,14 @@
         <h2>Gestures</h2>
         <p class="sub">Right-click drag gestures. Changes apply immediately.</p>
         <div class="card">
+          <div class="row" style="margin-bottom:10px;">
+            <div>
+              <div class="label">Enable Mouse Gestures</div>
+              <div class="hint">Disable right-click drag gestures across pages and Speed Dial without losing your mappings.</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="gesturesEnabled" checked /><span class="slider"></span></label>
+          </div>
+          <div id="gesturesControls">
           <div class="row">
             <div class="ctx-tabs" id="ctxTabs">
               <button class="ctx-tab active" data-ctx="page">Page</button>
@@ -294,6 +302,7 @@
             <input type="text" id="newStroke" placeholder="Stroke (e.g. UD or Shift+D)" style="width:170px;" />
             <select id="newAction" style="flex:1;"></select>
             <button class="btn btn-primary btn-sm" id="addGestureBtn">Add / Update</button>
+          </div>
           </div>
           <div class="status-msg" id="gesturesStatus"></div>
         </div>
@@ -332,7 +341,7 @@
             <input type="number" id="deepMin" min="0" max="1440" style="width:90px;" />
           </div>
           <div class="row">
-            <div><div class="label">Require Windows Hello to unlock Vault</div><div class="hint">Falls back to Windows account protection if unavailable.</div></div>
+            <div><div class="label">Require Windows Hello for Passwords page</div><div class="hint">Protects edgey://passwords with Windows Hello PIN/biometrics. Autofill and saving logins use Windows account protection silently.</div></div>
             <input type="checkbox" id="requireHello" />
           </div>
           <div class="row">
@@ -774,6 +783,9 @@
         }
 
         // Gestures
+        const gesturesOn = s.config.gestures_enabled !== false;
+        document.getElementById("gesturesEnabled").checked = gesturesOn;
+        document.getElementById("gesturesControls").style.opacity = gesturesOn ? "1" : "0.5";
         renderGestures();
 
         // Keywords
@@ -1120,6 +1132,15 @@
       document.getElementById("saveHibBtn").addEventListener("click", () => {
         send(saveConfigPayload());
         setStatus("hibStatus", "Saved.");
+      });
+
+      document.getElementById("gesturesEnabled").addEventListener("change", (e) => {
+        const on = !!e.target.checked;
+        document.getElementById("gesturesControls").style.opacity = on ? "1" : "0.5";
+        document.getElementById("gesturesStatus").textContent = on
+          ? "Mouse gestures enabled."
+          : "Mouse gestures disabled.";
+        send({ type: "settings_set_gestures_enabled", enabled: on });
       });
 
       document.getElementById("addGestureBtn").addEventListener("click", () => {

@@ -336,6 +336,7 @@ pub struct SpeedDialUiState {
     pub folder_anim: PopAnim,
     pub folder_renaming: bool,
     pub folder_rename_input: NativeTextInput,
+    pub folder_modal_rect: (f32, f32, f32, f32),
     pub scroll_y: f32,
     pub max_scroll_y: f32,
     pub last_rect: (f32, f32, f32, f32),
@@ -371,6 +372,7 @@ impl Default for SpeedDialUiState {
             folder_anim: PopAnim::default(),
             folder_renaming: false,
             folder_rename_input: NativeTextInput::new("Folder name"),
+            folder_modal_rect: (0.0, 0.0, 0.0, 0.0),
             scroll_y: 0.0,
             max_scroll_y: 0.0,
             last_rect: (0.0, 0.0, 0.0, 0.0),
@@ -2055,6 +2057,19 @@ pub fn paint_speed_dial(
             let mt = (ct + (ch - modal_h) * 0.5).max(ct + 16.0);
             let mr = ml + modal_w;
             let mb = mt + modal_h;
+            ui.folder_modal_rect = (ml, mt, mr, mb);
+            let folder_drag = ui
+                .drag_tile
+                .as_ref()
+                .filter(|d| d.active && d.in_folder_modal)
+                .cloned();
+            let drag_outside_folder = folder_drag
+                .as_ref()
+                .is_some_and(|d| !pt_in_rect(d.cur_x, d.cur_y, ui.folder_modal_rect));
+            let dragged_folder_tile = folder_drag.as_ref().and_then(|d| match d.kind {
+                SdDragKind::Tile(id) => folder_items.iter().copied().find(|t| t.id == id),
+                _ => None,
+            });
 
             crate::d2d::with_popout_transform(
                 rt,
@@ -2067,7 +2082,19 @@ pub fn paint_speed_dial(
                 || {
                     ctx.fill_rounded(ml - 4.0, mt - 1.0, mr + 4.0, mb + 7.0, 12.0, rgba(0, 0, 0, 0.30));
                     ctx.fill_rounded(ml, mt, mr, mb, 10.0, rgb_f(20, 24, 35));
-                    ctx.stroke_rounded(ml, mt, mr, mb, 10.0, rgba(255, 255, 255, 0.14), 1.0);
+                    ctx.stroke_rounded(
+                        ml,
+                        mt,
+                        mr,
+                        mb,
+                        10.0,
+                        if drag_outside_folder {
+                            rgba(96, 165, 250, 0.55)
+                        } else {
+                            rgba(255, 255, 255, 0.14)
+                        },
+                        if drag_outside_folder { 1.5 } else { 1.0 },
+                    );
                     if interactive {
                         ui.hit_boxes.push(SdHitBox {
                             rect: (ml, mt, mr, mb),
@@ -2258,6 +2285,9 @@ pub fn paint_speed_dial(
                                 || matches!(overlay_hover_act.as_ref(), Some(SdHitAction::TileRemove(id)) if *id == t.id));
                         let lift = if is_hovered { -1.0 } else { 0.0 };
                         let dr = (rect.0, rect.1 + lift, rect.2, rect.3 + lift);
+                        let is_drag_src = folder_drag
+                            .as_ref()
+                            .is_some_and(|d| matches!(d.kind, SdDragKind::Tile(id) if id == t.id));
 
                         ctx.fill_rounded(
                             dr.0,
@@ -2265,7 +2295,13 @@ pub fn paint_speed_dial(
                             dr.2,
                             dr.3,
                             7.0,
-                            if is_hovered { rgb_f(27, 32, 45) } else { rgb_f(16, 19, 27) },
+                            if is_drag_src {
+                                rgba(16, 19, 27, 0.35)
+                            } else if is_hovered {
+                                rgb_f(27, 32, 45)
+                            } else {
+                                rgb_f(16, 19, 27)
+                            },
                         );
                         ctx.stroke_rounded(
                             dr.0,
@@ -2273,7 +2309,13 @@ pub fn paint_speed_dial(
                             dr.2,
                             dr.3,
                             7.0,
-                            if is_hovered { rgba(203, 213, 225, 0.32) } else { rgba(255, 255, 255, 0.08) },
+                            if is_drag_src {
+                                rgba(255, 255, 255, 0.12)
+                            } else if is_hovered {
+                                rgba(203, 213, 225, 0.32)
+                            } else {
+                                rgba(255, 255, 255, 0.08)
+                            },
                             1.0,
                         );
 
@@ -2331,6 +2373,71 @@ pub fn paint_speed_dial(
                     }
                 },
             );
+
+            if let (Some(drag), Some(dt)) = (folder_drag.as_ref(), dragged_folder_tile) {
+                let gw = 168.0f32;
+                let gh = 56.0f32;
+                let gx = drag.cur_x - gw * 0.5;
+                let gy = drag.cur_y - gh * 0.5;
+                ctx.fill_rounded(gx - 3.0, gy + 4.0, gx + gw + 3.0, gy + gh + 8.0, 9.0, rgba(0, 0, 0, 0.38));
+                ctx.fill_rounded(gx, gy, gx + gw, gy + gh, 8.0, rgb_f(30, 36, 52));
+                ctx.stroke_rounded(
+                    gx,
+                    gy,
+                    gx + gw,
+                    gy + gh,
+                    8.0,
+                    if drag_outside_folder {
+                        rgba(96, 165, 250, 0.85)
+                    } else {
+                        rgba(226, 232, 240, 0.45)
+                    },
+                    1.2,
+                );
+                let host = display_host(&dt.url);
+                let well = 28.0f32;
+                draw_icon_well(
+                    ctx,
+                    rt,
+                    shared,
+                    bitmaps,
+                    gx + 10.0 + well * 0.5,
+                    gy + gh * 0.5,
+                    well,
+                    6.0,
+                    &host,
+                    &dt.badge,
+                    &dt.favicon_data,
+                    &shared.formats.mono_10,
+                    true,
+                );
+                ctx.draw_text(
+                    &dt.title,
+                    rail_title_fmt,
+                    gx + 46.0,
+                    gy + 10.0,
+                    gx + gw - 10.0,
+                    gy + 28.0,
+                    rgb_f(241, 245, 249),
+                );
+                ctx.draw_text(
+                    if drag_outside_folder {
+                        "Drop to remove from folder"
+                    } else {
+                        &host
+                    },
+                    meta_fmt,
+                    gx + 46.0,
+                    gy + 28.0,
+                    gx + gw - 10.0,
+                    gy + 46.0,
+                    if drag_outside_folder {
+                        rgb_f(147, 197, 253)
+                    } else {
+                        rgb_f(148, 163, 184)
+                    },
+                );
+            }
         }
     }
 

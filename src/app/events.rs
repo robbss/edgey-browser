@@ -591,6 +591,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.tabs.push(make_tab(id, ws_id, resolved, title, false));
                 if activate {
                     st.active_tab_id = id;
+                    st.tab_close_mode = TabCloseMode::History;
                     record_tab_active(&mut st.tab_mru, id);
                     st.speed_dial_ui.dismiss_transient_overlays();
                 }
@@ -716,10 +717,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     {
                         st.split_view = None;
                     }
+                    let removed_ws = st.tabs[idx].workspace_id;
+                    let closed_ws_idx = st
+                        .tabs
+                        .iter()
+                        .filter(|t| t.workspace_id == removed_ws)
+                        .position(|t| t.id == target_id)
+                        .unwrap_or(0);
                     let removed = st.tabs.remove(idx);
                     st.adblock.clear_tab_pause(target_id);
                     st.tab_mru.retain(|&id| id != target_id);
-                    let removed_ws = removed.workspace_id;
                     if !st.is_private && removed.url != NEWTAB_URL {
                         st.storage.push_closed_tab(&removed.url, &removed.title);
                     }
@@ -730,21 +737,26 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             .filter(|t| t.workspace_id == removed_ws)
                             .map(|t| t.id)
                             .collect();
-                        let (next_id, made_newtab) =
-                            if let Some(id) = pick_next_active_tab(&same_ws_ids, 0, &st.tab_mru) {
-                                (id, false)
-                            } else {
-                                // Keep user in their workspace by spawning a fresh Speed Dial tab
-                                let id = next_tab_id_global();
-                                st.tabs.push(make_tab(
-                                    id,
-                                    removed_ws,
-                                    NEWTAB_URL.to_string(),
-                                    default_title_for_url(NEWTAB_URL),
-                                    false,
-                                ));
-                                (id, true)
-                            };
+                        let (next_id, made_newtab) = if let Some(id) =
+                            pick_next_active_tab_with_mode(
+                                &same_ws_ids,
+                                closed_ws_idx,
+                                &st.tab_mru,
+                                st.tab_close_mode,
+                            ) {
+                            (id, false)
+                        } else {
+                            // Keep user in their workspace by spawning a fresh Speed Dial tab
+                            let id = next_tab_id_global();
+                            st.tabs.push(make_tab(
+                                id,
+                                removed_ws,
+                                NEWTAB_URL.to_string(),
+                                default_title_for_url(NEWTAB_URL),
+                                false,
+                            ));
+                            (id, true)
+                        };
                         st.active_tab_id = next_id;
                         record_tab_active(&mut st.tab_mru, next_id);
                         st.speed_dial_ui.dismiss_transient_overlays();
@@ -820,6 +832,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if st.active_tab_id != tab_id || st.active_workspace_id != target_ws {
                         st.active_workspace_id = target_ws;
                         st.active_tab_id = tab_id;
+                        st.tab_close_mode = TabCloseMode::History;
                         record_tab_active(&mut st.tab_mru, tab_id);
                         st.speed_dial_ui.dismiss_transient_overlays();
                         let resume_wv = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -889,6 +902,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 ws_tabs[idx]
             };
             handle_event(state_rc, AppEvent::SwitchTab(next_id));
+            state_rc.borrow_mut().tab_close_mode = TabCloseMode::Simple;
         }
 
         AppEvent::TogglePin(tab_id) => {
@@ -2219,22 +2233,82 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::OpenAdblockSettings => {
+            handle_event(state_rc, AppEvent::OpenSettingsSection("adblock".to_string()));
+        }
+
+        AppEvent::OpenSettingsSection(section) => {
             hide_overlay_if_open(state_rc);
+            {
+                let mut st = state_rc.borrow_mut();
+                st.pending_settings_section = Some(section.clone());
+            }
             open_or_focus_internal_tab(state_rc, SETTINGS_URL);
-            let wv_opt = state_rc
+            let targets: Vec<ICoreWebView2> = state_rc
                 .borrow()
                 .tabs
                 .iter()
-                .find(|t| t.url == SETTINGS_URL)
-                .and_then(|t| t.webview.clone());
-            if let Some(wv) = wv_opt {
-                let js = windows_core::HSTRING::from(
-                    "document.querySelector('[data-sec=\"adblock\"]')?.click();",
-                );
-                unsafe {
-                    let _ = wv.ExecuteScript(&js, None);
+                .filter(|t| t.url == SETTINGS_URL)
+                .filter_map(|t| t.webview.clone())
+                .collect();
+            if !targets.is_empty() {
+                if let Ok(json) = serde_json::to_string(&serde_json::json!({
+                    "type": "open_settings_section",
+                    "section": section,
+                })) {
+                    for wv in targets {
+                        post_json_to_webview(&wv, &json);
+                    }
                 }
             }
+        }
+
+        AppEvent::CloseDuplicateTabs => {
+            hide_overlay_if_open(state_rc);
+            let dup_ids = {
+                let st = state_rc.borrow();
+                find_duplicate_tab_ids(&st.tabs, st.active_workspace_id, st.active_tab_id)
+            };
+            if dup_ids.is_empty() {
+                push_toast(state_rc, "No duplicate tabs in active workspace");
+                return;
+            }
+            let count = dup_ids.len();
+            for id in dup_ids {
+                handle_event(state_rc, AppEvent::CloseTab(Some(id)));
+            }
+            let suffix = if count == 1 { "" } else { "s" };
+            push_toast(state_rc, &format!("Closed {count} duplicate tab{suffix}"));
+        }
+
+        AppEvent::SettingsSetGesturesEnabled(enabled) => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.gestures_enabled = enabled;
+                st.config.save(&st.config_path);
+            }
+            let mut webviews: Vec<ICoreWebView2> = Vec::new();
+            for w in all_window_states() {
+                if let Ok(mut s) = w.try_borrow_mut() {
+                    s.config.gestures_enabled = enabled;
+                    for t in &s.tabs {
+                        if let Some(ref wv) = t.webview {
+                            webviews.push(wv.clone());
+                        }
+                    }
+                }
+            }
+            for wv in webviews {
+                crate::webview::set_gestures_enabled(&wv, enabled);
+            }
+            broadcast_settings_state(state_rc);
+            push_toast(
+                state_rc,
+                if enabled {
+                    "Mouse gestures enabled"
+                } else {
+                    "Mouse gestures disabled"
+                },
+            );
         }
 
         AppEvent::SettingsSetCookieBanners(enabled) => {
@@ -2705,6 +2779,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             }
             push_bookmarks_state(state_rc);
+            push_passwords_state(state_rc);
             broadcast_settings_status(
                 state_rc,
                 "importPwStatus",
@@ -2714,10 +2789,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- Vault ---
         AppEvent::VaultUnlockRequest(pending_action) => {
-            let require_hello = state_rc.borrow().config.vault_require_windows_hello;
+            let require_hello = state_rc.borrow().config.vault_require_windows_hello
+                && pending_action.requires_windows_hello();
             if require_hello {
                 request_windows_hello_async(
-                    "Unlock Edgey Local Password Vault".to_string(),
+                    "Unlock Edgey Password Manager".to_string(),
                     pending_action,
                 );
             } else {
@@ -2736,6 +2812,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 push_toast(state_rc, "Vault unlock canceled");
                 return;
             }
+            let unlock_manager = pending_action.unlocks_manager();
             let res = {
                 let mut st = state_rc.borrow_mut();
                 let AppState {
@@ -2743,13 +2820,19 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     ref storage,
                     ..
                 } = *st;
-                vault.unlock_with_dpapi(storage)
+                if unlock_manager {
+                    vault.unlock_manager_with_dpapi(storage)
+                } else {
+                    vault.unlock_with_dpapi(storage)
+                }
             };
             if let Err(err) = res {
                 push_toast(state_rc, &format!("Vault error: {err}"));
                 return;
             }
-            push_passwords_state(state_rc);
+            if unlock_manager {
+                push_passwords_state(state_rc);
+            }
             match pending_action {
                 PendingVaultAction::JustUnlock => push_toast(state_rc, "Vault unlocked"),
                 PendingVaultAction::AutofillActive => {
@@ -2784,10 +2867,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             let res = {
                 let mut st = state_rc.borrow_mut();
-                st.vault.touch();
-                st.vault
-                    .encrypt_password(&norm, &username, &password)
-                    .map(|(n, ct)| st.storage.upsert_vault_credential(&norm, &username, &n, &ct))
+                if !st.vault.is_manager_unlocked() {
+                    Err("Vault is locked".to_string())
+                } else {
+                    st.vault.touch();
+                    st.vault
+                        .encrypt_password(&norm, &username, &password)
+                        .map(|(n, ct)| st.storage.upsert_vault_credential(&norm, &username, &n, &ct))
+                }
             };
             match res {
                 Ok(()) => {
@@ -2841,7 +2928,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::VaultCopyId(id) => {
             let pw = {
                 let mut st = state_rc.borrow_mut();
-                if !st.vault.is_unlocked() {
+                if !st.vault.is_manager_unlocked() {
                     return;
                 }
                 st.vault.touch();
@@ -2863,8 +2950,18 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::VaultDeleteId(id) => {
-            state_rc.borrow().storage.delete_vault_credential(id);
-            push_passwords_state(state_rc);
+            let deleted = {
+                let mut st = state_rc.borrow_mut();
+                if !st.vault.is_manager_unlocked() {
+                    return;
+                }
+                st.vault.touch();
+                st.storage.delete_vault_credential(id);
+                true
+            };
+            if deleted {
+                push_passwords_state(state_rc);
+            }
         }
 
         AppEvent::VaultAutofillActive => {
@@ -2923,10 +3020,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 else {
                     return;
                 };
-                if st.vault.is_unlocked() {
-                    let existing = st.storage.find_vault_credentials_for_origin(&origin);
-                    if let Some(m) = existing.into_iter().find(|r| r.username == username) {
-                        if let Ok(pw) = st.vault.decrypt_password(
+                let existing = st.storage.find_vault_credentials_for_origin(&origin);
+                if let Some(m) = existing.into_iter().find(|r| r.username == username) {
+                    let AppState {
+                        ref mut vault,
+                        ref storage,
+                        ..
+                    } = *st;
+                    if vault.unlock_with_dpapi(storage).is_ok() {
+                        if let Ok(pw) = vault.decrypt_password(
                             &m.origin,
                             &m.username,
                             &m.password_nonce,
@@ -4331,6 +4433,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     st.tabs.push(make_tab(id, ws_id, url, title, false));
                     st.active_workspace_id = ws_id;
                     st.active_tab_id = id;
+                    st.tab_close_mode = TabCloseMode::History;
                     record_tab_active(&mut st.tab_mru, id);
                     id
                 };
@@ -4555,6 +4658,27 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 .add_speed_dial_to_folder(tile_id, &folder_name);
             broadcast_speed_dial(state_rc);
             push_toast(state_rc, &format!("Added to {folder_name}"));
+        }
+
+        AppEvent::SpeedDialRemoveFromFolder { tile_id } => {
+            let prev = state_rc
+                .borrow()
+                .storage
+                .remove_speed_dial_from_folder(tile_id);
+            if let Some(prev_folder) = prev {
+                let remaining = state_rc
+                    .borrow()
+                    .storage
+                    .list_speed_dial()
+                    .into_iter()
+                    .filter(|t| t.folder_name.trim() == prev_folder)
+                    .count();
+                if remaining == 0 {
+                    state_rc.borrow_mut().speed_dial_ui.close_folder_popout();
+                }
+                broadcast_speed_dial(state_rc);
+                push_toast(state_rc, "Moved out of folder");
+            }
         }
 
         AppEvent::SpeedDialRenameFolder { old_name, new_name } => {
@@ -4830,7 +4954,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if !is_newtab && !is_settings {
                         let host = extract_host(&t.url);
                         let paused = !st.adblock.is_enabled_for(tab_id, &host);
-                        t.webview.clone().map(|w| (w, paused))
+                        t.webview
+                            .clone()
+                            .map(|w| (w, paused, st.config.gestures_enabled))
                     } else {
                         None
                     }
@@ -4845,8 +4971,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 };
                 (fmt, rec, sync, sync_split, cws_wv)
             };
-            if let Some((wv, paused)) = shield_sync {
+            if let Some((wv, paused, gestures_enabled)) = shield_sync {
                 crate::webview::set_popup_shield_paused(&wv, paused);
+                crate::webview::set_gestures_enabled(&wv, gestures_enabled);
             }
             if let Some(wv) = fmt_wv {
                 crate::webview::inject_auto_formatter(&wv);
@@ -5094,6 +5221,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             shift,
             context,
         } => {
+            if !state_rc.borrow().config.gestures_enabled {
+                return;
+            }
             if context.kind == "page" {
                 let macro_id = state_rc
                     .borrow()

@@ -1404,6 +1404,28 @@ impl Storage {
         self.list_speed_dial()
     }
 
+    pub fn remove_speed_dial_from_folder(&self, tile_id: i64) -> Option<String> {
+        let mut tiles = self.list_speed_dial();
+        let idx = tiles.iter().position(|t| t.id == tile_id)?;
+        let prev_folder = tiles[idx].folder_name.trim().to_string();
+        if prev_folder.is_empty() {
+            return None;
+        }
+        let mut moved = tiles.remove(idx);
+        moved.folder_name.clear();
+        tiles.push(moved);
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for (pos, t) in tiles.iter().enumerate() {
+                let _ = tx.execute(
+                    "UPDATE speed_dial SET position = ?1, folder_name = ?2 WHERE id = ?3",
+                    params![pos as i64, t.folder_name.trim(), t.id],
+                );
+            }
+            let _ = tx.commit();
+        }
+        Some(prev_folder)
+    }
+
     pub fn merge_speed_dial_into_folder(
         &self,
         dragged_id: i64,
@@ -3134,6 +3156,14 @@ mod tests {
             renamed.iter().filter(|t| t.folder_name == "Folder 2").count(),
             2
         );
+
+        let removed_from = db.remove_speed_dial_from_folder(a);
+        assert_eq!(removed_from.as_deref(), Some("Work"));
+        let after = db.list_speed_dial();
+        let moved = after.iter().find(|t| t.id == a).unwrap();
+        assert!(moved.folder_name.is_empty());
+        assert_eq!(after.iter().filter(|t| t.folder_name == "Work").count(), 1);
+        assert!(db.remove_speed_dial_from_folder(a).is_none());
     }
 
     #[test]

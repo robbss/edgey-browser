@@ -765,6 +765,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         active_tab_id: 0,
         split_view: None,
         tab_mru: Vec::new(),
+        tab_close_mode: crate::app::TabCloseMode::History,
         workspaces,
         active_workspace_id,
         tab_groups,
@@ -1563,6 +1564,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     ChromeHitAction::Omnibox => {
                         let was_focused = s.chrome_ui.active_input == ChromeFocusedInput::Omnibox
                             && s.chrome_ui.omnibox.focused;
+                        let inset_x = rect.0 + crate::chrome_ui::OMNIBOX_TEXT_INSET_X;
                         if !was_focused {
                             let active_url = s
                                 .tabs
@@ -1571,23 +1573,54 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                                 .map(|t| t.url.clone())
                                 .unwrap_or_default();
                             s.chrome_ui.focus_omnibox(&active_url, false);
-                        } else if let Some(shared) = crate::d2d::shared_d2d() {
-                            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-                            let idx = s.chrome_ui.omnibox.hit_test_x(
-                                &shared,
-                                &shared.formats.ui_12,
-                                x_dip - (rect.0 + 30.0),
-                            );
-                            if shift {
-                                s.chrome_ui.omnibox.caret = idx;
-                            } else {
-                                s.chrome_ui.omnibox.caret = idx;
-                                s.chrome_ui.omnibox.anchor = idx;
-                            }
-                            s.chrome_ui.omnibox.caret_visible = true;
-                            s.chrome_ui.mouse_selecting = true;
+                            let idx = crate::d2d::shared_d2d()
+                                .map(|shared| {
+                                    s.chrome_ui.omnibox.hit_test_x(
+                                        &shared,
+                                        &shared.formats.ui_13,
+                                        x_dip - inset_x,
+                                    )
+                                })
+                                .unwrap_or(s.chrome_ui.omnibox.text.len());
+                            s.chrome_ui.omnibox_pending_drag = Some((x_dip, idx));
+                            s.chrome_ui.omnibox_last_click =
+                                Some((std::time::Instant::now(), x_dip, 1));
                             unsafe {
                                 let _ = SetCapture(hwnd);
+                            }
+                        } else if let Some(shared) = crate::d2d::shared_d2d() {
+                            let now = std::time::Instant::now();
+                            let is_triple = s.chrome_ui.omnibox_last_click.is_some_and(
+                                |(prev_t, prev_x, count)| {
+                                    count == 2
+                                        && now.duration_since(prev_t).as_millis() <= 450
+                                        && (x_dip - prev_x).abs() <= 6.0
+                                },
+                            );
+                            if is_triple {
+                                s.chrome_ui.omnibox.select_all();
+                                s.chrome_ui.omnibox_last_click = None;
+                                s.chrome_ui.mouse_selecting = false;
+                            } else {
+                                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                                let idx = s.chrome_ui.omnibox.hit_test_x(
+                                    &shared,
+                                    &shared.formats.ui_13,
+                                    x_dip - inset_x,
+                                );
+                                if shift {
+                                    s.chrome_ui.omnibox.caret = idx;
+                                } else {
+                                    s.chrome_ui.omnibox.caret = idx;
+                                    s.chrome_ui.omnibox.anchor = idx;
+                                }
+                                s.chrome_ui.omnibox.caret_visible = true;
+                                s.chrome_ui.mouse_selecting = true;
+                                s.chrome_ui.omnibox_pending_drag = None;
+                                s.chrome_ui.omnibox_last_click = Some((now, x_dip, 1));
+                                unsafe {
+                                    let _ = SetCapture(hwnd);
+                                }
                             }
                         }
                         unsafe {
@@ -1646,6 +1679,15 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         enqueue_event(AppEvent::SwitchTab(tid));
+                    }
+                    ChromeHitAction::TabClose(tid) => {
+                        s.chrome_ui.blur_all_inputs();
+                        s.chrome_ui.pressed_action = Some(ChromeHitAction::TabClose(tid));
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), CHROME_CARET_TIMER_ID);
+                            let _ = SetCapture(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     }
                     other => {
                         s.chrome_ui.blur_all_inputs();
@@ -1969,7 +2011,22 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         enqueue_event(AppEvent::WindowToggleMaximize);
                     }
                     Some(ChromeHitAction::Omnibox) => {
-                        s.chrome_ui.omnibox.select_all();
+                        if let Some(shared) = crate::d2d::shared_d2d() {
+                            let ox = s.chrome_ui.omnibox_rect_dip.0
+                                + crate::chrome_ui::OMNIBOX_TEXT_INSET_X;
+                            let idx = s.chrome_ui.omnibox.hit_test_x(
+                                &shared,
+                                &shared.formats.ui_13,
+                                x_dip - ox,
+                            );
+                            s.chrome_ui.omnibox.select_word_at(idx);
+                        } else {
+                            s.chrome_ui.omnibox.select_all();
+                        }
+                        s.chrome_ui.omnibox_pending_drag = None;
+                        s.chrome_ui.mouse_selecting = false;
+                        s.chrome_ui.omnibox_last_click =
+                            Some((std::time::Instant::now(), x_dip, 2));
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
@@ -2042,6 +2099,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let x_dip = x as f32 / scale;
                 let y_dip = y as f32 / scale;
                 if y_dip >= effective_chrome_height_dip(&s)
+                    && s.config.gestures_enabled
                     && !s.speed_dial_ui.hit_boxes.is_empty()
                     && crate::d2d::pt_in_rect(x_dip, y_dip, s.speed_dial_ui.last_rect)
                 {
@@ -2197,10 +2255,33 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let y_dip = y as f32 / scale;
                 let mut dirty = false;
 
+                if let Some((start_x, start_idx)) = s.chrome_ui.omnibox_pending_drag {
+                    if s.chrome_ui.active_input == ChromeFocusedInput::Omnibox
+                        && (x_dip - start_x).abs() > 4.0
+                    {
+                        s.chrome_ui.omnibox_pending_drag = None;
+                        s.chrome_ui.mouse_selecting = true;
+                        s.chrome_ui.omnibox.anchor = start_idx;
+                        if let Some(shared) = crate::d2d::shared_d2d() {
+                            let ox = s.chrome_ui.omnibox_rect_dip.0
+                                + crate::chrome_ui::OMNIBOX_TEXT_INSET_X;
+                            let idx = s.chrome_ui.omnibox.hit_test_x(
+                                &shared,
+                                &shared.formats.ui_13,
+                                x_dip - ox,
+                            );
+                            s.chrome_ui.omnibox.caret = idx;
+                        }
+                        dirty = true;
+                    }
+                    return dirty;
+                }
+
                 if s.chrome_ui.mouse_selecting && s.chrome_ui.active_input == ChromeFocusedInput::Omnibox {
                     if let Some(shared) = crate::d2d::shared_d2d() {
-                        let ox = s.chrome_ui.omnibox_rect_dip.0 + 30.0;
-                        let idx = s.chrome_ui.omnibox.hit_test_x(&shared, &shared.formats.ui_12, x_dip - ox);
+                        let ox = s.chrome_ui.omnibox_rect_dip.0
+                            + crate::chrome_ui::OMNIBOX_TEXT_INSET_X;
+                        let idx = s.chrome_ui.omnibox.hit_test_x(&shared, &shared.formats.ui_13, x_dip - ox);
                         if s.chrome_ui.omnibox.caret != idx {
                             s.chrome_ui.omnibox.caret = idx;
                             dirty = true;
@@ -2461,7 +2542,12 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                             }
                             start_chrome_vsync(hwnd);
                         } else if let SdDragKind::Tile(from_id) = d.kind {
-                            if let Some(crate::speed_dial_ui::SdHitAction::Tile(to_id, _)) =
+                            if !crate::d2d::pt_in_rect(x_dip, y_dip, s.speed_dial_ui.folder_modal_rect)
+                            {
+                                enqueue_event(AppEvent::SpeedDialRemoveFromFolder {
+                                    tile_id: from_id,
+                                });
+                            } else if let Some(crate::speed_dial_ui::SdHitAction::Tile(to_id, _)) =
                                 s.speed_dial_ui.hit_test(x_dip, y_dip)
                             {
                                 if to_id > 0 && to_id != from_id {
@@ -2509,6 +2595,22 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 let Ok(mut s) = st.try_borrow_mut() else {
                     return false;
                 };
+                if let Some(ChromeHitAction::TabClose(tid)) = s.chrome_ui.pressed_action.take() {
+                    let scale = (s.dpi.max(96) as f32) / 96.0;
+                    let x_dip = x as f32 / scale;
+                    let y_dip = y as f32 / scale;
+                    if msg == WM_LBUTTONUP
+                        && s.chrome_ui.hit_test(x_dip, y_dip)
+                            == Some(ChromeHitAction::TabClose(tid))
+                    {
+                        enqueue_event(AppEvent::CloseTab(Some(tid)));
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return true;
+                }
+                s.chrome_ui.omnibox_pending_drag = None;
                 let was_sel = s.chrome_ui.mouse_selecting;
                 s.chrome_ui.mouse_selecting = false;
                 let drag = s.chrome_ui.drag_tab.take();
@@ -2931,6 +3033,22 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if ctrl && shift && !alt && vk == VK_V.0 {
                 enqueue_event(AppEvent::OpenClipboardViewer);
                 return LRESULT(0);
+            }
+            if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_F2.0 && !ctrl && !shift && !alt {
+                let sd_typing = with_app_state(|st| {
+                    st.try_borrow().ok().is_some_and(|s| {
+                        s.chrome_ui.active_input == ChromeFocusedInput::None
+                            && (s.speed_dial_ui.form_open
+                                || s.speed_dial_ui.ws_menu_open
+                                || s.speed_dial_ui.folder_renaming)
+                            && s.speed_dial_ui.focused_field
+                                != crate::speed_dial_ui::SdFormField::None
+                    })
+                })
+                .unwrap_or(false);
+                if sd_typing {
+                    return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                }
             }
             if crate::webview::handle_accelerator_key(vk, ctrl, shift, alt) {
                 return LRESULT(0);

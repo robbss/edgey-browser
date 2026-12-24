@@ -235,6 +235,11 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
             }
         }
         "settings_reset_gestures" => enqueue_event(AppEvent::SettingsResetGestures),
+        "settings_set_gestures_enabled" => {
+            if let Some(en) = msg.enabled {
+                enqueue_event(AppEvent::SettingsSetGesturesEnabled(en));
+            }
+        }
         "settings_upsert_keyword" => {
             if let (Some(k), Some(n), Some(t)) = (msg.keyword, msg.name, msg.url_template) {
                 enqueue_event(AppEvent::SettingsUpsertKeyword {
