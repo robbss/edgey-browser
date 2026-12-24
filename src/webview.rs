@@ -2039,6 +2039,16 @@ pub fn inject_cosmetic_css(webview: &ICoreWebView2, css: &str) {
     }
 }
 
+pub fn inject_cosmetic_script(webview: &ICoreWebView2, script: &str) {
+    if script.trim().is_empty() {
+        return;
+    }
+    unsafe {
+        let h = HSTRING::from(script);
+        let _ = webview.ExecuteScript(&h, None);
+    }
+}
+
 pub fn inject_user_css(webview: &ICoreWebView2, css: &str) {
     let css_json = serde_json::to_string(css).unwrap_or_default();
     let script = format!(

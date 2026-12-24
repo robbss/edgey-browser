@@ -1,0 +1,5 @@
+! Edgey built-in cookie consent rules (active only when "Block Cookie Banners & Annoyances" is enabled)
+! Provides immediate dismissal for major consent modals before external lists download or while offline.
+
+! Facebook / Meta EU GDPR cookie consent modal ("Decline optional cookies")
+facebook.com##+js(trusted-click-element, [role="dialog"]:has([href*="/policies/cookies"]) [aria-hidden="true"] + [aria-label][tabindex="0"], , 1000)

@@ -2250,10 +2250,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     s.config.adblock_block_cookie_banners = enabled;
                 }
             }
-            let cookie_path = filters_dir.join("easylist-cookie.txt");
-            let missing = std::fs::metadata(&cookie_path)
-                .map(|m| m.len() == 0)
-                .unwrap_or(true);
+            let missing = crate::adblock::COOKIE_FILTER_LISTS.iter().any(|(name, _)| {
+                std::fs::metadata(filters_dir.join(name))
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(true)
+            });
             if enabled && missing {
                 download_easylist_async(filters_dir, adblock, true);
             } else {
@@ -4686,12 +4687,19 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         None
                     };
                     let host = extract_host(&tab.url);
-                    let css = if adblock.is_tab_paused(tab_id) {
-                        None
+                    let cosmetic = if adblock.is_tab_paused(tab_id) {
+                        crate::adblock::CosmeticResources::default()
                     } else {
-                        adblock.cosmetic_hide_css(&tab.url, &host)
+                        adblock.cosmetic_resources(&tab.url, &host)
                     };
-                    let inject = tab.webview.clone().zip(css);
+                    let inject = tab.webview.clone().and_then(|wv| {
+                        let script = if success { cosmetic.script } else { None };
+                        if cosmetic.css.is_some() || script.is_some() {
+                            Some((wv, cosmetic.css, script))
+                        } else {
+                            None
+                        }
+                    });
                     let site_apply = if let Some(pref) = site_pref_lookup {
                         let zoom = pref.zoom_factor.clamp(0.5, 3.0);
                         tab.zoom_factor = zoom;
@@ -4757,8 +4765,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
             }
-            if let Some((wv, css)) = inject {
-                crate::webview::inject_cosmetic_css(&wv, &css);
+            if let Some((wv, css, script)) = inject {
+                if let Some(css) = css {
+                    crate::webview::inject_cosmetic_css(&wv, &css);
+                }
+                if let Some(script) = script {
+                    crate::webview::inject_cosmetic_script(&wv, &script);
+                }
             }
             if let Some((ctrl_opt, wv_opt, zoom, user_css, auto_dark, disable_js)) = site_apply {
                 if let Some(ctrl) = ctrl_opt {

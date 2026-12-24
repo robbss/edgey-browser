@@ -1,7 +1,9 @@
 use crate::app::{enqueue_bg_event, BgEvent};
+use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
 use adblock::engine::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::resources::{MimeType, PermissionMask, Resource, ResourceType};
 use std::collections::HashSet;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -16,6 +18,8 @@ type PendingEngineSlot = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DEFAULT_FILTERS: &str = include_str!("../assets/default_filters.txt");
+const DEFAULT_COOKIE_FILTERS: &str = include_str!("../assets/default_cookie_filters.txt");
+const TRUSTED_SCRIPTLET_PERMISSION: PermissionMask = PermissionMask::from_bits(0b0000_0001);
 const CACHE_ENGINE_FILE: &str = "engine.dat";
 const CACHE_STAMP_FILE: &str = "engine.stamp";
 const FILTER_LAST_UPDATE_FILE: &str = "filters.updated";
@@ -39,10 +43,22 @@ pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
         "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
     ),
 ];
-pub const COOKIE_FILTER_LISTS: &[(&str, &str)] = &[(
-    "easylist-cookie.txt",
-    "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
-)];
+pub const COOKIE_FILTER_LISTS: &[(&str, &str)] = &[
+    (
+        "easylist-cookie.txt",
+        "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+    ),
+    (
+        "ublock-annoyances-cookies.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/annoyances-cookies.txt",
+    ),
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CosmeticResources {
+    pub css: Option<String>,
+    pub script: Option<String>,
+}
 static FILTER_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct InFlightGuard;
@@ -188,8 +204,14 @@ pub struct AdblockService {
 impl AdblockService {
     #[cfg(test)]
     pub fn new(filters_dir: Option<&Path>) -> Self {
+        Self::new_with_cookies(filters_dir, false)
+    }
+
+    #[cfg(test)]
+    pub fn new_with_cookies(filters_dir: Option<&Path>, include_cookie_banners: bool) -> Self {
         let cache_dir = filters_dir.and_then(|d| d.parent().map(|p| p.to_path_buf()));
-        let (engine, from_cache) = load_or_build_engine(filters_dir, cache_dir.as_deref(), false);
+        let (engine, from_cache) =
+            load_or_build_engine(filters_dir, cache_dir.as_deref(), include_cookie_banners);
         Self {
             engine: RwLock::new(engine),
             filters_dir: filters_dir.map(|p| p.to_path_buf()),
@@ -199,7 +221,7 @@ impl AdblockService {
             paused_tabs: RwLock::new(HashSet::new()),
             has_paused_tabs: AtomicBool::new(false),
             loaded_from_cache: RwLock::new(from_cache),
-            block_cookie_banners: Arc::new(AtomicBool::new(false)),
+            block_cookie_banners: Arc::new(AtomicBool::new(include_cookie_banners)),
             pending_engine: Arc::new(Mutex::new(None)),
             has_pending_engine: Arc::new(AtomicBool::new(false)),
         }
@@ -303,6 +325,7 @@ impl AdblockService {
             self.has_pending_engine.store(false, Ordering::Release);
             let mut engine = Engine::default();
             if engine.deserialize(&bytes).is_ok() {
+                attach_scriptlet_resources(&mut engine);
                 if let Ok(mut guard) = self.engine.write() {
                     *guard = engine;
                 }
@@ -538,27 +561,70 @@ impl AdblockService {
             || self.should_block(target_url, source_url, "popup", page_host)
     }
 
-    /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
-    pub fn cosmetic_hide_css(&self, page_url: &str, page_host: &str) -> Option<String> {
+    /// Returns cosmetic CSS rules and scriptlet JS to apply for `page_url`, if any.
+    pub fn cosmetic_resources(&self, page_url: &str, page_host: &str) -> CosmeticResources {
         self.apply_pending_engine();
         if !self.is_host_enabled(page_host) {
-            return None;
+            return CosmeticResources::default();
         }
         if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
-            return None;
+            return CosmeticResources::default();
         }
 
-        let resources = self.engine.read().ok()?.url_cosmetic_resources(page_url);
-        if resources.hide_selectors.is_empty() {
-            return None;
+        let Some(resources) = self
+            .engine
+            .read()
+            .ok()
+            .map(|e| e.url_cosmetic_resources(page_url))
+        else {
+            return CosmeticResources::default();
+        };
+
+        let mut css_chunks = Vec::new();
+        if !resources.hide_selectors.is_empty() {
+            let mut selectors: Vec<&str> =
+                resources.hide_selectors.iter().map(|s| s.as_str()).collect();
+            selectors.sort_unstable();
+            css_chunks.push(format!(
+                "{} {{ display: none !important; }}",
+                selectors.join(", ")
+            ));
         }
 
-        let mut selectors: Vec<&str> = resources.hide_selectors.iter().map(|s| s.as_str()).collect();
-        selectors.sort_unstable();
-        Some(format!(
-            "{} {{ display: none !important; }}",
-            selectors.join(", ")
-        ))
+        let mut procedural_css: Vec<(String, String)> = resources
+            .procedural_actions
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<ProceduralOrActionFilter>(raw).ok())
+            .filter_map(|filter| filter.as_css())
+            .collect();
+        if !procedural_css.is_empty() {
+            procedural_css.sort_unstable();
+            for (selector, style) in procedural_css {
+                css_chunks.push(format!("{selector} {{ {style} }}"));
+            }
+        }
+
+        let css = if css_chunks.is_empty() {
+            None
+        } else {
+            Some(css_chunks.join("\n"))
+        };
+
+        let script = if resources.injected_script.trim().is_empty() {
+            None
+        } else {
+            Some(format!(
+                "(() => {{\nif (window.__edgeyShieldPaused) return;\n{}\n}})();",
+                resources.injected_script
+            ))
+        };
+
+        CosmeticResources { css, script }
+    }
+
+    /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
+    pub fn cosmetic_hide_css(&self, page_url: &str, page_host: &str) -> Option<String> {
+        self.cosmetic_resources(page_url, page_host).css
     }
 
     fn zapper_path(&self) -> Option<PathBuf> {
@@ -728,6 +794,690 @@ fn is_cookie_filter_filename(path: &Path) -> bool {
         })
 }
 
+fn is_trusted_filter_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            DEFAULT_FILTER_LISTS
+                .iter()
+                .chain(COOKIE_FILTER_LISTS.iter())
+                .any(|(known, _)| name.eq_ignore_ascii_case(known))
+        })
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn scriptlet_resource(
+    name: &str,
+    aliases: &[&str],
+    js: &str,
+    permission: PermissionMask,
+) -> Resource {
+    Resource {
+        name: name.to_string(),
+        aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+        kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+        content: encode_base64(js.as_bytes()),
+        dependencies: vec![],
+        permission,
+    }
+}
+
+const TRUSTED_CLICK_ELEMENT_JS: &str = r##"function trustedClickElement(selectors, extraMatch, delay) {
+  if (window.__edgeyShieldPaused || typeof selectors !== "string" || !selectors.trim()) return;
+  const runKey = selectors + "\0" + (extraMatch || "");
+  const runSet = (window.__edgeyTceRun = window.__edgeyTceRun || new Set());
+  if (runSet.has(runKey)) return;
+  runSet.add(runKey);
+  const clickedSet = (window.__edgeyTceClicked = window.__edgeyTceClicked || new WeakSet());
+
+  const parseDelay = (raw) => {
+    if (raw === undefined || raw === null || raw === "") return 1;
+    const s = String(raw).trim();
+    const range = s.match(/^(\d+)\s*-\s*(\d+)$/);
+    let ms = 1;
+    if (range) {
+      const lo = parseInt(range[1], 10);
+      const hi = parseInt(range[2], 10);
+      const a = Math.min(lo, hi);
+      const b = Math.max(lo, hi);
+      ms = a + Math.floor(Math.random() * (b - a + 1));
+    } else if (/^\d+$/.test(s)) {
+      ms = parseInt(s, 10);
+    }
+    return Math.max(0, Math.min(10000, ms));
+  };
+
+  const splitSteps = (input) => {
+    const out = [];
+    let buf = "";
+    let paren = 0;
+    let bracket = 0;
+    let quote = "";
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (quote) {
+        buf += ch;
+        if (ch === "\\" && i + 1 < input.length) {
+          buf += input[++i];
+        } else if (ch === quote) {
+          quote = "";
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        buf += ch;
+      } else if (ch === "(") {
+        paren++;
+        buf += ch;
+      } else if (ch === ")") {
+        if (paren > 0) paren--;
+        buf += ch;
+      } else if (ch === "[") {
+        bracket++;
+        buf += ch;
+      } else if (ch === "]") {
+        if (bracket > 0) bracket--;
+        buf += ch;
+      } else if (
+        ch === "," &&
+        paren === 0 &&
+        bracket === 0 &&
+        i + 1 < input.length &&
+        /\s/.test(input[i + 1])
+      ) {
+        const part = buf.trim();
+        if (part) out.push(part);
+        buf = "";
+        while (i + 1 < input.length && /\s/.test(input[i + 1])) i++;
+      } else {
+        buf += ch;
+      }
+    }
+    const tail = buf.trim();
+    if (tail) out.push(tail);
+    return out;
+  };
+
+  const parseRegex = (pattern) => {
+    if (!pattern.startsWith("/")) return null;
+    const last = pattern.lastIndexOf("/");
+    if (last <= 0) return null;
+    return new RegExp(pattern.slice(1, last), pattern.slice(last + 1));
+  };
+
+  const checkExtraMatch = () => {
+    if (!extraMatch || typeof extraMatch !== "string") return true;
+    const trimmed = extraMatch.trim();
+    if (!trimmed) return true;
+    const clauses = trimmed.split(/\s+(?=!?[a-zA-Z]+:)/);
+    for (const rawClause of clauses) {
+      let clause = rawClause.trim();
+      if (!clause) continue;
+      const negate = clause.startsWith("!");
+      if (negate) clause = clause.slice(1);
+      const colon = clause.indexOf(":");
+      if (colon <= 0) continue;
+      const source = clause.slice(0, colon).toLowerCase();
+      const pattern = clause.slice(colon + 1);
+      let matched = false;
+      try {
+        if (source === "cookie") {
+          const re = parseRegex(pattern);
+          const raw = document.cookie || "";
+          const entries = raw ? raw.split(/;\s*/) : [];
+          if (re) {
+            matched = entries.some((c) => re.test(c)) || re.test(raw);
+          } else {
+            const eq = pattern.indexOf("=");
+            if (eq >= 0) {
+              const k = pattern.slice(0, eq);
+              const v = pattern.slice(eq + 1);
+              matched = entries.some(
+                (c) => c === k + "=" + v || (c.startsWith(k + "=") && c.slice(k.length + 1).includes(v))
+              );
+            } else {
+              matched = entries.some((c) => c.split("=")[0] === pattern);
+            }
+          }
+        } else if (source === "localstorage") {
+          const ls = window.localStorage;
+          const re = parseRegex(pattern);
+          if (re) {
+            for (let i = 0; i < ls.length; i++) {
+              const k = ls.key(i);
+              const v = k !== null ? ls.getItem(k) : "";
+              if (re.test((k || "") + "=" + (v || "")) || re.test(k || "")) {
+                matched = true;
+                break;
+              }
+            }
+          } else {
+            const eq = pattern.indexOf("=");
+            if (eq >= 0) {
+              const k = pattern.slice(0, eq);
+              const v = pattern.slice(eq + 1);
+              const actual = ls.getItem(k);
+              matched = actual !== null && actual.includes(v);
+            } else {
+              matched = ls.getItem(pattern) !== null;
+            }
+          }
+        } else {
+          continue;
+        }
+      } catch (_) {
+        return false;
+      }
+      if (negate ? matched : !matched) return false;
+    }
+    return true;
+  };
+
+  const isClickable = (el) => {
+    if (!el || !el.isConnected) return false;
+    if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+    } catch (_) {
+      return false;
+    }
+    return true;
+  };
+
+  const queryShadow = (step) => {
+    const parts = step.split(/\s*>>>\s*/).map((p) => p.trim()).filter(Boolean);
+    if (!parts.length) return [];
+    let roots = [document];
+    for (let i = 0; i < parts.length; i++) {
+      const next = [];
+      for (const root of roots) {
+        if (!root || typeof root.querySelectorAll !== "function") continue;
+        let matches;
+        try {
+          matches = root.querySelectorAll(parts[i]);
+        } catch (_) {
+          return [];
+        }
+        if (i === parts.length - 1) {
+          for (const el of matches) next.push(el);
+        } else {
+          for (const el of matches) {
+            if (el.shadowRoot) next.push(el.shadowRoot);
+          }
+        }
+      }
+      roots = next;
+      if (!roots.length) break;
+    }
+    return roots;
+  };
+
+  const findTarget = (rawStep) => {
+    let step = rawStep.trim();
+    if (!step) return null;
+    if (step.startsWith("when-visible:")) {
+      step = step.slice("when-visible:".length).trim();
+    }
+    if (!step || step.startsWith("xpath:")) return null;
+    const candidates = step.includes(">>>")
+      ? queryShadow(step)
+      : (() => {
+          try {
+            return Array.from(document.querySelectorAll(step));
+          } catch (_) {
+            return [];
+          }
+        })();
+    for (const el of candidates) {
+      if (isClickable(el)) return el;
+    }
+    return null;
+  };
+
+  const steps = splitSteps(selectors);
+  if (!steps.length) return;
+  const waitMs = parseDelay(delay);
+
+  let idx = 0;
+  let observer = null;
+  let pollTimer = null;
+  let stopTimer = null;
+  let stepTimer = null;
+  let observeTimer = null;
+  let done = false;
+
+  const cleanup = () => {
+    done = true;
+    if (observer) {
+      try { observer.disconnect(); } catch (_) {}
+      observer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (stopTimer) {
+      clearTimeout(stopTimer);
+      stopTimer = null;
+    }
+    if (stepTimer) {
+      clearTimeout(stepTimer);
+      stepTimer = null;
+    }
+    if (observeTimer) {
+      clearTimeout(observeTimer);
+      observeTimer = null;
+    }
+  };
+
+  const tryStep = () => {
+    if (done) return;
+    if (window.__edgeyShieldPaused) {
+      cleanup();
+      return;
+    }
+    if (idx >= steps.length) {
+      cleanup();
+      return;
+    }
+    if (!checkExtraMatch()) return;
+    const target = findTarget(steps[idx]);
+    if (!target) return;
+    if (!clickedSet.has(target)) {
+      clickedSet.add(target);
+      try {
+        target.click();
+      } catch (_) {}
+    }
+    idx++;
+    if (idx >= steps.length) {
+      cleanup();
+      return;
+    }
+    if (stepTimer) clearTimeout(stepTimer);
+    stepTimer = setTimeout(tryStep, 150);
+  };
+
+  const scheduleTry = () => {
+    if (done || observeTimer) return;
+    observeTimer = setTimeout(() => {
+      observeTimer = null;
+      tryStep();
+    }, 50);
+  };
+
+  setTimeout(() => {
+    if (done) return;
+    tryStep();
+    if (done) return;
+    const root = document.documentElement || document;
+    if (typeof MutationObserver === "function" && root) {
+      try {
+        observer = new MutationObserver(scheduleTry);
+        observer.observe(root, { childList: true, subtree: true, attributes: true });
+      } catch (_) {}
+    }
+    pollTimer = setInterval(tryStep, 250);
+    stopTimer = setTimeout(cleanup, 10000);
+  }, waitMs);
+}"##;
+
+const TRUSTED_SET_COOKIE_JS: &str = r##"function trustedSetCookie(name, value, offsetExpires, path, domain, ...rest) {
+  if (window.__edgeyShieldPaused || typeof name !== "string" || !name.trim()) return;
+  const resolveValue = (raw) => {
+    const s = raw === undefined || raw === null ? "" : String(raw);
+    if (s === "$now$") return String(Date.now());
+    if (s === "$currentDate$") return new Date().toUTCString();
+    if (s === "$currentISODate$") return new Date().toISOString();
+    return s;
+  };
+  const parseOffsetSecs = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) return parseInt(s, 10);
+    const m = s.match(/^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years)$/);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    const unit = m[2];
+    if (unit.startsWith("s")) return n;
+    if (unit === "mo" || unit.startsWith("month")) return n * 2592000;
+    if (unit.startsWith("m")) return n * 60;
+    if (unit.startsWith("h")) return n * 3600;
+    if (unit.startsWith("d")) return n * 86400;
+    if (unit.startsWith("w")) return n * 604800;
+    if (unit.startsWith("y")) return n * 31536000;
+    return null;
+  };
+  const cookieName = name.trim();
+  const rawVal = value === undefined || value === null ? "" : String(value);
+  let cookiePath = path && String(path).trim() ? String(path).trim() : "/";
+  let cookieDomain = "";
+  const domArg = domain && String(domain).trim() ? String(domain).trim() : "";
+  if (domArg.toLowerCase() === "domain" && rest.length > 0 && rest[0]) {
+    cookieDomain = String(rest[0]).trim();
+  } else if (cookiePath.toLowerCase() === "domain" && domArg) {
+    cookieDomain = domArg;
+    cookiePath = "/";
+  } else if (domArg && domArg.toLowerCase() !== "reload") {
+    cookieDomain = domArg;
+  }
+  const parts = [];
+  if (rawVal === "$remove$") {
+    parts.push(cookieName + "=");
+    parts.push("expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  } else {
+    parts.push(cookieName + "=" + resolveValue(rawVal));
+    const offsetSecs = parseOffsetSecs(offsetExpires);
+    if (offsetSecs !== null) {
+      parts.push("expires=" + new Date(Date.now() + offsetSecs * 1000).toUTCString());
+    }
+  }
+  parts.push("path=" + cookiePath);
+  if (cookieDomain) parts.push("domain=" + cookieDomain);
+  try {
+    document.cookie = parts.join("; ");
+  } catch (_) {}
+}"##;
+
+const TRUSTED_SET_COOKIE_RELOAD_JS: &str = r##"function trustedSetCookieReload(name, value, offsetExpires, path, domain, ...rest) {
+  if (window.__edgeyShieldPaused || typeof name !== "string" || !name.trim()) return;
+  const cookieName = name.trim();
+  const hasCookie = () => {
+    const raw = document.cookie || "";
+    return raw.split(/;\s*/).some((c) => c.startsWith(cookieName + "="));
+  };
+  const existed = hasCookie();
+  const resolveValue = (raw) => {
+    const s = raw === undefined || raw === null ? "" : String(raw);
+    if (s === "$now$") return String(Date.now());
+    if (s === "$currentDate$") return new Date().toUTCString();
+    if (s === "$currentISODate$") return new Date().toISOString();
+    return s;
+  };
+  const parseOffsetSecs = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) return parseInt(s, 10);
+    const m = s.match(/^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks|mo|month|months|y|yr|yrs|year|years)$/);
+    if (!m) return null;
+    const n = parseInt(m[1], 10);
+    const unit = m[2];
+    if (unit.startsWith("s")) return n;
+    if (unit === "mo" || unit.startsWith("month")) return n * 2592000;
+    if (unit.startsWith("m")) return n * 60;
+    if (unit.startsWith("h")) return n * 3600;
+    if (unit.startsWith("d")) return n * 86400;
+    if (unit.startsWith("w")) return n * 604800;
+    if (unit.startsWith("y")) return n * 31536000;
+    return null;
+  };
+  const rawVal = value === undefined || value === null ? "" : String(value);
+  let cookiePath = path && String(path).trim() ? String(path).trim() : "/";
+  let cookieDomain = "";
+  const domArg = domain && String(domain).trim() ? String(domain).trim() : "";
+  if (domArg.toLowerCase() === "domain" && rest.length > 0 && rest[0]) {
+    cookieDomain = String(rest[0]).trim();
+  } else if (cookiePath.toLowerCase() === "domain" && domArg) {
+    cookieDomain = domArg;
+    cookiePath = "/";
+  } else if (domArg && domArg.toLowerCase() !== "reload") {
+    cookieDomain = domArg;
+  }
+  const parts = [];
+  if (rawVal === "$remove$") {
+    parts.push(cookieName + "=");
+    parts.push("expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  } else {
+    parts.push(cookieName + "=" + resolveValue(rawVal));
+    const offsetSecs = parseOffsetSecs(offsetExpires);
+    if (offsetSecs !== null) {
+      parts.push("expires=" + new Date(Date.now() + offsetSecs * 1000).toUTCString());
+    }
+  }
+  parts.push("path=" + cookiePath);
+  if (cookieDomain) parts.push("domain=" + cookieDomain);
+  try {
+    document.cookie = parts.join("; ");
+    if (!existed && hasCookie()) {
+      const guardKey = "__edgey_tscr_" + cookieName;
+      if (!window.sessionStorage.getItem(guardKey)) {
+        window.sessionStorage.setItem(guardKey, "1");
+        window.location.reload();
+      }
+    }
+  } catch (_) {}
+}"##;
+
+const SET_COOKIE_JS: &str = r##"function setCookie(name, value, path) {
+  if (window.__edgeyShieldPaused || typeof name !== "string" || !name.trim()) return;
+  const rawVal = value === undefined || value === null ? "" : String(value).trim();
+  const safeValues = new Set([
+    "true", "false", "yes", "no", "ok", "on", "off",
+    "accept", "accepted", "reject", "rejected", "decline", "declined",
+    "dismiss", "dismissed", "closed", "essential", "necessary",
+    "none", "all", "required", "$now$", "$currentdate$", "$currentisodate$", "$remove$"
+  ]);
+  const lower = rawVal.toLowerCase();
+  const isSafeNum = /^\d{1,5}$/.test(rawVal) && parseInt(rawVal, 10) <= 32767;
+  if (!safeValues.has(lower) && !isSafeNum) return;
+  let resolved = rawVal;
+  if (rawVal === "$now$") resolved = String(Date.now());
+  else if (rawVal === "$currentDate$") resolved = new Date().toUTCString();
+  else if (rawVal === "$currentISODate$") resolved = new Date().toISOString();
+  const cookiePath = path && String(path).trim() ? String(path).trim() : "/";
+  try {
+    if (rawVal === "$remove$") {
+      document.cookie = name.trim() + "=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=" + cookiePath;
+    } else {
+      document.cookie = name.trim() + "=" + resolved + "; path=" + cookiePath;
+    }
+  } catch (_) {}
+}"##;
+
+const TRUSTED_SET_LOCAL_STORAGE_ITEM_JS: &str = r##"function trustedSetLocalStorageItem(key, value) {
+  if (window.__edgeyShieldPaused || typeof key !== "string" || !key) return;
+  const rawVal = value === undefined || value === null ? "" : String(value);
+  try {
+    if (rawVal === "$remove$") {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    let resolved = rawVal;
+    if (rawVal === "$now$") resolved = String(Date.now());
+    else if (rawVal === "$currentDate$") resolved = new Date().toUTCString();
+    else if (rawVal === "$currentISODate$") resolved = new Date().toISOString();
+    window.localStorage.setItem(key, resolved);
+  } catch (_) {}
+}"##;
+
+const SET_LOCAL_STORAGE_ITEM_JS: &str = r##"function setLocalStorageItem(key, value) {
+  if (window.__edgeyShieldPaused || typeof key !== "string" || !key) return;
+  const rawVal = value === undefined || value === null ? "" : String(value).trim();
+  const safeValues = new Set([
+    "true", "false", "yes", "no", "ok", "on", "off",
+    "accept", "accepted", "reject", "rejected", "decline", "declined",
+    "dismiss", "dismissed", "closed", "essential", "necessary",
+    "none", "all", "required", "$now$", "$currentdate$", "$currentisodate$", "$remove$"
+  ]);
+  const lower = rawVal.toLowerCase();
+  const isSafeNum = /^\d{1,5}$/.test(rawVal) && parseInt(rawVal, 10) <= 32767;
+  if (!safeValues.has(lower) && !isSafeNum) return;
+  try {
+    if (rawVal === "$remove$") {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    let resolved = rawVal;
+    if (rawVal === "$now$") resolved = String(Date.now());
+    else if (rawVal === "$currentDate$") resolved = new Date().toUTCString();
+    else if (rawVal === "$currentISODate$") resolved = new Date().toISOString();
+    window.localStorage.setItem(key, resolved);
+  } catch (_) {}
+}"##;
+
+const TRUSTED_SET_SESSION_STORAGE_ITEM_JS: &str = r##"function trustedSetSessionStorageItem(key, value) {
+  if (window.__edgeyShieldPaused || typeof key !== "string" || !key) return;
+  const rawVal = value === undefined || value === null ? "" : String(value);
+  try {
+    if (rawVal === "$remove$") {
+      window.sessionStorage.removeItem(key);
+      return;
+    }
+    let resolved = rawVal;
+    if (rawVal === "$now$") resolved = String(Date.now());
+    else if (rawVal === "$currentDate$") resolved = new Date().toUTCString();
+    else if (rawVal === "$currentISODate$") resolved = new Date().toISOString();
+    window.sessionStorage.setItem(key, resolved);
+  } catch (_) {}
+}"##;
+
+const REMOVE_CLASS_JS: &str = r##"function removeClass(rawClasses, selector) {
+  if (window.__edgeyShieldPaused || typeof rawClasses !== "string" || !rawClasses.trim()) return;
+  const classes = rawClasses.split(/[|\s]+/).map((c) => c.trim()).filter(Boolean);
+  if (!classes.length) return;
+  const escapeCls = (c) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(c) : c);
+  const strip = () => {
+    if (window.__edgeyShieldPaused) return;
+    for (const cls of classes) {
+      const targetSel = selector && String(selector).trim() ? String(selector).trim() : "." + escapeCls(cls);
+      try {
+        const nodes = document.querySelectorAll(targetSel);
+        for (const el of nodes) {
+          el.classList.remove(cls);
+        }
+      } catch (_) {}
+    }
+  };
+  strip();
+  const root = document.documentElement || document;
+  if (typeof MutationObserver === "function" && root) {
+    let pending = null;
+    try {
+      const observer = new MutationObserver(() => {
+        if (pending) return;
+        pending = setTimeout(() => {
+          pending = null;
+          strip();
+        }, 50);
+      });
+      observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+      setTimeout(() => {
+        try { observer.disconnect(); } catch (_) {}
+        if (pending) {
+          clearTimeout(pending);
+          pending = null;
+        }
+      }, 5000);
+    } catch (_) {}
+  }
+}"##;
+
+const SET_ATTR_JS: &str = r##"function setAttr(selector, attr, value) {
+  if (window.__edgeyShieldPaused || typeof selector !== "string" || !selector.trim()) return;
+  if (typeof attr !== "string" || !attr.trim()) return;
+  const attrName = attr.trim();
+  const attrVal = value === undefined || value === null ? "" : String(value);
+  try {
+    const nodes = document.querySelectorAll(selector);
+    for (const el of nodes) {
+      el.setAttribute(attrName, attrVal);
+    }
+  } catch (_) {}
+}"##;
+
+fn build_scriptlet_resources() -> Vec<Resource> {
+    vec![
+        scriptlet_resource(
+            "trusted-click-element.js",
+            &[],
+            TRUSTED_CLICK_ELEMENT_JS,
+            TRUSTED_SCRIPTLET_PERMISSION,
+        ),
+        scriptlet_resource(
+            "trusted-set-cookie.js",
+            &[],
+            TRUSTED_SET_COOKIE_JS,
+            TRUSTED_SCRIPTLET_PERMISSION,
+        ),
+        scriptlet_resource(
+            "trusted-set-cookie-reload.js",
+            &[],
+            TRUSTED_SET_COOKIE_RELOAD_JS,
+            TRUSTED_SCRIPTLET_PERMISSION,
+        ),
+        scriptlet_resource(
+            "set-cookie.js",
+            &[],
+            SET_COOKIE_JS,
+            PermissionMask::default(),
+        ),
+        scriptlet_resource(
+            "trusted-set-local-storage-item.js",
+            &[],
+            TRUSTED_SET_LOCAL_STORAGE_ITEM_JS,
+            TRUSTED_SCRIPTLET_PERMISSION,
+        ),
+        scriptlet_resource(
+            "set-local-storage-item.js",
+            &[],
+            SET_LOCAL_STORAGE_ITEM_JS,
+            PermissionMask::default(),
+        ),
+        scriptlet_resource(
+            "trusted-set-session-storage-item.js",
+            &[],
+            TRUSTED_SET_SESSION_STORAGE_ITEM_JS,
+            TRUSTED_SCRIPTLET_PERMISSION,
+        ),
+        scriptlet_resource(
+            "remove-class.js",
+            &["rc.js"],
+            REMOVE_CLASS_JS,
+            PermissionMask::default(),
+        ),
+        scriptlet_resource(
+            "set-attr.js",
+            &[],
+            SET_ATTR_JS,
+            PermissionMask::default(),
+        ),
+    ]
+}
+
+fn attach_scriptlet_resources(engine: &mut Engine) {
+    engine.use_resources(build_scriptlet_resources());
+}
+
 fn load_or_build_engine_bytes(
     filters_dir: Option<&Path>,
     cache_dir: Option<&Path>,
@@ -770,6 +1520,7 @@ fn load_or_build_engine(
             if saved_stamp == stamp {
                 let mut engine = Engine::default();
                 if engine.deserialize(&bytes).is_ok() {
+                    attach_scriptlet_resources(&mut engine);
                     return (engine, true);
                 }
             }
@@ -788,8 +1539,15 @@ fn build_engine_from_disk(
     include_cookie_banners: bool,
 ) -> (Engine, usize) {
     let mut filter_set = FilterSet::new(false);
-    let opts = ParseOptions::default();
-    filter_set.add_filter_list(DEFAULT_FILTERS.to_string(), opts);
+    let default_opts = ParseOptions::default();
+    let trusted_opts = ParseOptions {
+        permissions: TRUSTED_SCRIPTLET_PERMISSION,
+        ..ParseOptions::default()
+    };
+    filter_set.add_filter_list(DEFAULT_FILTERS.to_string(), trusted_opts);
+    if include_cookie_banners {
+        filter_set.add_filter_list(DEFAULT_COOKIE_FILTERS.to_string(), trusted_opts);
+    }
 
     let mut file_count = 0usize;
     if let Some(dir) = filters_dir {
@@ -805,6 +1563,11 @@ fn build_engine_from_disk(
                         continue;
                     }
                     if let Ok(content) = fs::read_to_string(&path) {
+                        let opts = if is_trusted_filter_filename(&path) {
+                            trusted_opts
+                        } else {
+                            default_opts
+                        };
                         filter_set.add_filter_list(content, opts);
                         file_count += 1;
                     }
@@ -813,7 +1576,9 @@ fn build_engine_from_disk(
         }
     }
 
-    (Engine::new_with_filter_set(filter_set), file_count)
+    let mut engine = Engine::new_with_filter_set(filter_set);
+    attach_scriptlet_resources(&mut engine);
+    (engine, file_count)
 }
 
 fn write_engine_cache(cache_dir: &Path, bytes: &[u8], stamp: &str) {
@@ -828,8 +1593,9 @@ fn save_engine_cache(engine: &Engine, cache_dir: &Path, stamp: &str) {
 
 fn compute_filters_stamp(filters_dir: Option<&Path>, include_cookie_banners: bool) -> String {
     let mut parts = vec![format!(
-        "v2:default={}:cookies={include_cookie_banners}",
-        DEFAULT_FILTERS.len()
+        "v3:default={}:cookies_builtin={}:cookies={include_cookie_banners}",
+        DEFAULT_FILTERS.len(),
+        DEFAULT_COOKIE_FILTERS.len()
     )];
     if let Some(dir) = filters_dir {
         let mut files = Vec::new();
@@ -863,8 +1629,13 @@ fn compute_filters_stamp(filters_dir: Option<&Path>, include_cookie_banners: boo
     parts.join("|")
 }
 
-/// Returns `true` when any default filter list is missing/empty or older than `max_age_secs`.
-pub fn filters_need_update(filters_dir: &Path, now_unix: u64, max_age_secs: u64) -> bool {
+/// Returns `true` when any required filter list is missing/empty or older than `max_age_secs`.
+pub fn filters_need_update_for(
+    filters_dir: &Path,
+    now_unix: u64,
+    max_age_secs: u64,
+    include_cookie_banners: bool,
+) -> bool {
     let mut oldest_mtime: Option<u64> = None;
     for (name, _) in DEFAULT_FILTER_LISTS {
         let path = filters_dir.join(name);
@@ -886,12 +1657,29 @@ pub fn filters_need_update(filters_dir: &Path, now_unix: u64, max_age_secs: u64)
         });
     }
 
+    if include_cookie_banners {
+        for (name, _) in COOKIE_FILTER_LISTS {
+            let path = filters_dir.join(name);
+            let Ok(meta) = fs::metadata(&path) else {
+                return true;
+            };
+            if meta.len() == 0 {
+                return true;
+            }
+        }
+    }
+
     let last_updated = fs::read_to_string(filters_dir.join(FILTER_LAST_UPDATE_FILE))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .or(oldest_mtime)
         .unwrap_or(0);
     now_unix.saturating_sub(last_updated) >= max_age_secs
+}
+
+/// Returns `true` when any default filter list is missing/empty or older than `max_age_secs`.
+pub fn filters_need_update(filters_dir: &Path, now_unix: u64, max_age_secs: u64) -> bool {
+    filters_need_update_for(filters_dir, now_unix, max_age_secs, false)
 }
 
 fn unix_now_secs() -> u64 {
@@ -912,7 +1700,13 @@ struct ReloadHandle {
 /// Checks whether default filter lists are missing (first launch) or stale (> 24h)
 /// and silently downloads + rebuilds them in the background if needed.
 pub fn maybe_update_filters_async(filters_dir: PathBuf, adblock: Rc<AdblockService>, delay_secs: u64) {
-    if !filters_need_update(&filters_dir, unix_now_secs(), FILTER_UPDATE_INTERVAL_SECS) {
+    let include_cookies = adblock.block_cookie_banners.load(Ordering::Acquire);
+    if !filters_need_update_for(
+        &filters_dir,
+        unix_now_secs(),
+        FILTER_UPDATE_INTERVAL_SECS,
+        include_cookies,
+    ) {
         return;
     }
     let handle = adblock.reload_handle();
@@ -964,7 +1758,7 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
             let total_lists = list_targets.len();
             let mut downloaded = 0usize;
             let mut errors = Vec::new();
-            for (name, url) in list_targets {
+            for &(name, url) in &list_targets {
                 let dest = filters_dir.join(name);
                 let tmp = filters_dir.join(format!("{name}.tmp"));
                 let status = Command::new("curl.exe")
@@ -991,9 +1785,11 @@ fn download_easylist_with_handle(filters_dir: PathBuf, handle: ReloadHandle, man
             }
 
             if downloaded > 0 {
-                let all_present = DEFAULT_FILTER_LISTS
-                    .iter()
-                    .all(|(name, _)| fs::metadata(filters_dir.join(name)).map(|m| m.len() > 0).unwrap_or(false));
+                let all_present = list_targets.iter().all(|(name, _)| {
+                    fs::metadata(filters_dir.join(name))
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false)
+                });
                 if downloaded == total_lists || all_present {
                     let _ = fs::write(
                         filters_dir.join(FILTER_LAST_UPDATE_FILE),
@@ -1401,5 +2197,135 @@ mod tests {
             compute_filters_stamp(None, false),
             compute_filters_stamp(None, true)
         );
+    }
+
+    #[test]
+    fn encode_base64_matches_rfc4648() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn facebook_cookie_banner_scriptlet_injected_when_cookie_blocking_enabled() {
+        let disabled = AdblockService::new_with_cookies(None, false);
+        let res_off = disabled.cosmetic_resources("https://www.facebook.com/", "www.facebook.com");
+        assert!(res_off.script.is_none());
+
+        let enabled = AdblockService::new_with_cookies(None, true);
+        let res_on = enabled.cosmetic_resources("https://www.facebook.com/", "www.facebook.com");
+        let script = res_on.script.expect("expected facebook cookie scriptlet");
+        assert!(script.contains("trustedClickElement"));
+        assert!(script.contains("/policies/cookies"));
+    }
+
+    #[test]
+    fn untrusted_user_list_cannot_inject_trusted_scriptlets() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_trust_test_{}",
+            std::process::id()
+        ));
+        let fdir = dir.join("filters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&fdir).unwrap();
+
+        fs::write(
+            fdir.join("custom_user.txt"),
+            "untrusted.example##+js(trusted-click-element, button.accept)\n",
+        )
+        .unwrap();
+        fs::write(
+            fdir.join("ublock-annoyances-cookies.txt"),
+            "trusted.example##+js(trusted-click-element, button.decline)\n",
+        )
+        .unwrap();
+
+        let svc = AdblockService::new_with_cookies(Some(&fdir), true);
+        let untrusted = svc.cosmetic_resources("https://untrusted.example/", "untrusted.example");
+        assert!(untrusted.script.is_none());
+
+        let trusted = svc.cosmetic_resources("https://trusted.example/", "trusted.example");
+        let script = trusted.script.expect("trusted list should inject scriptlet");
+        assert!(script.contains("trustedClickElement"));
+        assert!(script.contains("button.decline"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn procedural_style_action_emits_cosmetic_css() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_style_test_{}",
+            std::process::id()
+        ));
+        let fdir = dir.join("filters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&fdir).unwrap();
+
+        fs::write(
+            fdir.join("ublock-annoyances-cookies.txt"),
+            "style-test.example##body:style(overflow: auto !important;)\n",
+        )
+        .unwrap();
+
+        let svc = AdblockService::new_with_cookies(Some(&fdir), true);
+        let css = svc
+            .cosmetic_resources("https://style-test.example/", "style-test.example")
+            .css
+            .expect("expected procedural style CSS");
+        assert!(css.contains("body"));
+        assert!(css.contains("overflow: auto !important;"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deserialized_engine_retains_scriptlet_resources() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_cache_scriptlet_test_{}",
+            std::process::id()
+        ));
+        let fdir = dir.join("filters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&fdir).unwrap();
+
+        let (_engine1, from_cache1) = load_or_build_engine(Some(&fdir), Some(&dir), true);
+        assert!(!from_cache1);
+
+        let (engine2, from_cache2) = load_or_build_engine(Some(&fdir), Some(&dir), true);
+        assert!(from_cache2);
+        let res = engine2.url_cosmetic_resources("https://www.facebook.com/");
+        assert!(res.injected_script.contains("trustedClickElement"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_need_update_for_detects_missing_cookie_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "edgey_adblock_cookie_update_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = 1_800_000_000u64;
+        for &(name, _) in DEFAULT_FILTER_LISTS {
+            fs::write(dir.join(name), "! test\n").unwrap();
+        }
+        fs::write(dir.join(FILTER_LAST_UPDATE_FILE), (now - 3600).to_string()).unwrap();
+
+        assert!(!filters_need_update_for(&dir, now, FILTER_UPDATE_INTERVAL_SECS, false));
+        assert!(filters_need_update_for(&dir, now, FILTER_UPDATE_INTERVAL_SECS, true));
+
+        fs::write(dir.join("easylist-cookie.txt"), "! test\n").unwrap();
+        assert!(filters_need_update_for(&dir, now, FILTER_UPDATE_INTERVAL_SECS, true));
+
+        fs::write(dir.join("ublock-annoyances-cookies.txt"), "! test\n").unwrap();
+        assert!(!filters_need_update_for(&dir, now, FILTER_UPDATE_INTERVAL_SECS, true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
