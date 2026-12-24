@@ -1063,7 +1063,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 return;
             }
             let owner = state_rc.borrow().hwnd;
-            let Some(folder) = crate::extensions::pick_unpacked_extension_folder(owner) else {
+            let Some(folder) = crate::downloads::pick_folder(owner, "Select Unpacked Extension Folder", None) else {
                 return;
             };
             match crate::extensions::parse_extension_manifest(&folder) {
@@ -2310,27 +2310,25 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::OpenSettingsSection(section) => {
             hide_overlay_if_open(state_rc);
-            {
+            // A page that is already open is told directly; a new one asks once it has loaded.
+            let open_page = {
                 let mut st = state_rc.borrow_mut();
-                st.pending_settings_section = Some(section.clone());
-            }
+                let open_page = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.url == SETTINGS_URL)
+                    .and_then(|t| t.webview.clone());
+                st.pending_settings_section = open_page.is_none().then(|| section.clone());
+                open_page
+            };
             open_or_focus_internal_tab(state_rc, SETTINGS_URL);
-            let targets: Vec<ICoreWebView2> = state_rc
-                .borrow()
-                .tabs
-                .iter()
-                .filter(|t| t.url == SETTINGS_URL)
-                .filter_map(|t| t.webview.clone())
-                .collect();
-            if !targets.is_empty() {
-                if let Ok(json) = serde_json::to_string(&serde_json::json!({
+            if let Some(wv) = open_page {
+                let json = serde_json::json!({
                     "type": "open_settings_section",
                     "section": section,
-                })) {
-                    for wv in targets {
-                        post_json_to_webview(&wv, &json);
-                    }
-                }
+                })
+                .to_string();
+                post_json_to_webview(&wv, &json);
             }
         }
 
@@ -2632,7 +2630,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::SidebarRevealDownload(path) => {
             use std::os::windows::process::CommandExt;
-            let fallback = crate::torrent::default_downloads_dir();
+            let fallback = crate::downloads::options().dir;
             match resolve_explorer_reveal_target(&path, &fallback) {
                 Some(ExplorerRevealTarget::SelectFile(p)) => {
                     let clean = p.to_string_lossy().replace('"', "");
@@ -2700,6 +2698,44 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
             }
+        }
+
+        AppEvent::SettingsSaveDownloads {
+            ask,
+            torrent_down_kbps,
+            torrent_up_kbps,
+            torrent_seeding,
+            torrent_peers,
+        } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.download_ask = ask;
+                st.config.torrent_down_kbps = torrent_down_kbps;
+                st.config.torrent_up_kbps = torrent_up_kbps;
+                st.config.torrent_seeding = torrent_seeding;
+                st.config.torrent_peers = torrent_peers;
+                st.config.save(&st.config_path);
+            }
+            sync_settings_across_windows(state_rc);
+            broadcast_settings_state(state_rc);
+            push_downloads_state(state_rc);
+        }
+
+        AppEvent::SettingsPickFolder { torrents } => {
+            let owner = state_rc.borrow().hwnd;
+            let now = crate::downloads::options();
+            let (title, start) = if torrents {
+                ("Save torrents in", now.torrent_dir)
+            } else {
+                ("Save downloads in", now.dir)
+            };
+            if let Some(dir) = crate::downloads::pick_folder(owner, title, Some(&start)) {
+                save_download_folder(state_rc, torrents, dir.to_string_lossy().into_owned());
+            }
+        }
+
+        AppEvent::SettingsResetFolder { torrents } => {
+            save_download_folder(state_rc, torrents, String::new());
         }
 
         AppEvent::SettingsSaveConfig {
@@ -3314,6 +3350,29 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
+        AppEvent::DownloadAskPath {
+            args,
+            deferral,
+            op,
+            path,
+            source_url,
+        } => {
+            let owner = state_rc.borrow().hwnd;
+            unsafe {
+                match crate::downloads::pick_save_path(owner, std::path::Path::new(&path)) {
+                    Some(picked) => {
+                        let _ = args.SetResultFilePath(&windows_core::HSTRING::from(picked.as_path()));
+                        let picked = picked.to_string_lossy().into_owned();
+                        crate::webview::track_download(owner, op, picked, source_url);
+                    }
+                    None => {
+                        let _ = args.SetCancel(true);
+                    }
+                }
+                let _ = deferral.Complete();
+            }
+        }
+
         AppEvent::DownloadStarted {
             id,
             path,
@@ -3488,7 +3547,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             let name = crate::torrent::source_display_name(&source);
             show_prompt_overlay(
                 state_rc,
-                &format!("Add torrent to Downloads? {name}"),
+                &format!("Download this torrent? {name}"),
                 "add_torrent",
                 &source,
             );
@@ -3538,7 +3597,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let newly_done: Vec<_> = list
                         .iter()
                         .filter(|t| {
-                            t.status == "Complete"
+                            matches!(t.status.as_str(), "Complete" | "Seeding")
                                 && !st.recorded_torrent_history.contains_key(&t.torrent_id)
                         })
                         .map(|t| {
@@ -6002,7 +6061,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             sync_settings_across_windows(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
-            broadcast_settings_status(state_rc, "agentStatus", "AI Agent settings saved.");
+            broadcast_settings_status(state_rc, "agentStatus", "Saved");
         }
 
         AppEvent::TabFullscreenChanged {
@@ -7036,7 +7095,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     recorded_flows: st.storage.list_recorded_flows(),
                 };
                 let res = crate::backup::serialize_backup(&bundle).and_then(|json| {
-                    let dir = crate::torrent::default_downloads_dir();
+                    let dir = crate::downloads::options().dir;
                     let _ = std::fs::create_dir_all(&dir);
                     let path = dir.join(format!("edgey-backup-{now}.json"));
                     std::fs::write(&path, json)
@@ -7518,25 +7577,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 handle_event(state_rc, AppEvent::OpenPalette);
             }
             "automation" => {
-                hide_overlay_if_open(state_rc);
-                let existing_wv = {
-                    let mut st = state_rc.borrow_mut();
-                    st.pending_settings_section = Some("automation".to_string());
-                    st.tabs
-                        .iter()
-                        .find(|t| t.url == SETTINGS_URL)
-                        .and_then(|t| t.webview.clone())
-                };
-                open_or_focus_internal_tab(state_rc, SETTINGS_URL);
-                if let Some(wv) = existing_wv {
-                    state_rc.borrow_mut().pending_settings_section = None;
-                    let json = serde_json::json!({
-                        "type": "open_settings_section",
-                        "section": "automation",
-                    })
-                    .to_string();
-                    post_json_to_webview(&wv, &json);
-                }
+                handle_event(state_rc, AppEvent::OpenSettingsSection("gestures/macros".to_string()));
             }
             "settings" => {
                 hide_overlay_if_open(state_rc);

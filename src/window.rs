@@ -631,6 +631,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         )
     });
     let config = Config::load_or_create(&config_path);
+    crate::downloads::apply(&config);
     let gestures = GestureConfig::load_or_create(&default_gestures_path());
     let macros = MacroConfig::load_or_create(&macros_path);
     let search_keywords = storage.list_search_keywords();

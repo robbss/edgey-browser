@@ -554,7 +554,7 @@
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
       </div>
       <div class="drop-title">Drop .torrent file or magnet link to add</div>
-      <div class="drop-sub" id="dropSub">Saves to Downloads · auto-stops seeding at 100%</div>
+      <div class="drop-sub" id="dropSub"></div>
     </div>
 
     <div class="toast" id="toast"></div>
@@ -593,7 +593,6 @@
         filter: "all",
         search: "",
         items: [],
-        defaultDir: "",
         speedSamples: Array(20).fill(0)
       };
 
@@ -1074,9 +1073,9 @@
           if (msg.type === "downloads_state") {
             applyMotionMode(msg.motionMode);
             state.items = Array.isArray(msg.items) ? msg.items : [];
-            if (msg.defaultDir) {
-              state.defaultDir = msg.defaultDir;
-              dropSub.textContent = `Saves to ${msg.defaultDir} · auto-stops seeding at 100%`;
+            if (msg.torrentDir) {
+              const after = { stop: "stops sharing when finished", ratio: "shares back as much as it downloads", always: "keeps sharing when finished" };
+              dropSub.textContent = `Saves to ${msg.torrentDir} · ${after[msg.torrentSeeding] || after.stop}`;
             }
             const totalSpeed = state.items
               .filter(i => i.status === "Downloading" || i.status === "Initializing")

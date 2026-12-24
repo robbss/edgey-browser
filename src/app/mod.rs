@@ -438,6 +438,16 @@ pub enum AppEvent {
     SidebarRevealDownload(String),
     // Settings actions
     SettingsReady,
+    SettingsSaveDownloads {
+        ask: bool,
+        torrent_down_kbps: u32,
+        torrent_up_kbps: u32,
+        torrent_seeding: crate::config::TorrentSeeding,
+        torrent_peers: u32,
+    },
+    /// Pick the folder for torrents, or for all other downloads.
+    SettingsPickFolder { torrents: bool },
+    SettingsResetFolder { torrents: bool },
     SettingsSaveConfig {
         https_only: bool,
         doh_preset: DohPreset,
@@ -507,6 +517,14 @@ pub enum AppEvent {
     DownloadsClearCompleted,
     DownloadsRemoveHistory(i64),
     DownloadsCopyLink(String),
+    /// A download waits for the user to pick where it goes.
+    DownloadAskPath {
+        args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadStartingEventArgs,
+        deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+        op: ICoreWebView2DownloadOperation,
+        path: String,
+        source_url: String,
+    },
     DownloadStarted {
         id: u64,
         path: String,
@@ -1155,6 +1173,8 @@ struct SettingsStateSnapshot {
     recorded_flows: Vec<RecordedFlow>,
     workspaces: Vec<WorkspaceEntry>,
     is_recording: bool,
+    download_dir: PathBuf,
+    torrent_dir: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -1282,6 +1302,16 @@ struct RawContentMessage {
     step: Option<crate::macros::RecordedStep>,
     enabled: Option<bool>,
     query: Option<String>,
+    #[serde(rename = "downloadAsk")]
+    download_ask: Option<bool>,
+    #[serde(rename = "torrentDownKbps")]
+    torrent_down_kbps: Option<u32>,
+    #[serde(rename = "torrentUpKbps")]
+    torrent_up_kbps: Option<u32>,
+    #[serde(rename = "torrentSeeding")]
+    torrent_seeding: Option<crate::config::TorrentSeeding>,
+    #[serde(rename = "torrentPeers")]
+    torrent_peers: Option<u32>,
     #[serde(rename = "backupJson")]
     backup_json: Option<String>,
     domain: Option<String>,
@@ -2548,7 +2578,8 @@ struct DownloadsStatePayload {
     msg_type: &'static str,
     items: Vec<DownloadItem>,
     motion_mode: &'static str,
-    default_dir: String,
+    torrent_dir: PathBuf,
+    torrent_seeding: crate::config::TorrentSeeding,
 }
 
 /// True when `path` belongs to a download or torrent that the Downloads page can list.
@@ -2666,14 +2697,12 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
             }
         }
 
-        let default_dir = crate::torrent::default_downloads_dir()
-            .to_string_lossy()
-            .to_string();
         let json = serde_json::to_string(&DownloadsStatePayload {
             msg_type: "downloads_state",
             items,
             motion_mode: st.config.motion_mode.as_str(),
-            default_dir,
+            torrent_dir: crate::downloads::options().torrent_dir,
+            torrent_seeding: st.config.torrent_seeding,
         })
         .unwrap_or_default();
         (targets, json)
@@ -2683,9 +2712,42 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn save_download_folder(state_rc: &Rc<RefCell<AppState>>, torrents: bool, dir: String) {
+    {
+        let mut st = state_rc.borrow_mut();
+        if torrents {
+            st.config.torrent_dir = dir;
+        } else {
+            st.config.download_dir = dir;
+        }
+        st.config.save(&st.config_path);
+    }
+    sync_settings_across_windows(state_rc);
+    broadcast_settings_state(state_rc);
+    push_downloads_state(state_rc);
+}
+
+/// Makes the web pages and the torrent engine follow this window's download settings.
+fn apply_download_settings(state_rc: &Rc<RefCell<AppState>>) {
+    if !crate::downloads::apply(&state_rc.borrow().config) {
+        return;
+    }
+    let mut webviews: Vec<ICoreWebView2> = all_window_states()
+        .iter()
+        .filter_map(|w| w.try_borrow().ok())
+        .flat_map(|st| st.tabs.iter().filter_map(|t| t.webview.clone()).collect::<Vec<_>>())
+        .collect();
+    SPARE_POOL.with(|p| webviews.extend(p.borrow().0.as_ref().map(|s| s.webview.clone())));
+    let dir = crate::downloads::options().dir;
+    for wv in webviews {
+        crate::webview::set_download_folder(&wv, &dir);
+    }
+}
+
 /// Copies this window's settings to every other window. Each window has its own copy, and one that
 /// kept old values would act on them and write them back to disk with its next save.
 fn sync_settings_across_windows(state_rc: &Rc<RefCell<AppState>>) {
+    apply_download_settings(state_rc);
     let (config, gestures, macros, agent_paused) = {
         let st = state_rc.borrow();
         (
@@ -2741,6 +2803,7 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
                 }
             })
             .collect();
+        let downloads = crate::downloads::options();
         let snap = SettingsStateSnapshot {
             msg_type: "settings_state",
             config: st.config.clone(),
@@ -2764,6 +2827,8 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             recorded_flows: st.storage.list_recorded_flows(),
             workspaces: st.workspaces.clone(),
             is_recording: st.recording.is_some(),
+            download_dir: downloads.dir,
+            torrent_dir: downloads.torrent_dir,
         };
         (targets, serde_json::to_string(&snap).unwrap_or_default())
     };

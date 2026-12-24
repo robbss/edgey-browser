@@ -597,6 +597,7 @@ fn attach_webview_handlers(
     set_controller_visible(controller, false);
     set_page_background(controller, false);
     set_dark_color_scheme(webview);
+    set_download_folder(webview, &crate::downloads::options().dir);
     configure_content_settings(webview);
     register_accelerators_for(controller, owner_hwnd_cell.clone());
 
@@ -1346,7 +1347,7 @@ fn attach_webview_handlers(
 
         if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             let own_dl = owner_hwnd_cell.clone();
-            let dl_handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+            let dl_handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                 guard_com_callback("DownloadStartingEventHandler", || {
                 let owner = HWND(own_dl.load(Ordering::Acquire) as *mut _);
                 let _scope = enter_window_scope(owner);
@@ -1374,103 +1375,21 @@ fn attach_webview_handlers(
                     return Ok(());
                 }
                 let _ = args.SetHandled(true);
-                let mut total_bytes = 0i64;
-                let _ = op.TotalBytesToReceive(&mut total_bytes);
-                let mut mime_pw = windows_core::PWSTR::null();
-                let mime = if op.MimeType(&mut mime_pw).is_ok() {
-                    take_pwstr(mime_pw)
-                } else {
-                    String::new()
-                };
-                let dl_id = crate::app::next_download_id_sync();
-                enqueue_event_for(
-                    owner,
-                    AppEvent::DownloadStarted {
-                        id: dl_id,
-                        path: path.clone(),
-                        source_url,
-                        total_bytes: total_bytes.max(0) as u64,
-                        mime: mime.clone(),
-                        op: op.clone(),
-                    },
-                );
-
-                let bytes_handler =
-                    BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
-                        guard_com_callback("BytesReceivedChangedEventHandler", || {
-                        if let Some(sender) = sender {
-                            let mut bytes = 0i64;
-                            let mut tot = 0i64;
-                            let _ = sender.TotalBytesToReceive(&mut tot);
-                            if sender.BytesReceived(&mut bytes).is_ok() {
-                                enqueue_event_for(
-                                    owner,
-                                    AppEvent::DownloadUpdated {
-                                        id: dl_id,
-                                        received_bytes: bytes.max(0) as u64,
-                                        total_bytes: tot.max(0) as u64,
-                                        status: "Downloading".to_string(),
-                                    },
-                                );
-                            }
-                        }
-                        Ok(())
-                                            })
-                    }));
-
-                let path_for_state = path.clone();
-                let mime_for_state = mime.clone();
-                let state_handler =
-                    StateChangedEventHandler::create(Box::new(move |sender, _| {
-                        guard_com_callback("StateChangedEventHandler", || {
-                        if let Some(sender) = sender {
-                            let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-                            let mut bytes = 0i64;
-                            let mut tot = 0i64;
-                            let _ = sender.BytesReceived(&mut bytes);
-                            let _ = sender.TotalBytesToReceive(&mut tot);
-                            if sender.State(&mut st).is_ok() {
-                                let label = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                                    let lower_p = path_for_state.to_ascii_lowercase();
-                                    if lower_p.ends_with(".torrent")
-                                        || mime_for_state
-                                            .eq_ignore_ascii_case("application/x-bittorrent")
-                                    {
-                                        enqueue_event_for(
-                                            owner,
-                                            AppEvent::ConfirmTorrent(path_for_state.clone()),
-                                        );
-                                    }
-                                    "Complete"
-                                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
-                                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
-                                    let _ = sender.InterruptReason(&mut reason);
-                                    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
-                                        "Paused"
-                                    } else {
-                                        "Interrupted"
-                                    }
-                                } else {
-                                    "Downloading"
-                                };
-                                enqueue_event_for(
-                                    owner,
-                                    AppEvent::DownloadUpdated {
-                                        id: dl_id,
-                                        received_bytes: bytes.max(0) as u64,
-                                        total_bytes: tot.max(0) as u64,
-                                        status: label.to_string(),
-                                    },
-                                );
-                            }
-                        }
-                        Ok(())
-                                            })
-                    }));
-
-                let mut dl_tok = 0i64;
-                let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut dl_tok);
-                let _ = op.add_StateChanged(&state_handler, &mut dl_tok);
+                // A file that isn't headed for the usual folder was already placed by "Save as".
+                let ask = crate::downloads::options().ask
+                    && sender
+                        .and_then(|wv| download_folder(&wv))
+                        .is_some_and(|dir| crate::downloads::is_in_dir(&path, &dir));
+                if ask {
+                    if let Ok(deferral) = args.GetDeferral() {
+                        enqueue_event_for(
+                            owner,
+                            AppEvent::DownloadAskPath { args, deferral, op, path, source_url },
+                        );
+                        return Ok(());
+                    }
+                }
+                track_download(owner, op, path, source_url);
                 Ok(())
                             })
             }));
@@ -1486,6 +1405,134 @@ pub struct CreateTabWebViewSpec {
     pub is_private: bool,
     pub profile_name: Option<String>,
     pub auto_dark_hosts: Vec<String>,
+}
+
+/// Shows a download in the app and keeps its progress up to date.
+pub fn track_download(
+    owner: HWND,
+    op: ICoreWebView2DownloadOperation,
+    path: String,
+    source_url: String,
+) {
+    unsafe {
+        let mut total_bytes = 0i64;
+        let _ = op.TotalBytesToReceive(&mut total_bytes);
+        let mut mime_pw = windows_core::PWSTR::null();
+        let mime = if op.MimeType(&mut mime_pw).is_ok() {
+            take_pwstr(mime_pw)
+        } else {
+            String::new()
+        };
+        let dl_id = crate::app::next_download_id_sync();
+        enqueue_event_for(
+            owner,
+            AppEvent::DownloadStarted {
+                id: dl_id,
+                path: path.clone(),
+                source_url,
+                total_bytes: total_bytes.max(0) as u64,
+                mime: mime.clone(),
+                op: op.clone(),
+            },
+        );
+
+        let bytes_handler =
+            BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                guard_com_callback("BytesReceivedChangedEventHandler", || {
+                if let Some(sender) = sender {
+                    let mut bytes = 0i64;
+                    let mut tot = 0i64;
+                    let _ = sender.TotalBytesToReceive(&mut tot);
+                    if sender.BytesReceived(&mut bytes).is_ok() {
+                        enqueue_event_for(
+                            owner,
+                            AppEvent::DownloadUpdated {
+                                id: dl_id,
+                                received_bytes: bytes.max(0) as u64,
+                                total_bytes: tot.max(0) as u64,
+                                status: "Downloading".to_string(),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+                                    })
+            }));
+
+        let path_for_state = path.clone();
+        let mime_for_state = mime.clone();
+        let state_handler =
+            StateChangedEventHandler::create(Box::new(move |sender, _| {
+                guard_com_callback("StateChangedEventHandler", || {
+                if let Some(sender) = sender {
+                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                    let mut bytes = 0i64;
+                    let mut tot = 0i64;
+                    let _ = sender.BytesReceived(&mut bytes);
+                    let _ = sender.TotalBytesToReceive(&mut tot);
+                    if sender.State(&mut st).is_ok() {
+                        let label = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                            let lower_p = path_for_state.to_ascii_lowercase();
+                            if lower_p.ends_with(".torrent")
+                                || mime_for_state
+                                    .eq_ignore_ascii_case("application/x-bittorrent")
+                            {
+                                enqueue_event_for(
+                                    owner,
+                                    AppEvent::ConfirmTorrent(path_for_state.clone()),
+                                );
+                            }
+                            "Complete"
+                        } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON(0);
+                            let _ = sender.InterruptReason(&mut reason);
+                            if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                                "Paused"
+                            } else {
+                                "Interrupted"
+                            }
+                        } else {
+                            "Downloading"
+                        };
+                        enqueue_event_for(
+                            owner,
+                            AppEvent::DownloadUpdated {
+                                id: dl_id,
+                                received_bytes: bytes.max(0) as u64,
+                                total_bytes: tot.max(0) as u64,
+                                status: label.to_string(),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+                                    })
+            }));
+
+        let mut dl_tok = 0i64;
+        let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut dl_tok);
+        let _ = op.add_StateChanged(&state_handler, &mut dl_tok);
+    }
+}
+
+/// Sets where this webview's profile saves files. WebView2 remembers it between sessions.
+pub fn set_download_folder(webview: &ICoreWebView2, dir: &std::path::Path) {
+    unsafe {
+        if let Ok(profile) = webview.cast::<ICoreWebView2_13>().and_then(|w| w.Profile()) {
+            if let Err(err) = profile.SetDefaultDownloadFolderPath(&HSTRING::from(dir)) {
+                log_webview_error(&format!("Failed to set the download folder: {err:?}"));
+            }
+        }
+    }
+}
+
+fn download_folder(webview: &ICoreWebView2) -> Option<String> {
+    unsafe {
+        let profile = webview.cast::<ICoreWebView2_13>().ok()?.Profile().ok()?;
+        let mut path = windows_core::PWSTR::null();
+        profile.DefaultDownloadFolderPath(&mut path).ok()?;
+        Some(take_pwstr(path))
+    }
 }
 
 pub(crate) fn is_internal_webstore_crx_download(source_url: &str, path: &str) -> bool {

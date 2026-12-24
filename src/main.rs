@@ -20,6 +20,7 @@ mod overlay;
 mod overlay_ui;
 mod speed_dial_ui;
 mod storage;
+mod downloads;
 mod torrent;
 mod updater;
 mod vault;

@@ -1,0 +1,201 @@
+//! Where downloads and torrents are saved, and the dialogs that pick those places.
+
+use crate::config::{Config, TorrentSeeding};
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Downloads, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+};
+use windows_core::HSTRING;
+
+/// The torrent engine asks for 16 KB at a time and drops the peer when a limit is lower than that.
+pub const MIN_LIMIT_KBPS: u32 = 32;
+
+/// The download settings in use, with folders that existed when they were applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadOptions {
+    pub dir: PathBuf,
+    pub torrent_dir: PathBuf,
+    pub ask: bool,
+    pub torrent_down: Option<NonZeroU32>,
+    pub torrent_up: Option<NonZeroU32>,
+    pub seeding: TorrentSeeding,
+    pub torrent_peers: usize,
+}
+
+static OPTIONS: RwLock<Option<DownloadOptions>> = RwLock::new(None);
+
+impl DownloadOptions {
+    fn from_config(cfg: &Config) -> Self {
+        let dir = chosen_dir(&cfg.download_dir).unwrap_or_else(system_downloads_dir);
+        Self {
+            torrent_dir: chosen_dir(&cfg.torrent_dir).unwrap_or_else(|| dir.clone()),
+            dir,
+            ask: cfg.download_ask,
+            torrent_down: limit_bps(cfg.torrent_down_kbps),
+            torrent_up: limit_bps(cfg.torrent_up_kbps),
+            seeding: cfg.torrent_seeding,
+            torrent_peers: cfg.torrent_peers.clamp(1, 1000) as usize,
+        }
+    }
+}
+
+/// The folder the user picked, unless it is gone (a removed drive, or a setup from another PC).
+fn chosen_dir(raw: &str) -> Option<PathBuf> {
+    let dir = PathBuf::from(raw.trim());
+    (dir.is_absolute() && dir.is_dir()).then_some(dir)
+}
+
+/// Bytes per second for a limit in KB/s. 0 means no limit.
+fn limit_bps(kbps: u32) -> Option<NonZeroU32> {
+    if kbps == 0 {
+        return None;
+    }
+    NonZeroU32::new(kbps.max(MIN_LIMIT_KBPS).saturating_mul(1024))
+}
+
+/// Takes over the settings in `cfg`. Returns whether the folder for downloads changed.
+pub fn apply(cfg: &Config) -> bool {
+    let new = DownloadOptions::from_config(cfg);
+    let old = OPTIONS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(new.clone());
+    if old.as_ref() != Some(&new) {
+        crate::torrent::apply_limits();
+    }
+    old.is_none_or(|o| o.dir != new.dir)
+}
+
+pub fn options() -> DownloadOptions {
+    OPTIONS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| DownloadOptions::from_config(&Config::default()))
+}
+
+/// The user's Downloads folder, also when they moved it to another drive.
+pub fn system_downloads_dir() -> PathBuf {
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+            .ok()
+            .and_then(|p| {
+                let path = p.to_string().ok();
+                CoTaskMemFree(Some(p.as_ptr() as *const _));
+                path.map(PathBuf::from)
+            })
+    };
+    let dir = known.unwrap_or_else(|| {
+        std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Downloads")
+    });
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+unsafe fn show_dialog(dialog: &IFileDialog, owner: HWND, start: Option<&Path>) -> Option<PathBuf> {
+    if let Some(start) = start {
+        let start = HSTRING::from(start);
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&start, None) {
+            let _ = dialog.SetFolder(&item);
+        }
+    }
+    dialog.Show(Some(owner)).ok()?;
+    let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = name.to_string().ok();
+    CoTaskMemFree(Some(name.as_ptr() as *const _));
+    path.map(PathBuf::from)
+}
+
+pub fn pick_folder(owner: HWND, title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        show_dialog(&dialog, owner, start)
+    }
+}
+
+/// Asks where to save a file, starting from `suggested`. Windows asks before replacing a file.
+pub fn pick_save_path(owner: HWND, suggested: &Path) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM).ok()?;
+        dialog.SetFileName(&HSTRING::from(suggested.file_name()?)).ok()?;
+        if let Some(ext) = suggested.extension() {
+            let _ = dialog.SetDefaultExtension(&HSTRING::from(ext));
+        }
+        show_dialog(&dialog, owner, suggested.parent())
+    }
+}
+
+/// Whether `path` is directly inside `dir`, ignoring case like Windows does.
+pub fn is_in_dir(path: &str, dir: &str) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    Path::new(path)
+        .parent()
+        .is_some_and(|parent| norm(parent) == norm(Path::new(dir)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_folders_fall_back() {
+        let base = std::env::temp_dir().join(format!("edgey_dl_opts_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let picked = base.to_string_lossy().to_string();
+        let gone = base.join("gone").to_string_lossy().to_string();
+        let opts = |download: &str, torrent: &str| {
+            DownloadOptions::from_config(&Config {
+                download_dir: download.to_string(),
+                torrent_dir: torrent.to_string(),
+                ..Config::default()
+            })
+        };
+
+        let default = system_downloads_dir();
+        assert!(default.is_absolute());
+        assert_eq!(opts("", "").dir, default);
+        assert_eq!(opts(&gone, "").dir, default);
+        assert_eq!(opts("relative", "").dir, default);
+        // Torrents follow the download folder until they get their own.
+        assert_eq!(opts(&picked, "").torrent_dir, base);
+        assert_eq!(opts(&picked, &gone).torrent_dir, base);
+        let split = opts("", &picked);
+        assert_eq!((split.dir, split.torrent_dir), (default, base.clone()));
+        let _ = std::fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn limits_never_go_below_one_request() {
+        let bps = |k| limit_bps(k).map(NonZeroU32::get);
+        assert_eq!(bps(0), None);
+        assert_eq!(bps(1), Some(32 * 1024));
+        assert_eq!(bps(500), Some(500 * 1024));
+        assert_eq!(bps(u32::MAX), Some(u32::MAX));
+    }
+
+    #[test]
+    fn finds_files_directly_in_a_folder() {
+        assert!(is_in_dir(r"C:\Users\Me\Downloads\a.zip", r"c:\users\me\downloads\"));
+        assert!(is_in_dir(r"D:\a.zip", r"D:\"));
+        assert!(!is_in_dir(r"C:\Users\Me\Desktop\a.zip", r"C:\Users\Me\Downloads"));
+        assert!(!is_in_dir("", r"C:\Users\Me\Downloads"));
+    }
+}

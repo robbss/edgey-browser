@@ -675,6 +675,81 @@ pub(super) fn build_omnibox_entries(
     (dtos, actions, inline_match)
 }
 
+/// Palette entries for the Settings page: title, words to match, and where to go in
+/// `settings.html` ("category" or "category/setting").
+type SettingsLink = (&'static str, &'static str, &'static str);
+
+const SETTINGS_CATEGORIES: &[SettingsLink] = &[
+    ("General", "Default browser, animations, updates", "general"),
+    ("Tabs and workspaces", "Tab sleep and unloading, separate logins", "tabs"),
+    ("Search", "Search keywords for the address bar", "search"),
+    ("Sites", "Zoom, dark mode, JavaScript and custom CSS per site", "sites"),
+    ("Downloads", "Save location, torrent sharing and speed limits", "downloads"),
+    ("Privacy and security", "HTTPS, secure DNS, tracking in links", "privacy"),
+    ("Ad blocking", "Filter lists, cookie banners, exceptions, hidden elements", "adblock"),
+    ("Passwords", "Windows Hello, automatic lock, CSV import", "passwords"),
+    ("Gestures and macros", "Mouse gestures, macros, recorded flows", "gestures"),
+    ("AI agents", "MCP access, permissions, shared tabs", "agents"),
+    ("Import and backup", "Bookmarks, passwords, export and restore your setup", "import"),
+];
+
+const SETTINGS_ITEMS: &[SettingsLink] = &[
+    ("Default browser", "Open links from other apps in Edgey", "general/default-browser"),
+    ("Animations", "Full, reduced or off (motion)", "general/animations"),
+    ("Updates", "Version and release notes", "general/updates"),
+    ("Put unused tabs to sleep", "Suspend idle tabs (hibernation)", "tabs/sleep"),
+    ("Unload unused tabs", "Discard idle tabs to free memory (hibernation)", "tabs/unload"),
+    ("Separate logins for workspaces", "Isolated cookies and storage", "tabs/separate-logins"),
+    ("Search keywords", "Address bar shortcuts for searching a site", "search/keywords"),
+    ("Saved site settings", "Zoom, dark mode, JavaScript off", "sites/saved"),
+    ("Custom CSS", "Change how a site looks", "sites/css"),
+    ("Format JSON, CSV and Markdown", "Viewer for raw files", "sites/format-files"),
+    ("Save location for downloads", "Folder", "downloads/folder"),
+    ("Ask where to save each file", "Save as window for downloads", "downloads/ask"),
+    ("Torrent save location", "Folder", "downloads/torrent-folder"),
+    ("When a torrent finishes", "Seeding: stop or keep sharing", "downloads/torrent-sharing"),
+    ("Torrent download speed limit", "Bandwidth", "downloads/torrent-download-limit"),
+    ("Torrent upload speed limit", "Bandwidth", "downloads/torrent-upload-limit"),
+    ("Connections per torrent", "Peers", "downloads/torrent-connections"),
+    ("Always use HTTPS", "HTTPS-only mode", "privacy/https"),
+    ("Sites allowed without HTTPS", "HTTPS-only exceptions", "privacy/https-exceptions"),
+    ("Secure DNS", "DNS-over-HTTPS (DoH): Cloudflare, Quad9, Mullvad", "privacy/dns"),
+    ("Remove tracking from links", "Strip utm, fbclid, gclid", "privacy/tracking"),
+    ("Block cookie banners", "Cookie consent popups (GDPR)", "adblock/cookie-banners"),
+    ("Filter lists", "Update EasyList, EasyPrivacy, uBlock", "adblock/filters"),
+    ("Sites with ad blocking paused", "Resume blocking on a site", "adblock/paused-sites"),
+    ("Allowed domains", "Ad blocking exceptions", "adblock/allowed-domains"),
+    ("Hidden elements", "Element zapper rules", "adblock/hidden-elements"),
+    ("Ask for Windows Hello", "PIN, face or fingerprint for passwords", "passwords/windows-hello"),
+    ("Lock passwords automatically", "Vault auto-lock", "passwords/auto-lock"),
+    ("Import passwords", "From a Chrome, Edge or Opera CSV file", "passwords/csv"),
+    ("Use mouse gestures", "Turn right-click gestures on or off", "gestures/enabled"),
+    ("Edit gestures", "Right-click drag movements and actions", "gestures/mappings"),
+    ("Macros", "Create, edit and run (automation)", "gestures/macros"),
+    ("Recorded flows", "Record and replay actions (automation)", "gestures/flows"),
+    ("Allow AI agents to connect", "MCP server", "agents/enabled"),
+    ("What AI agents can do", "Standard or read only", "agents/permissions"),
+    ("Let AI agents run JavaScript", "eval_js", "agents/javascript"),
+    ("Let AI agents open local files", "file:// addresses", "agents/files"),
+    ("Connect Claude Code", "MCP setup command", "agents/connect"),
+    ("Tabs AI agents can use", "Stop sharing tabs", "agents/tabs"),
+    ("Import bookmarks", "From Chrome, Edge or Opera", "import/bookmarks"),
+    ("Export your setup", "Back up settings, gestures, macros and bookmarks", "import/export"),
+    ("Restore a setup", "Load an exported backup file", "import/restore"),
+];
+
+fn settings_commands(
+    links: &'static [SettingsLink],
+) -> impl Iterator<Item = (String, String, OverlayAction)> {
+    links.iter().map(|&(title, sub, target)| {
+        (
+            format!("Settings: {title}"),
+            sub.to_string(),
+            OverlayAction::OpenSettingsSection(target),
+        )
+    })
+}
+
 pub(super) fn build_palette_entries_ex(
     st: &AppState,
     query: &str,
@@ -839,17 +914,7 @@ pub(super) fn build_palette_entries_ex(
     );
 
     let mut cmds: Vec<(String, String, OverlayAction)> = vec![
-        ("Settings".to_string(), "Privacy, Gestures, Keywords, Adblock & Import (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
-        ("Settings: Privacy & Network".to_string(), "HTTPS-Only Mode, Strip Tracking Parameters, DNS-over-HTTPS (DoH), UI & Motion".to_string(), OverlayAction::OpenSettingsSection("privacy")),
-        ("Settings: Gestures".to_string(), "Enable/disable mouse gestures, right-click drag mappings, page, link, text, image".to_string(), OverlayAction::OpenSettingsSection("gestures")),
-        ("Settings: Search Keywords".to_string(), "Custom omnibox search shortcuts and URL templates".to_string(), OverlayAction::OpenSettingsSection("keywords")),
-        ("Settings: Hibernation & Vault".to_string(), "Tab soft sleep, deep discard, Windows Hello PIN, Vault Auto-Lock, Passwords".to_string(), OverlayAction::OpenSettingsSection("hibernation")),
-        ("Settings: Adblock & Filters".to_string(), "EasyList, EasyPrivacy, uBlock, Cookie Banners & Annoyances, Paused Hosts, Zapper".to_string(), OverlayAction::OpenSettingsSection("adblock")),
-        ("Settings: Sites & Custom CSS".to_string(), "Per-site zoom, auto-dark mode, disable JavaScript, custom user CSS".to_string(), OverlayAction::OpenSettingsSection("sites")),
-        ("Settings: Backup & Import".to_string(), "Export/import setup JSON, bookmarks, Opera/Chrome/Edge passwords CSV".to_string(), OverlayAction::OpenSettingsSection("import")),
-        ("Settings: AI Agents".to_string(), "MCP server, agent permissions, read-only mode, eval, file URLs".to_string(), OverlayAction::OpenSettingsSection("agents")),
-        ("Settings: Automation & Dev".to_string(), "Macros, recorded flows, auto-format JSON/Markdown, isolated workspaces".to_string(), OverlayAction::OpenSettingsSection("automation")),
-        ("Settings: Updates".to_string(), "Check for Edgey updates, release notes, about version".to_string(), OverlayAction::OpenSettingsSection("updates")),
+        ("Settings".to_string(), "Open or search all settings (Ctrl+,)".to_string(), OverlayAction::OpenSettings),
         ("New Tab".to_string(), "Open Speed Dial (Ctrl+T / Gesture: D)".to_string(), OverlayAction::NewTab),
         ("New Window".to_string(), "Open a new browser window (Ctrl+N)".to_string(), OverlayAction::NewWindow),
         ("New Private Window".to_string(), "Ephemeral InPrivate browsing (Ctrl+Shift+N)".to_string(), OverlayAction::NewPrivateWindow),
@@ -901,6 +966,11 @@ pub(super) fn build_palette_entries_ex(
         ("Revoke All AI Agent Tabs".to_string(), "Remove AI Agent access from every tab".to_string(), OverlayAction::RevokeAllAgentTabs),
         ("Clear Browsing History".to_string(), "Delete all browsing history".to_string(), OverlayAction::ClearHistory),
     ];
+
+    cmds.splice(1..1, settings_commands(SETTINGS_CATEGORIES));
+    if !lq.is_empty() {
+        cmds.extend(settings_commands(SETTINGS_ITEMS));
+    }
 
     if let crate::updater::UpdateStatus::ReadyToRestart { version, .. } = &st.update_status {
         cmds.insert(
@@ -1804,13 +1874,7 @@ pub(super) fn execute_overlay_action(
             handle_event(state_rc, AppEvent::RevokeAllAgentTabs);
         }
         OverlayAction::OpenAgentSettings => {
-            handle_event(
-                state_rc,
-                AppEvent::NewTab {
-                    url: format!("{SETTINGS_URL}#agents"),
-                    activate: true,
-                },
-            );
+            handle_event(state_rc, AppEvent::OpenSettingsSection("agents".to_string()));
         }
         OverlayAction::PromptRenameTabGroup(gid) => {
             let cur = state_rc
@@ -2933,3 +2997,26 @@ pub(super) fn action_transitions_overlay(act: &OverlayAction) -> bool {
     )
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_links_match_the_settings_page() {
+        let page = include_str!("../../assets/settings.html");
+        let section = |key: &str| {
+            let start = page.find(&format!("id=\"sec-{key}\""))?;
+            let len = page[start..].find("</section>")?;
+            Some(&page[start..start + len])
+        };
+        for (_, _, target) in SETTINGS_CATEGORIES {
+            assert!(section(target).is_some(), "{target}");
+            assert!(page.contains(&format!("data-sec=\"{target}\"")), "{target}");
+        }
+        for (_, _, target) in SETTINGS_ITEMS {
+            let (sec, key) = target.split_once('/').unwrap();
+            let body = section(sec).unwrap_or_else(|| panic!("{target}"));
+            assert!(body.contains(&format!("data-setting=\"{key}\"")), "{target}");
+        }
+    }
+}

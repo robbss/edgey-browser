@@ -89,6 +89,17 @@ impl MotionMode {
     }
 }
 
+/// What a torrent does once everything is downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TorrentSeeding {
+    #[default]
+    Stop,
+    /// Share until as much has been uploaded as was downloaded.
+    Ratio,
+    Always,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -122,6 +133,16 @@ pub struct Config {
     pub adblock_block_cookie_banners: bool,
     #[serde(default = "default_true")]
     pub gestures_enabled: bool,
+    /// Empty means the Windows Downloads folder.
+    pub download_dir: String,
+    pub download_ask: bool,
+    /// Empty means the same folder as other downloads.
+    pub torrent_dir: String,
+    /// Torrent speed limits in KB/s. 0 means no limit.
+    pub torrent_down_kbps: u32,
+    pub torrent_up_kbps: u32,
+    pub torrent_seeding: TorrentSeeding,
+    pub torrent_peers: u32,
 }
 
 impl Default for Config {
@@ -146,6 +167,13 @@ impl Default for Config {
             adblock_paused_hosts: Vec::new(),
             adblock_block_cookie_banners: false,
             gestures_enabled: true,
+            download_dir: String::new(),
+            download_ask: false,
+            torrent_dir: String::new(),
+            torrent_down_kbps: 0,
+            torrent_up_kbps: 0,
+            torrent_seeding: TorrentSeeding::Stop,
+            torrent_peers: 128,
         }
     }
 }

@@ -37,114 +37,122 @@
       font-size: 13px;
       -webkit-font-smoothing: antialiased;
     }
-    .layout {
-      display: flex;
-      min-height: 100%;
-    }
+    .layout { display: flex; min-height: 100%; }
     nav {
-      position: relative;
-      width: 220px;
+      position: sticky;
+      top: 0;
+      width: 230px;
+      height: 100vh;
       flex-shrink: 0;
-      padding: 24px 12px;
+      overflow-y: auto;
+      padding: 20px 12px;
       background: #101217;
       border-right: 1px solid rgba(255, 255, 255, 0.08);
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 2px;
     }
-    .nav-indicator {
-      position: absolute;
-      left: 12px;
-      right: 12px;
-      top: 0;
-      height: 34px;
-      border-radius: 5px;
-      background: #161922;
-      pointer-events: none;
-      z-index: 0;
-      transition: transform var(--dur-med) var(--ease-out);
-    }
-    .brand {
-      position: relative;
-      z-index: 1;
-      font-size: 15px;
-      font-weight: 600;
-      color: #f8fafc;
-      padding: 0 10px 14px;
-      margin-bottom: 6px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
+    h1 { font-size: 15px; font-weight: 600; color: #f8fafc; padding: 0 10px 12px; }
+    #settingsSearch { width: 100%; margin-bottom: 4px; }
+    .nav-group { font-size: 11.5px; color: #8f98a8; padding: 12px 10px 4px; }
     .nav-item {
-      position: relative;
-      z-index: 1;
-      height: 34px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 34px;
+      flex-shrink: 0;
       padding: 0 10px;
       border: 0;
       border-radius: 5px;
       background: transparent;
-      color: #8f98a8;
+      color: #aab2c0;
       font-family: inherit;
       font-size: 13px;
       text-align: left;
       cursor: pointer;
       transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
     }
+    .nav-item svg, .chev { width: 17px; height: 17px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
     .nav-item:hover { background: rgba(255, 255, 255, 0.05); color: #e2e8f0; }
-    .nav-item.active { background: transparent; color: #f8fafc; font-weight: 500; }
+    .nav-item[aria-current] { background: #1c202b; color: #f8fafc; font-weight: 500; }
 
-    main {
-      flex: 1;
-      padding: 32px 40px;
-      max-width: 820px;
-    }
-    .section { display: none; flex-direction: column; gap: 18px; }
-    .section.active { display: flex; animation: sectionIn var(--dur-med) var(--ease-out); }
+    main { flex: 1; min-width: 0; padding: 28px 40px 48px; max-width: 820px; }
+    .section { display: none; }
+    .section.active { display: block; animation: sectionIn var(--dur-med) var(--ease-out); }
+    .searching .section.active { margin-bottom: 28px; animation: none; }
     @keyframes sectionIn {
       from { opacity: 0; transform: translateY(6px); }
       to { opacity: 1; transform: none; }
     }
-    h2 { font-size: 18px; font-weight: 600; color: #f8fafc; }
-    .sub { font-size: 12.5px; color: #8f98a8; margin-top: -12px; }
+    h2 { font-size: 20px; font-weight: 600; color: #f8fafc; }
+    h3 { font-size: 13px; font-weight: 600; color: #aab2c0; margin: 22px 0 8px; }
+    h4 { font-size: 13px; font-weight: 600; color: #f1f5f9; }
+    .searching h2 { font-size: 16px; }
+    .searching h3 { margin-top: 12px; }
 
-    .card {
-      padding: 16px 18px;
-      border-radius: 6px;
-      background: #161922;
-      border: 1px solid rgba(255, 255, 255, 0.09);
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-    .label { font-size: 13px; font-weight: 500; color: #f1f5f9; }
-    .hint { font-size: 12px; color: #8f98a8; }
+    .card { border-radius: 6px; background: #161922; border: 1px solid rgba(255, 255, 255, 0.09); }
+    .setting + .setting, .status-msg + .setting, .sub-row + .setting, .notes + .setting { border-top: 1px solid rgba(255, 255, 255, 0.07); }
+    .row, summary { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 10px 18px; }
+    .row-text { padding: 12px 18px 10px; }
+    .text { display: block; flex: 1; min-width: 0; }
+    .label { display: block; font-size: 13px; font-weight: 500; color: #f1f5f9; }
+    .hint { display: block; font-size: 12px; line-height: 1.45; color: #9aa3b2; }
+    .text .hint { margin-top: 2px; }
+    .version { color: #9aa3b2; font-weight: 400; }
+    .unit { display: flex; align-items: center; gap: 8px; color: #9aa3b2; font-size: 12.5px; white-space: nowrap; }
+    .unit input { width: 76px; }
+    .sub-row { display: flex; padding: 0 18px 14px; }
+    .note { margin-top: 16px; font-size: 12px; line-height: 1.6; color: #9aa3b2; }
+    kbd { font-family: inherit; padding: 1px 5px; border-radius: 3px; border: 1px solid rgba(255, 255, 255, 0.18); }
 
-    input[type="text"], input[type="number"], select, textarea {
+    summary { cursor: pointer; list-style: none; border-radius: 5px; }
+    summary::-webkit-details-marker { display: none; }
+    summary:hover { background: rgba(255, 255, 255, 0.03); }
+    .count { color: #9aa3b2; font-size: 12.5px; }
+    .chev { color: #9aa3b2; transition: transform var(--dur-fast) ease; }
+    details[open] > summary .chev { transform: rotate(90deg); }
+    .fold { display: flex; flex-direction: column; gap: 10px; padding: 4px 18px 16px; }
+    .flash { animation: flash 1.6s ease; }
+    @keyframes flash { 0%, 60% { background: rgba(203, 213, 225, 0.14); } 100% { background: transparent; } }
+    html.motion-off .flash { outline: 1px solid #cbd5e1; }
+
+    input[type="text"], input[type="search"], input[type="number"], select, textarea {
       height: 32px;
       padding: 0 10px;
       border-radius: 4px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.16);
       background: #101217;
       color: #f8fafc;
       font-family: inherit;
       font-size: 12.5px;
-      outline: none;
     }
-    textarea {
-      height: 84px;
-      padding: 8px 10px;
-      resize: vertical;
-      font-family: "Cascadia Mono", Consolas, monospace;
-      font-size: 12px;
+    textarea { height: 84px; padding: 8px 10px; resize: vertical; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+    :focus-visible { outline: 2px solid #cbd5e1; outline-offset: 1px; }
+    input[type="checkbox"] {
+      appearance: none;
+      position: relative;
+      flex-shrink: 0;
+      width: 38px;
+      height: 20px;
+      border-radius: 10px;
+      background: #2a2f3b;
+      border: 1px solid #6b7485;
+      cursor: pointer;
+      transition: background-color var(--dur-fast) ease;
     }
-    input:focus, select:focus, textarea:focus { border-color: #cbd5e1; }
-    input[type="checkbox"] { width: 16px; height: 16px; accent-color: #cbd5e1; cursor: pointer; }
+    input[type="checkbox"]::before {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #aab2c0;
+      transition: transform var(--dur-fast) ease;
+    }
+    input[type="checkbox"]:checked { background: #e2e8f0; border-color: #e2e8f0; }
+    input[type="checkbox"]:checked::before { background: #090a0d; transform: translateX(18px); }
 
     .btn {
       height: 32px;
@@ -153,17 +161,23 @@
       font-family: inherit;
       font-size: 12.5px;
       font-weight: 500;
+      white-space: nowrap;
+      flex-shrink: 0;
       cursor: pointer;
-      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+      transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
     }
-    .btn:active { transform: scale(0.96); }
+    .btn:disabled { opacity: 0.55; cursor: default; }
     .btn-primary { border: 0; background: #e2e8f0; color: #090a0d; }
     .btn-primary:hover { background: #f8fafc; }
-    .btn-ghost { border: 1px solid rgba(255, 255, 255, 0.14); background: transparent; color: #cbd5e1; }
+    .btn-ghost { border: 1px solid rgba(255, 255, 255, 0.18); background: transparent; color: #cbd5e1; }
     .btn-ghost:hover { background: rgba(255, 255, 255, 0.06); color: #f8fafc; }
-    .btn-sm { height: 26px; padding: 0 9px; font-size: 12px; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+    .btns { display: flex; gap: 6px; flex-wrap: wrap; }
 
-    .pill-list { display: flex; flex-direction: column; gap: 6px; }
+    .list { display: flex; flex-direction: column; gap: 6px; }
+    .setting > .list { padding: 0 18px 16px; }
+    .setting > table, .setting > .inline-form { margin: 0 18px 14px; }
+    .setting > table { width: calc(100% - 36px); }
     .pill {
       display: flex;
       align-items: center;
@@ -175,432 +189,509 @@
       border: 1px solid rgba(255, 255, 255, 0.07);
       font-size: 12.5px;
     }
+    .pill > :first-child { min-width: 0; overflow-wrap: anywhere; }
     .mono { font-family: "Cascadia Mono", Consolas, monospace; }
-    .inline-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .status-msg { font-size: 12px; color: #cbd5e1; min-height: 16px; }
-    .status-msg.status-flash { animation: statusIn var(--dur-med) var(--ease-out); }
-    @keyframes statusIn {
-      from { opacity: 0; transform: translateY(3px); }
-      to { opacity: 1; transform: none; }
-    }
+    .wrap { word-break: break-all; }
+    .grow { flex: 1; min-width: 160px; }
+    .inline-form, .step { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .form-end { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+    .form-end .status-msg { flex: 1; padding: 0; }
+    .spread { justify-content: space-between; }
+    .editor, .steps { display: flex; flex-direction: column; gap: 8px; }
+    .editor { padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, 0.07); }
+    .editor .status-msg { padding: 0; }
+    .status-msg { font-size: 12px; color: #cbd5e1; padding: 0 18px 12px; }
+    .status-msg:empty { display: none; }
+    .notes { padding: 0 18px 12px; white-space: pre-wrap; }
+    [hidden] { display: none !important; }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    th { text-align: left; color: #8f98a8; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
-    td { padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
-    .ctx-tabs { display: flex; gap: 6px; }
-    .ctx-tab { height: 28px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 4px; background: transparent; color: #8f98a8; cursor: pointer; font-size: 12px; }
-    .ctx-tab.active { background: #e2e8f0; color: #090a0d; border-color: #e2e8f0; font-weight: 600; }
+    th { text-align: left; color: #9aa3b2; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+    td { padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.05); overflow-wrap: anywhere; }
+    td:last-child { width: 80px; text-align: right; }
+    .ctx-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .ctx-tab { height: 28px; padding: 0 12px; border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 4px; background: transparent; color: #aab2c0; cursor: pointer; font: inherit; font-size: 12px; }
+    .ctx-tab[aria-pressed="true"] { background: #e2e8f0; color: #090a0d; border-color: #e2e8f0; font-weight: 600; }
+
+    #noResults { padding: 40px 0; color: #9aa3b2; }
+    #toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      max-width: 360px;
+      padding: 9px 14px;
+      border-radius: 5px;
+      background: #e2e8f0;
+      color: #090a0d;
+      font-size: 12.5px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--dur-med) ease;
+    }
+    #toast.show { opacity: 1; }
+
+    @media (max-width: 720px) {
+      .layout { display: block; }
+      nav { position: static; width: auto; height: auto; flex-flow: row wrap; border-right: 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+      h1, .nav-group { display: none; }
+      main { padding: 20px 16px 40px; }
+      .row { flex-wrap: wrap; }
+      .row > .text { flex-basis: 220px; }
+    }
   </style>
 </head>
 <body>
   <div class="layout">
-    <nav id="settingsNav">
-      <div class="nav-indicator" id="navIndicator"></div>
-      <div class="brand">Edgey Settings</div>
-      <button class="nav-item active" data-sec="privacy">Privacy &amp; Network</button>
-      <button class="nav-item" data-sec="gestures">Gestures</button>
-      <button class="nav-item" data-sec="keywords">Search Keywords</button>
-      <button class="nav-item" data-sec="hibernation">Hibernation &amp; Vault</button>
-      <button class="nav-item" data-sec="adblock">Adblock &amp; Filters</button>
-      <button class="nav-item" data-sec="sites">Sites &amp; CSS</button>
-      <button class="nav-item" data-sec="import">Backup &amp; Import</button>
-      <button class="nav-item" data-sec="agents">AI Agents</button>
-      <button class="nav-item" data-sec="automation">Automation &amp; Dev</button>
-      <button class="nav-item" data-sec="updates">Updates</button>
+    <nav id="settingsNav" aria-label="Settings">
+      <h1>Settings</h1>
+      <input type="search" id="settingsSearch" aria-label="Search settings" placeholder="Search settings" />
+      <p class="nav-group">Browsing</p>
+      <button class="nav-item" data-sec="general"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="16" cy="7" r="2" /><circle cx="8" cy="17" r="2" /><path d="M4 7h10M18 7h2M4 17h2M10 17h10" /></svg>General</button>
+      <button class="nav-item" data-sec="tabs"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 10h18M10 5v5" /></svg>Tabs and workspaces</button>
+      <button class="nav-item" data-sec="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6" /><path d="M20 20l-4.5-4.5" /></svg>Search</button>
+      <button class="nav-item" data-sec="sites"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c3.5 3.5 3.5 14.5 0 18c-3.5-3.5-3.5-14.5 0-18" /></svg>Sites</button>
+      <button class="nav-item" data-sec="downloads"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M8 11l4 4l4-4M5 20h14" /></svg>Downloads</button>
+      <p class="nav-group">Protection</p>
+      <button class="nav-item" data-sec="privacy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>Privacy and security</button>
+      <button class="nav-item" data-sec="adblock"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 5-3 8-7 10c-4-2-7-5-7-10V6z" /></svg>Ad blocking</button>
+      <button class="nav-item" data-sec="passwords"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4" /><path d="M11 12l8-8M16 7l3 3" /></svg>Passwords</button>
+      <p class="nav-group">Tools</p>
+      <button class="nav-item" data-sec="gestures"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 14h6l-1 7l8-11h-6z" /></svg>Gestures and macros</button>
+      <button class="nav-item" data-sec="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2" /><path d="M12 8V4M9.5 13v1M14.5 13v1" /></svg>AI agents</button>
+      <button class="nav-item" data-sec="import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14M4 15l3 3l3-3M17 20V6M14 9l3-3l3 3" /></svg>Import and backup</button>
     </nav>
 
     <main>
-      <!-- Privacy & Network -->
-      <section class="section active" id="sec-privacy">
-        <h2>Privacy &amp; Network</h2>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">HTTPS-Only Mode</div>
-              <div class="hint">Automatically upgrade public HTTP sites to HTTPS (skips localhost &amp; LAN).</div>
+        <section class="section" id="sec-general" aria-labelledby="title-general">
+          <h2 id="title-general">General</h2>
+          <div class="group">
+            <h3>Startup</h3>
+            <div class="card">
+            <div class="setting row" data-setting="default-browser" data-kw="windows default apps register">
+              <div class="text"><span class="label">Default browser</span><span class="hint">Open links from other apps in Edgey.</span></div>
+              <button class="btn btn-ghost btn-sm" id="defaultBrowserBtn">Set as default</button>
             </div>
-            <input type="checkbox" id="httpsOnly" />
-          </div>
-          <div class="row">
-            <div>
-              <div class="label">Strip Tracking Parameters</div>
-              <div class="hint">Remove utm_*, fbclid, gclid, si, and similar tracking tags on navigation and copied URLs.</div>
+            <div class="status-msg" id="defaultBrowserStatus" role="status"></div>
             </div>
-            <input type="checkbox" id="stripTracking" />
           </div>
-          <div class="row">
-            <div>
-              <div class="label">DNS-over-HTTPS (DoH)</div>
-              <div class="hint">Restart Edgey after changing the DoH provider.</div>
+          <div class="group">
+            <h3>Appearance</h3>
+            <div class="card">
+            <div class="setting row" data-setting="animations" data-kw="motion transitions ui">
+              <label class="text" for="motionMode"><span class="label">Animations</span><span class="hint">How much Edgey moves when things open and close.</span></label>
+              <select id="motionMode"><option value="full">Full</option><option value="reduced">Reduced</option><option value="off">Off</option></select>
             </div>
-            <select id="dohPreset">
-              <option value="system">System Default</option>
-              <option value="cloudflare">Cloudflare</option>
-              <option value="quad9">Quad9</option>
-              <option value="mullvad">Mullvad</option>
-              <option value="custom">Custom URL</option>
-            </select>
+            </div>
           </div>
-          <div class="inline-form" id="customDohWrap" style="display:none;">
-            <input type="text" id="dohCustomUrl" style="flex:1;" placeholder="https://dns.example/dns-query" />
-          </div>
-          <div class="row">
-            <span class="status-msg" id="privacyStatus"></span>
-            <button class="btn btn-primary" id="savePrivacyBtn">Save Privacy Settings</button>
-          </div>
-        </div>
+          <div class="group">
+            <h3>About Edgey</h3>
+            <div class="card">
+            <div class="setting row" data-setting="updates" data-kw="version release notes about">
+              <div class="text"><span class="label">Updates <span class="version" id="aboutVersion"></span></span><span class="hint" id="updateStatusText"></span></div>
+              <span class="btns"><button class="btn btn-ghost btn-sm" id="checkUpdatesBtn">Check now</button><button class="btn btn-primary btn-sm" id="applyUpdateBtn" hidden>Update and restart</button></span>
+            </div>
+            <div class="notes hint" id="updateNotes" hidden></div>
+            <div class="setting row" data-setting="source" data-kw="github repository website">
+              <div class="text"><span class="label">Source code</span><span class="hint" id="updateRepoHint"></span></div>
 
-        <div class="card">
-          <div class="label">HTTPS-Only Exceptions</div>
-          <div class="pill-list" id="httpsExceptionsList"></div>
-        </div>
+            </div>
+            </div>
+          </div>
+        </section>
 
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">UI &amp; Motion</div>
-              <div class="hint">Controls transition animations across the interface.</div>
+        <section class="section" id="sec-tabs" aria-labelledby="title-tabs">
+          <h2 id="title-tabs">Tabs and workspaces</h2>
+          <div class="group">
+            <h3>Unused tabs</h3>
+            <div class="card">
+            <div class="setting row" data-setting="sleep" data-kw="suspend soft hibernation inactive battery">
+              <label class="text" for="softMin"><span class="label">Put to sleep after</span><span class="hint">The page stays in memory but stops running. 0 turns this off.</span></label>
+              <span class="unit"><input type="number" id="softMin" min="0" max="1440" step="1" /> minutes</span>
             </div>
-            <select id="motionMode">
-              <option value="full">Full</option>
-              <option value="reduced">Reduced</option>
-              <option value="off">Off</option>
-            </select>
+            <div class="setting row" data-setting="unload" data-kw="discard deep hibernation inactive ram memory">
+              <label class="text" for="deepMin"><span class="label">Unload after</span><span class="hint">Frees the memory. The page reloads when you open the tab again. 0 turns this off.</span></label>
+              <span class="unit"><input type="number" id="deepMin" min="0" max="1440" step="1" /> minutes</span>
+            </div>
+            </div>
           </div>
-        </div>
-      </section>
+          <div class="group">
+            <h3>Workspaces</h3>
+            <div class="card">
+            <div class="setting" data-setting="separate-logins" data-kw="isolated container profile cookies accounts">
+              <div class="row-text"><div class="text"><span class="label">Separate logins</span><span class="hint">A separate workspace has its own logins, cookies and storage.</span></div></div>
+              <div class="list" id="workspacesIsoList"></div>
+            </div>
+            </div>
+          </div>
+        </section>
 
-      <!-- Mouse Gestures -->
-      <section class="section" id="sec-gestures">
-        <h2>Gestures</h2>
-        <p class="sub">Right-click drag gestures. Changes apply immediately.</p>
-        <div class="card">
-          <div class="row" style="margin-bottom:10px;">
-            <div>
-              <div class="label">Enable Mouse Gestures</div>
-              <div class="hint">Disable right-click drag gestures across pages and Speed Dial without losing your mappings.</div>
-            </div>
-            <label class="switch"><input type="checkbox" id="gesturesEnabled" checked /><span class="slider"></span></label>
-          </div>
-          <div id="gesturesControls">
-          <div class="row">
-            <div class="ctx-tabs" id="ctxTabs">
-              <button class="ctx-tab active" data-ctx="page">Page</button>
-              <button class="ctx-tab" data-ctx="link">Link</button>
-              <button class="ctx-tab" data-ctx="text">Selected Text</button>
-              <button class="ctx-tab" data-ctx="image">Image</button>
-            </div>
-            <button class="btn btn-ghost btn-sm" id="resetGesturesBtn">Reset to Defaults</button>
-          </div>
-
-          <table>
-            <thead><tr><th>Stroke</th><th>Action</th><th style="width:70px;"></th></tr></thead>
-            <tbody id="gesturesBody"></tbody>
-          </table>
-
-          <div class="inline-form">
-            <input type="text" id="newStroke" placeholder="Stroke (e.g. UD or Shift+D)" style="width:170px;" />
-            <select id="newAction" style="flex:1;"></select>
-            <button class="btn btn-primary btn-sm" id="addGestureBtn">Add / Update</button>
-          </div>
-          </div>
-          <div class="status-msg" id="gesturesStatus"></div>
-        </div>
-      </section>
-
-      <!-- Search Keywords -->
-      <section class="section" id="sec-keywords">
-        <h2>Search Keywords</h2>
-        <p class="sub">Type a keyword followed by a space in the address bar.</p>
-        <div class="card">
-          <table>
-            <thead><tr><th>Keyword</th><th>Name</th><th>URL Template</th><th style="width:70px;"></th></tr></thead>
-            <tbody id="keywordsBody"></tbody>
-          </table>
-          <div class="inline-form">
-            <input type="text" id="kwKey" placeholder="Key (e.g. cr)" style="width:90px;" />
-            <input type="text" id="kwName" placeholder="Name (e.g. crates.io)" style="width:140px;" />
-            <input type="text" id="kwTpl" placeholder="https://crates.io/search?q={query}" style="flex:1;" />
-            <button class="btn btn-primary btn-sm" id="addKwBtn">Save</button>
-          </div>
-          <div class="status-msg" id="kwStatus"></div>
-        </div>
-      </section>
-
-      <!-- Hibernation & Vault -->
-      <section class="section" id="sec-hibernation">
-        <h2>Hibernation &amp; Vault</h2>
-        <p class="sub">Tab sleep timers and password vault locking.</p>
-        <div class="card">
-          <div class="row">
-            <div><div class="label">Stage 1 Soft Sleep (minutes)</div><div class="hint">Suspend inactive tabs (0 disables).</div></div>
-            <input type="number" id="softMin" min="0" max="1440" style="width:90px;" />
-          </div>
-          <div class="row">
-            <div><div class="label">Stage 2 Deep Discard (minutes)</div><div class="hint">Unload inactive tabs to free memory (0 disables).</div></div>
-            <input type="number" id="deepMin" min="0" max="1440" style="width:90px;" />
-          </div>
-          <div class="row">
-            <div><div class="label">Require Windows Hello for Passwords page</div><div class="hint">Protects edgey://passwords with Windows Hello PIN/biometrics. Autofill and saving logins use Windows account protection silently.</div></div>
-            <input type="checkbox" id="requireHello" />
-          </div>
-          <div class="row">
-            <div><div class="label">Vault Auto-Lock (minutes)</div><div class="hint">Clear unlocked key from memory when idle (0 disables).</div></div>
-            <input type="number" id="autoLockMin" min="0" max="1440" style="width:90px;" />
-          </div>
-          <div class="row">
-            <span class="status-msg" id="hibStatus"></span>
-            <button class="btn btn-primary" id="saveHibBtn">Save Settings</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Adblock & Filter Lists -->
-      <section class="section" id="sec-adblock">
-        <h2>Adblock &amp; Filter Lists</h2>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Filter Lists</div>
-              <div class="hint" id="cacheStatus">Checking cache status…</div>
-            </div>
-            <button class="btn btn-primary" id="updateFiltersBtn">Download / Update EasyList, EasyPrivacy &amp; uBlock Lists</button>
-          </div>
-          <div class="pill-list" id="filterFilesList"></div>
-          <div class="row" style="margin-top:12px;">
-            <div>
-              <div class="label">Block Cookie Banners &amp; Annoyances</div>
-              <div class="hint">Downloads &amp; enables Fanboy's Cookie Monster and uBlock Cookie Notices lists to auto-dismiss GDPR consent popups.</div>
-            </div>
-            <label class="switch"><input type="checkbox" id="blockCookieBanners" /><span class="slider"></span></label>
-          </div>
-          <div class="status-msg" id="adblockStatus"></div>
-        </div>
-        <div class="card">
-          <div class="label">Paused Hosts</div>
-          <div class="pill-list" id="pausedHostsList"></div>
-        </div>
-        <div class="card">
-          <div class="label">Allowed Domains (Exceptions)</div>
-          <div class="hint">Specific third-party domains allowed via the Shield dropdown.</div>
-          <div class="pill-list" id="allowedDomainsList"></div>
-        </div>
-        <div class="card">
-          <div class="label">Element Zapper Rules</div>
-          <div class="hint">Custom CSS hide rules created via Element Zapper (Ctrl+K or right-click Shield).</div>
-          <div class="pill-list" id="zapperRulesList"></div>
-        </div>
-      </section>
-
-      <!-- Sites & Custom CSS -->
-      <section class="section" id="sec-sites">
-        <h2>Sites &amp; Custom CSS</h2>
-        <p class="sub">Per-site zoom, dark mode, JavaScript, and custom CSS.</p>
-        <div class="card">
-          <div class="label">Add / Edit Site User-CSS</div>
-          <div class="inline-form">
-            <input type="text" id="siteCssHost" placeholder="example.com" style="flex:1;" />
-          </div>
-          <textarea id="siteCssBody" placeholder="/* Custom CSS injected on this host */&#10;body { max-width: 960px !important; margin: 0 auto !important; }"></textarea>
-          <div class="row">
-            <span class="status-msg" id="siteCssStatus"></span>
-            <button class="btn btn-primary" id="saveSiteCssBtn">Save Site CSS</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="label">Saved Site Preferences</div>
-          <div class="pill-list" id="sitePrefsList"></div>
-        </div>
-      </section>
-
-      <!-- Backup & Import -->
-      <section class="section" id="sec-import">
-        <h2>Backup &amp; Import</h2>
-        <p class="sub">Export or restore your browser setup, or import bookmarks and passwords from other browsers.</p>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Full Setup Backup</div>
-              <div class="hint">Exports settings, gestures, macros, bookmarks, Speed Dial, keywords, workspaces, site prefs, zapper rules, and recorded flows as JSON to Downloads (passwords excluded).</div>
-            </div>
-            <div style="display:flex;gap:8px;flex-shrink:0;">
-              <button class="btn btn-primary btn-sm" id="exportBackupBtn">Export Setup</button>
-              <button class="btn btn-ghost btn-sm" id="importBackupBtn">Import Setup</button>
-              <input type="file" id="backupFileInput" accept=".json,application/json" style="display:none;" />
-            </div>
-          </div>
-          <div class="status-msg" id="backupStatus"></div>
-        </div>
-        <div class="card">
-          <div class="label">Import Bookmarks</div>
-          <div class="hint">Auto-detected installed browsers on this PC:</div>
-          <div class="pill-list" id="browsersList"></div>
-          <div class="status-msg" id="importBmStatus"></div>
-        </div>
-        <div class="card">
-          <div class="label">Import Passwords from CSV</div>
-          <div class="hint">Export passwords from Opera, Chrome, or Edge as CSV and paste below.</div>
-          <textarea id="csvInput" placeholder="name,url,username,password&#10;GitHub,https://github.com,you,secret"></textarea>
-          <div class="row">
-            <span class="status-msg" id="importPwStatus"></span>
-            <button class="btn btn-primary" id="importCsvBtn">Import Passwords to Vault</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Windows Default Browser</div>
-              <div class="hint">Opens Windows Default Apps so you can set Edgey as your default browser.</div>
-            </div>
-            <button class="btn btn-primary" id="defaultBrowserBtn">Register &amp; Open Default Apps</button>
-          </div>
-          <div class="status-msg" id="defaultBrowserStatus"></div>
-        </div>
-      </section>
-
-      <!-- AI Agents -->
-      <section class="section" id="sec-agents">
-        <h2>AI Agents</h2>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Claude Code MCP Setup</div>
-              <div class="hint" id="agentConnStatus">No agent connected.</div>
-            </div>
-            <button class="btn btn-primary btn-sm" id="copyMcpCmdBtn">Copy Command</button>
-          </div>
-          <div class="pill"><span class="mono" id="agentMcpCmd" style="word-break:break-all;"></span></div>
-          <div class="status-msg" id="agentCopyStatus"></div>
-        </div>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Enable MCP Server</div>
-              <div class="hint">Allows Claude Code and stdio MCP clients to connect.</div>
-            </div>
-            <input type="checkbox" id="agentEnabled" />
-          </div>
-          <div class="row">
-            <div>
-              <div class="label">Permission Mode</div>
-              <div class="hint">Standard allows interaction only on agent-opened or shared tabs.</div>
-            </div>
-            <select id="agentMode">
-              <option value="standard">Standard (Tab-Scoped)</option>
-              <option value="read_only">Read-Only</option>
-            </select>
-          </div>
-          <div class="row">
-            <div>
-              <div class="label">Allow eval_js</div>
-              <div class="hint">Permit JavaScript evaluation in agent-scoped tabs.</div>
-            </div>
-            <input type="checkbox" id="agentAllowEval" />
-          </div>
-          <div class="row">
-            <div>
-              <div class="label">Allow file:// URLs</div>
-              <div class="hint">Allow agents to open local HTML files.</div>
-            </div>
-            <input type="checkbox" id="agentAllowFileUrls" />
-          </div>
-          <div class="row">
-            <span class="status-msg" id="agentStatus"></span>
-            <button class="btn btn-primary" id="saveAgentBtn">Save Agent Settings</button>
-          </div>
-        </div>
-        <div class="card">
-          <div class="row">
-            <div class="label">Agent-Scoped Tabs</div>
-            <button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Revoke All</button>
-          </div>
-          <div class="pill-list" id="agentTabsList"></div>
-        </div>
-      </section>
-
-      <!-- Automation & Dev -->
-      <section class="section" id="sec-automation">
-        <h2>Automation &amp; Dev</h2>
-        <p class="sub">One-click macros, recorded flows (Human ↔ Claude), isolated workspace containers, and developer tools.</p>
-
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">One-Click Browser Macros</div>
-              <div class="hint">Run from Ctrl+K, here, or bind an optional page mouse gesture.</div>
-            </div>
-            <button class="btn btn-ghost btn-sm" id="openMacrosTomlBtn">Open macros.toml</button>
-          </div>
-          <div class="pill-list" id="macrosList"></div>
-          <div style="border-top:1px solid rgba(255,255,255,0.06); padding-top:12px; margin-top:12px; display:flex; flex-direction:column; gap:8px;">
-            <div class="label" id="macroEditorTitle">New Macro</div>
-            <input type="hidden" id="macroEditId" value="" />
-            <div class="inline-form" style="margin-top:0;">
-              <input type="text" id="macroName" placeholder="Macro name (e.g. Morning Dev)" style="flex:1;" />
-              <input type="text" id="macroGesture" placeholder="Gesture (optional, e.g. Shift+RD)" style="width:200px;" />
-            </div>
-            <input type="text" id="macroDesc" placeholder="Description (optional)" />
-            <div id="macroStepsContainer" style="display:flex; flex-direction:column; gap:6px;"></div>
-            <div class="row" style="padding:0; border:none;">
-              <button class="btn btn-ghost btn-sm" id="addMacroStepBtn">+ Add Step</button>
-              <div style="display:flex; gap:8px;">
-                <button class="btn btn-ghost btn-sm" id="clearMacroEditorBtn">Clear</button>
-                <button class="btn btn-primary btn-sm" id="saveMacroBtn">Save Macro</button>
+        <section class="section" id="sec-search" aria-labelledby="title-search">
+          <h2 id="title-search">Search</h2>
+          <div class="group">
+            <h3>Address bar</h3>
+            <div class="card">
+            <div class="setting" data-setting="keywords" data-kw="shortcuts engines omnibox url template">
+              <div class="row-text"><div class="text"><span class="label">Search keywords</span><span class="hint">Type a keyword and a space in the address bar to search that site.</span></div></div>
+              <table>
+                <thead><tr><th>Keyword</th><th>Name</th><th>Address</th><th><span class="sr">Remove</span></th></tr></thead>
+                <tbody id="keywordsBody"></tbody>
+              </table>
+              <div class="inline-form">
+                <input type="text" id="kwKey" aria-label="Keyword" placeholder="Keyword, e.g. cr" style="width:130px;" />
+                <input type="text" id="kwName" aria-label="Name" placeholder="Name, e.g. crates.io" style="width:160px;" />
+                <input type="text" id="kwTpl" aria-label="Address with {query}" placeholder="https://crates.io/search?q={query}" class="grow" />
+                <button class="btn btn-primary btn-sm" id="addKwBtn">Save keyword</button>
               </div>
             </div>
-            <div class="status-msg" id="macroStatus"></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Recorded Flows (Human ↔ Claude)</div>
-              <div class="hint">Record clicks, fills, and selects once, then replay locally or copy as a Claude Code prompt.</div>
-            </div>
-            <button class="btn btn-primary btn-sm" id="startRecordingBtn">Record on Active Tab</button>
-          </div>
-          <div class="pill-list" id="recordedFlowsList"></div>
-        </div>
-
-        <div class="card">
-          <div class="label">Workspace Cookie Containers</div>
-          <div class="hint">Enable isolation to give a workspace its own separate logins, cookies, and storage.</div>
-          <div class="pill-list" id="workspacesIsoList"></div>
-        </div>
-
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Auto-Format Raw JSON, CSV &amp; Markdown</div>
-              <div class="hint">Renders virtualized JSON/JSONL trees, sortable/filterable CSV/TSV tables, and styled Markdown with TOC &amp; Raw toggle.</div>
-            </div>
-            <input type="checkbox" id="autoFormatJsonMd" />
-          </div>
-          <div class="hint" style="margin-top:8px;">Use <span class="mono">Ctrl+K</span> for Viewport presets (iPhone / Pixel / iPad / 1080p / 1440p), Network throttling (Fast 3G / Slow 3G / Offline), and Disable Cache. On <span class="mono">localhost</span> tabs, the Dev pill appears in the address bar.</div>
-        </div>
-      </section>
-
-      <!-- Updates -->
-      <section class="section" id="sec-updates">
-        <h2>Updates</h2>
-        <div class="card">
-          <div class="row">
-            <div>
-              <div class="label">Edgey <span class="mono" id="aboutVersion">v1.0.0</span></div>
-              <div class="hint" id="updateRepoHint">https://github.com/robbss/edgey-browser</div>
-            </div>
-            <div style="display:flex; gap:8px;">
-              <button class="btn btn-ghost" id="checkUpdatesBtn">Check for Updates</button>
-              <button class="btn btn-primary" id="applyUpdateBtn" style="display:none;">Update &amp; Restart</button>
+            <div class="status-msg" id="kwStatus" role="status"></div>
             </div>
           </div>
-          <div class="status-msg" id="updateStatusText"></div>
-          <div class="hint" id="updateNotes" style="display:none; white-space:pre-wrap; margin-top:6px;"></div>
-        </div>
-      </section>
+        </section>
+
+        <section class="section" id="sec-sites" aria-labelledby="title-sites">
+          <h2 id="title-sites">Sites</h2>
+          <div class="group">
+            <h3>For individual sites</h3>
+            <div class="card">
+            <details class="setting" data-setting="saved" data-kw="auto-dark javascript zoom per-site">
+              <summary><div class="text"><span class="label">Saved site settings</span><span class="hint">Zoom, dark mode, JavaScript and custom CSS you set for a site.</span></div><span class="count" id="sitePrefsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="sitePrefsList"></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="css" data-kw="user stylesheet style">
+              <summary><div class="text"><span class="label">Custom CSS</span><span class="hint">Change how a site looks.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <input type="text" id="siteCssHost" aria-label="Site" placeholder="example.com" />
+                <textarea id="siteCssBody" aria-label="CSS" placeholder="body { max-width: 960px !important; margin: 0 auto !important; }"></textarea>
+                <div class="form-end"><span class="status-msg" id="siteCssStatus" role="status"></span><button class="btn btn-primary btn-sm" id="saveSiteCssBtn">Save CSS</button></div>
+              </div>
+            </details>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Viewing files</h3>
+            <div class="card">
+            <div class="setting row" data-setting="format-files" data-kw="jsonl tsv viewer developer raw">
+              <label class="text" for="autoFormatJsonMd"><span class="label">Format JSON, CSV and Markdown</span><span class="hint">Shows raw files as trees, sortable tables and styled text.</span></label>
+              <input type="checkbox" role="switch" id="autoFormatJsonMd" />
+            </div>
+            </div>
+          </div>
+          <p class="note">For screen size presets, slower networks and turning off the cache, press <kbd>Ctrl+K</kbd>. Pages on localhost also show a Dev button in the address bar.</p>
+        </section>
+
+        <section class="section" id="sec-downloads" aria-labelledby="title-downloads">
+          <h2 id="title-downloads">Downloads</h2>
+          <div class="group">
+            <h3>Files</h3>
+            <div class="card">
+            <div class="setting row" data-setting="folder" data-kw="folder directory path">
+              <div class="text"><span class="label">Save location</span><span class="hint" id="downloadDirText"></span></div>
+              <span class="btns"><button class="btn btn-ghost btn-sm" id="downloadDirReset" hidden>Use default</button><button class="btn btn-ghost btn-sm" id="downloadDirPick">Change</button></span>
+            </div>
+            <div class="setting row" data-setting="ask" data-kw="prompt save as location">
+              <label class="text" for="downloadAsk"><span class="label">Ask where to save each file</span><span class="hint">Opens a Save as window before each download. Torrents always use their own save location.</span></label>
+              <input type="checkbox" role="switch" id="downloadAsk" />
+            </div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Torrents</h3>
+            <div class="card">
+            <div class="setting row" data-setting="torrent-folder" data-kw="magnet folder directory path">
+              <div class="text"><span class="label">Torrent save location</span><span class="hint" id="torrentDirText"></span></div>
+              <span class="btns"><button class="btn btn-ghost btn-sm" id="torrentDirReset" hidden>Use default</button><button class="btn btn-ghost btn-sm" id="torrentDirPick">Change</button></span>
+            </div>
+            <div class="setting row" data-setting="torrent-sharing" data-kw="magnet seeding seed upload ratio">
+              <label class="text" for="torrentSeeding"><span class="label">When a torrent finishes</span><span class="hint">Sharing lets other people download it from you.</span></label>
+              <select id="torrentSeeding"><option value="stop">Stop sharing</option><option value="ratio">Share back what I downloaded</option><option value="always">Share until I pause it</option></select>
+            </div>
+            <div class="setting row" data-setting="torrent-download-limit" data-kw="magnet bandwidth throttle">
+              <label class="text" for="torrentDown"><span class="label">Download speed limit</span><span class="hint">For all torrents together. 0 means no limit, and 1,000 is about 1 MB per second.</span></label>
+              <span class="unit"><input type="number" id="torrentDown" min="0" max="1000000" step="1" /> KB/s</span>
+            </div>
+            <div class="setting row" data-setting="torrent-upload-limit" data-kw="magnet bandwidth throttle seeding">
+              <label class="text" for="torrentUp"><span class="label">Upload speed limit</span><span class="hint">Also applies while a torrent is downloading. 0 means no limit.</span></label>
+              <span class="unit"><input type="number" id="torrentUp" min="0" max="1000000" step="1" /> KB/s</span>
+            </div>
+            <div class="setting row" data-setting="torrent-connections" data-kw="magnet peers">
+              <label class="text" for="torrentPeers"><span class="label">Connections per torrent</span><span class="hint">More can be faster but loads your network. Applies to torrents you add from now on.</span></label>
+              <span class="unit"><input type="number" id="torrentPeers" min="1" max="1000" step="1" /></span>
+            </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-privacy" aria-labelledby="title-privacy">
+          <h2 id="title-privacy">Privacy and security</h2>
+          <div class="group">
+            <h3>Connections</h3>
+            <div class="card">
+            <div class="setting row" data-setting="https" data-kw="https-only http ssl secure encryption">
+              <label class="text" for="httpsOnly"><span class="label">Always use HTTPS</span><span class="hint">Switches sites to a secure connection. Skips localhost and your own network.</span></label>
+              <input type="checkbox" role="switch" id="httpsOnly" />
+            </div>
+            <details class="setting" data-setting="https-exceptions" data-kw="http exceptions insecure">
+              <summary><div class="text"><span class="label">Sites allowed without HTTPS</span><span class="hint">Sites you chose to open over an insecure connection.</span></div><span class="count" id="httpsExceptionsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="httpsExceptionsList"></div>
+              </div>
+            </details>
+            <div class="setting row" data-setting="dns" data-kw="doh dns-over-https provider cloudflare quad9 mullvad">
+              <label class="text" for="dohPreset"><span class="label">Secure DNS</span><span class="hint">Hides the sites you look up from your network. Restart Edgey after changing it.</span></label>
+              <select id="dohPreset"><option value="system">System default</option><option value="cloudflare">Cloudflare</option><option value="quad9">Quad9</option><option value="mullvad">Mullvad</option><option value="custom">Custom</option></select>
+            </div>
+            <div class="sub-row" id="customDohWrap" hidden><input type="text" id="dohCustomUrl" aria-label="Secure DNS address" placeholder="https://dns.example/dns-query" class="grow" /></div>
+            <div class="status-msg" id="dohStatus" role="status"></div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Tracking</h3>
+            <div class="card">
+            <div class="setting row" data-setting="tracking" data-kw="strip parameters utm fbclid">
+              <label class="text" for="stripTracking"><span class="label">Remove tracking from links</span><span class="hint">Removes utm, fbclid, gclid and similar tags when you open or copy a link.</span></label>
+              <input type="checkbox" role="switch" id="stripTracking" />
+            </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-adblock" aria-labelledby="title-adblock">
+          <h2 id="title-adblock">Ad blocking</h2>
+          <div class="group">
+            <h3>Blocking</h3>
+            <div class="card">
+            <div class="setting row" data-setting="cookie-banners" data-kw="gdpr consent annoyances popups">
+              <label class="text" for="blockCookieBanners"><span class="label">Block cookie banners</span><span class="hint">Hides or dismisses cookie questions.</span></label>
+              <input type="checkbox" role="switch" id="blockCookieBanners" />
+            </div>
+            <details class="setting" data-setting="filters" data-kw="easylist easyprivacy ublock adblock rules">
+              <summary><div class="text"><span class="label">Filter lists</span><span class="hint">Updated automatically once a day.</span></div><span class="count" id="filterFilesCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="filterFilesList"></div>
+                <div class="form-end"><button class="btn btn-ghost btn-sm" id="updateFiltersBtn">Update now</button></div>
+              </div>
+            </details>
+            <div class="status-msg" id="adblockStatus" role="status"></div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Exceptions</h3>
+            <div class="card">
+            <details class="setting" data-setting="paused-sites" data-kw="allowlist whitelist disable shield">
+              <summary><div class="text"><span class="label">Sites with blocking paused</span><span class="hint">Paused from the shield in the address bar.</span></div><span class="count" id="pausedHostsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="pausedHostsList"></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="allowed-domains" data-kw="allowlist whitelist third-party">
+              <summary><div class="text"><span class="label">Allowed domains</span><span class="hint">Ad or tracker domains you allowed from the shield menu.</span></div><span class="count" id="allowedDomainsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="allowedDomainsList"></div>
+              </div>
+            </details>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Your own rules</h3>
+            <div class="card">
+            <details class="setting" data-setting="hidden-elements" data-kw="zapper custom rules">
+              <summary><div class="text"><span class="label">Hidden elements</span><span class="hint">Parts of pages you hid with the element zapper. Press Ctrl+K to start it.</span></div><span class="count" id="zapperRulesCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="zapperRulesList"></div>
+              </div>
+            </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-passwords" aria-labelledby="title-passwords">
+          <h2 id="title-passwords">Passwords</h2>
+          <div class="group">
+            <h3>Security</h3>
+            <div class="card">
+            <div class="setting row" data-setting="windows-hello" data-kw="pin fingerprint face biometrics vault">
+              <label class="text" for="requireHello"><span class="label">Ask for Windows Hello</span><span class="hint">When you open the Passwords page. Filling in and saving logins on sites works without asking.</span></label>
+              <input type="checkbox" role="switch" id="requireHello" />
+            </div>
+            <div class="setting row" data-setting="auto-lock" data-kw="vault auto-lock timeout">
+              <label class="text" for="autoLockMin"><span class="label">Lock automatically after</span><span class="hint">Counts from when you last used your passwords. 0 turns this off.</span></label>
+              <span class="unit"><input type="number" id="autoLockMin" min="0" max="1440" step="1" /> minutes</span>
+            </div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Your logins</h3>
+            <div class="card">
+            <div class="setting row" data-setting="open" data-kw="vault manager">
+              <div class="text"><span class="label">Saved passwords</span><span class="hint">View, edit and delete your logins.</span></div>
+              <button class="btn btn-ghost btn-sm" id="openPasswordsBtn">Open</button>
+            </div>
+            <details class="setting" data-setting="csv" data-kw="chrome edge opera">
+              <summary><div class="text"><span class="label">Import from a CSV file</span><span class="hint">Export your passwords from Chrome, Edge or Opera as CSV, then paste the contents here.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <textarea id="csvInput" aria-label="CSV contents" placeholder="name,url,username,password&#10;GitHub,https://github.com,you,secret"></textarea>
+                <div class="form-end"><span class="status-msg" id="importPwStatus" role="status"></span><button class="btn btn-primary btn-sm" id="importCsvBtn">Import passwords</button></div>
+              </div>
+            </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-gestures" aria-labelledby="title-gestures">
+          <h2 id="title-gestures">Gestures and macros</h2>
+          <div class="group">
+            <h3>Mouse gestures</h3>
+            <div class="card">
+            <div class="setting row" data-setting="enabled" data-kw="right-click drag">
+              <label class="text" for="gesturesEnabled"><span class="label">Use mouse gestures</span><span class="hint">Hold the right mouse button and drag. Your gestures are kept while this is off.</span></label>
+              <input type="checkbox" role="switch" id="gesturesEnabled" />
+            </div>
+            <details class="setting" data-setting="mappings" data-kw="strokes bindings right-click">
+              <summary><div class="text"><span class="label">Edit gestures</span><span class="hint">Choose what each movement does on pages, links, selected text and images.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="form-end spread">
+                  <div class="ctx-tabs" id="ctxTabs" role="group" aria-label="Where the gesture starts">
+                    <button class="ctx-tab" data-ctx="page" aria-pressed="true">Page</button>
+                    <button class="ctx-tab" data-ctx="link" aria-pressed="false">Link</button>
+                    <button class="ctx-tab" data-ctx="text" aria-pressed="false">Selected text</button>
+                    <button class="ctx-tab" data-ctx="image" aria-pressed="false">Image</button>
+                  </div>
+                  <button class="btn btn-ghost btn-sm" id="resetGesturesBtn">Reset to defaults</button>
+                </div>
+                <table>
+                  <thead><tr><th>Movement</th><th>Action</th><th><span class="sr">Remove</span></th></tr></thead>
+                  <tbody id="gesturesBody"></tbody>
+                </table>
+                <div class="inline-form">
+                  <input type="text" id="newStroke" aria-label="Movement" placeholder="e.g. UD or Shift+D" style="width:170px;" />
+                  <select id="newAction" aria-label="Action" class="grow"></select>
+                  <button class="btn btn-primary btn-sm" id="addGestureBtn">Save gesture</button>
+                </div>
+                <p class="hint">U, D, L and R mean up, down, left and right.</p>
+              </div>
+            </details>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Automation</h3>
+            <div class="card">
+            <details class="setting" data-setting="macros" data-kw="one-click steps automation">
+              <summary><div class="text"><span class="label">Macros</span><span class="hint">Several steps in one go. Run them here, from Ctrl+K or with a gesture.</span></div><span class="count" id="macrosCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="macrosList"></div>
+                <div class="editor">
+                  <h4 id="macroEditorTitle">New macro</h4>
+                  <input type="hidden" id="macroEditId" value="" />
+                  <div class="inline-form">
+                    <input type="text" id="macroName" aria-label="Macro name" placeholder="Name, e.g. Morning setup" class="grow" />
+                    <input type="text" id="macroGesture" aria-label="Gesture" placeholder="Gesture (optional), e.g. Shift+RD" style="width:230px;" />
+                  </div>
+                  <input type="text" id="macroDesc" aria-label="Description" placeholder="Description (optional)" />
+                  <div class="steps" id="macroStepsContainer"></div>
+                  <div class="form-end spread">
+                    <button class="btn btn-ghost btn-sm" id="addMacroStepBtn">Add step</button>
+                    <span class="btns"><button class="btn btn-ghost btn-sm" id="clearMacroEditorBtn">Clear</button><button class="btn btn-primary btn-sm" id="saveMacroBtn">Save macro</button></span>
+                  </div>
+                  <div class="status-msg" id="macroStatus" role="status"></div>
+                </div>
+                <div class="form-end"><button class="btn btn-ghost btn-sm" id="openMacrosTomlBtn">Open macros.toml</button></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="flows" data-kw="recorder replay automation">
+              <summary><div class="text"><span class="label">Recorded flows</span><span class="hint">Record clicks and typing once, then replay them or copy them for Claude.</span></div><span class="count" id="recordedFlowsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="recordedFlowsList"></div>
+                <div class="form-end"><button class="btn btn-primary btn-sm" id="startRecordingBtn">Record on the active tab</button></div>
+              </div>
+            </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-agents" aria-labelledby="title-agents">
+          <h2 id="title-agents">AI agents</h2>
+          <div class="group">
+            <h3>Access</h3>
+            <div class="card">
+            <div class="setting row" data-setting="enabled" data-kw="mcp server claude">
+              <label class="text" for="agentEnabled"><span class="label">Allow agents to connect</span><span class="hint">Lets Claude Code and other MCP clients use Edgey.</span></label>
+              <input type="checkbox" role="switch" id="agentEnabled" />
+            </div>
+            <div class="setting row" data-setting="permissions" data-kw="permission mode mcp">
+              <label class="text" for="agentMode"><span class="label">What agents can do</span><span class="hint">Standard only works in tabs the agent opened or you shared.</span></label>
+              <select id="agentMode"><option value="standard">Standard</option><option value="read_only">Read only</option></select>
+            </div>
+            <div class="setting row" data-setting="javascript" data-kw="eval_js mcp">
+              <label class="text" for="agentAllowEval"><span class="label">Run JavaScript</span><span class="hint">In tabs the agent can use.</span></label>
+              <input type="checkbox" role="switch" id="agentAllowEval" />
+            </div>
+            <div class="setting row" data-setting="files" data-kw="file:// urls mcp">
+              <label class="text" for="agentAllowFileUrls"><span class="label">Open local files</span><span class="hint">Lets agents open HTML files on this PC.</span></label>
+              <input type="checkbox" role="switch" id="agentAllowFileUrls" />
+            </div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Connections</h3>
+            <div class="card">
+            <details class="setting" data-setting="connect" data-kw="mcp setup command">
+              <summary><div class="text"><span class="label">Connect Claude Code</span><span class="hint" id="agentConnStatus"></span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <p class="hint">Run this command in a terminal once.</p>
+                <div class="pill"><span class="mono wrap" id="agentMcpCmd"></span><button class="btn btn-ghost btn-sm" id="copyMcpCmdBtn">Copy</button></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="tabs" data-kw="shared revoke">
+              <summary><div class="text"><span class="label">Tabs agents can use</span><span class="hint">Tabs an agent opened or you shared.</span></div><span class="count" id="agentTabsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="agentTabsList"></div>
+                <div class="form-end"><button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Stop sharing all</button></div>
+              </div>
+            </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="sec-import" aria-labelledby="title-import">
+          <h2 id="title-import">Import and backup</h2>
+          <div class="group">
+            <h3>From another browser</h3>
+            <div class="card">
+            <div class="setting" data-setting="bookmarks" data-kw="chrome edge opera favorites">
+              <div class="row-text"><div class="text"><span class="label">Bookmarks</span><span class="hint">Copies bookmarks from browsers on this PC.</span></div></div>
+              <div class="list" id="browsersList"></div>
+            </div>
+            <div class="status-msg" id="importBmStatus" role="status"></div>
+            <div class="setting row" data-setting="passwords" data-kw="csv">
+              <div class="text"><span class="label">Passwords</span><span class="hint">Imported from a CSV file, under Passwords.</span></div>
+              <button class="btn btn-ghost btn-sm" id="goImportPasswordsBtn">Go to Passwords</button>
+            </div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Backup</h3>
+            <div class="card">
+            <div class="setting row" data-setting="export" data-kw="json save">
+              <div class="text"><span class="label">Export your setup</span><span class="hint">Saves settings, gestures, macros, bookmarks, Speed Dial and more to your save location for downloads. Passwords are not included.</span></div>
+              <button class="btn btn-ghost btn-sm" id="exportBackupBtn">Export</button>
+            </div>
+            <div class="setting row" data-setting="restore" data-kw="json import">
+              <div class="text"><span class="label">Restore a setup</span><span class="hint">Loads a file you exported earlier.</span></div>
+              <button class="btn btn-ghost btn-sm" id="importBackupBtn">Choose file</button><input type="file" id="backupFileInput" accept=".json,application/json" hidden />
+            </div>
+            <div class="status-msg" id="backupStatus" role="status"></div>
+            </div>
+          </div>
+        </section>
+
+      <p id="noResults" role="status" hidden>No settings found. Try another word.</p>
     </main>
   </div>
+  <div id="toast" role="status"></div>
 
   <script>
     (() => {
@@ -631,614 +722,560 @@
 
       let data = null;
       let activeCtx = "page";
+      // "Custom" is chosen but has no address yet, so there is nothing to save.
+      let dnsPending = false;
 
-      const actionSel = document.getElementById("newAction");
-      ACTIONS.forEach(([val, lbl]) => {
-        const opt = document.createElement("option");
-        opt.value = val; opt.textContent = lbl;
-        actionSel.appendChild(opt);
-      });
-
-      function esc(s) {
-        return String(s ?? "").replace(/[&<>"']/g, c => ({
-          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-        }[c]));
-      }
+      const $ = (id) => document.getElementById(id);
 
       function send(msg) {
         try {
-          if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage("__EDGEY_TOKEN__" + JSON.stringify(msg));
-          }
+          window.chrome?.webview?.postMessage("__EDGEY_TOKEN__" + JSON.stringify(msg));
         } catch (_) {}
       }
 
-      const navIndicator = document.getElementById("navIndicator");
+      let toastTimer = 0;
+      function toast(text) {
+        const el = $("toast");
+        el.textContent = text;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+      }
+      const setStatus = (id, text) => {
+        const el = $(id);
+        if (el) el.textContent = text;
+        else toast(text);
+      };
+
       function applyMotionMode(m) {
         document.documentElement.classList.toggle("motion-reduced", m === "reduced");
         document.documentElement.classList.toggle("motion-off", m === "off");
       }
-      function positionNavIndicator(instant) {
-        const active = document.querySelector(".nav-item.active");
-        if (!active || !navIndicator) return;
-        if (instant) navIndicator.style.transition = "none";
-        navIndicator.style.transform = `translateY(${active.offsetTop}px)`;
-        if (instant) {
-          navIndicator.offsetHeight;
-          navIndicator.style.transition = "";
-        }
+
+      // --- Finding settings ---
+      const searchBox = $("settingsSearch");
+      let lastSection = "general";
+      const sections = [...document.querySelectorAll(".section")];
+      const navItems = [...document.querySelectorAll(".nav-item")];
+
+      function showSection(sec) {
+        searchBox.value = "";
+        document.body.classList.remove("searching");
+        $("noResults").hidden = true;
+        document.querySelectorAll(".setting, .group, .note").forEach((el) => (el.hidden = false));
+        // Otherwise the highlight plays again each time its category is shown.
+        document.querySelectorAll(".flash").forEach((el) => el.classList.remove("flash"));
+        sections.forEach((s) => s.classList.toggle("active", s.id === "sec-" + sec));
+        navItems.forEach((b) => {
+          if (b.dataset.sec === sec) b.setAttribute("aria-current", "page");
+          else b.removeAttribute("aria-current");
+        });
+        window.scrollTo(0, 0);
       }
-      function setStatus(id, text) {
-        const el = document.getElementById(id);
+
+      // `target` is a category, or "category/setting" to go to one setting.
+      function openTarget(target) {
+        const [sec, key] = String(target || "").split("/");
+        const secEl = $("sec-" + sec);
+        if (!secEl) return;
+        lastSection = sec;
+        showSection(sec);
+        const el = key && secEl.querySelector(`[data-setting="${CSS.escape(key)}"]`);
         if (!el) return;
-        el.textContent = text;
-        el.classList.remove("status-flash");
+        if (el.tagName === "DETAILS") el.open = true;
+        el.scrollIntoView({ block: "center" });
+        el.querySelector("summary, input:not([hidden]), select, button:not([hidden])")?.focus({ preventScroll: true });
         void el.offsetWidth;
-        el.classList.add("status-flash");
+        el.classList.add("flash");
       }
 
-      document.querySelectorAll(".nav-item").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-          document.querySelectorAll(".section").forEach((s) => s.classList.remove("active"));
-          btn.classList.add("active");
-          document.getElementById("sec-" + btn.dataset.sec).classList.add("active");
-          positionNavIndicator(false);
+      function search() {
+        const words = searchBox.value.toLowerCase().split(/\s+/).filter(Boolean);
+        if (!words.length) return showSection(lastSection);
+        document.body.classList.add("searching");
+        navItems.forEach((b) => b.removeAttribute("aria-current"));
+        let found = 0;
+        sections.forEach((s) => {
+          const title = s.querySelector("h2").textContent;
+          let inSection = 0;
+          s.querySelectorAll(".note").forEach((n) => (n.hidden = true));
+          s.querySelectorAll(".group").forEach((g) => {
+            const heading = g.querySelector("h3").textContent;
+            let inGroup = 0;
+            g.querySelectorAll(".setting").forEach((el) => {
+              const text = [title, heading, el.querySelector(".text").textContent, el.dataset.kw || ""].join(" ").toLowerCase();
+              el.hidden = !words.every((w) => text.includes(w));
+              if (!el.hidden) inGroup++;
+            });
+            g.hidden = !inGroup;
+            inSection += inGroup;
+          });
+          s.classList.toggle("active", inSection > 0);
+          found += inSection;
         });
+        $("noResults").hidden = found > 0;
+      }
+      searchBox.addEventListener("input", search);
+      searchBox.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && searchBox.value) {
+          e.preventDefault();
+          showSection(lastSection);
+        }
       });
-      positionNavIndicator(true);
+      navItems.forEach((b) =>
+        b.addEventListener("click", () => {
+          lastSection = b.dataset.sec;
+          showSection(lastSection);
+        })
+      );
 
-      document.getElementById("dohPreset").addEventListener("change", (e) => {
-        document.getElementById("customDohWrap").style.display = e.target.value === "custom" ? "flex" : "none";
-      });
-
-      document.querySelectorAll("#ctxTabs .ctx-tab").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          activeCtx = btn.dataset.ctx;
-          document.querySelectorAll("#ctxTabs .ctx-tab").forEach((b) => b.classList.toggle("active", b === btn));
-          renderGestures();
-        });
-      });
+      // --- Building lists ---
+      function make(tag, cls, text) {
+        const el = document.createElement(tag);
+        if (cls) el.className = cls;
+        if (text !== undefined) el.textContent = text;
+        return el;
+      }
+      function button(text, onClick, primary) {
+        const b = make("button", `btn btn-sm ${primary ? "btn-primary" : "btn-ghost"}`, text);
+        b.addEventListener("click", onClick);
+        return b;
+      }
+      function item(title, hint, ...controls) {
+        const p = make("div", "pill");
+        const info = make("div");
+        info.append(make("div", "label", title));
+        if (hint) info.append(make("div", "hint", hint));
+        p.append(info);
+        if (controls.length) {
+          const wrap = make("div", "btns");
+          wrap.append(...controls);
+          p.append(wrap);
+        }
+        return p;
+      }
+      // Rebuilding a list drops the control in use, so put keyboard focus back in the same place.
+      function fill(el, nodes) {
+        const at = [...el.querySelectorAll("button, input")].indexOf(document.activeElement);
+        el.replaceChildren(...nodes);
+        if (at < 0) return;
+        const controls = [...el.querySelectorAll("button, input")];
+        (controls[Math.min(at, controls.length - 1)] || el.closest("details")?.querySelector("summary"))?.focus();
+      }
+      function renderList(name, items, empty, build) {
+        const rows = (items || []).map(build);
+        fill($(name + "List"), rows.length ? rows : [make("div", "hint", empty)]);
+        const count = $(name + "Count");
+        if (count) count.textContent = rows.length || "None";
+      }
 
       function renderGestures() {
-        const body = document.getElementById("gesturesBody");
-        body.innerHTML = "";
-        if (!data || !data.gestures) return;
-        const map = data.gestures[activeCtx] || {};
-        const entries = Object.entries(map).sort((a, b) => a[0].localeCompare(b[0]));
-        if (!entries.length) {
-          body.innerHTML = `<tr><td colspan="3" class="hint">No custom mappings (falls back to Page).</td></tr>`;
-          return;
-        }
-        entries.forEach(([stroke, action]) => {
-          const tr = document.createElement("tr");
-          tr.innerHTML = `<td class="mono">${esc(stroke)}</td><td>${esc(actionLabel(action))}</td><td></td>`;
-          const del = document.createElement("button");
-          del.className = "btn btn-ghost btn-sm";
-          del.textContent = "Remove";
-          del.addEventListener("click", () => {
+        const entries = Object.entries((data?.gestures || {})[activeCtx] || {}).sort((a, b) => a[0].localeCompare(b[0]));
+        const rows = entries.map(([stroke, action]) => {
+          const tr = make("tr");
+          const end = make("td");
+          end.append(button("Remove", () => {
             delete data.gestures[activeCtx][stroke];
             send({ type: "settings_save_gestures", gestures: data.gestures });
-          });
-          tr.lastChild.appendChild(del);
-          body.appendChild(tr);
+          }));
+          tr.append(make("td", "mono", stroke), make("td", "", actionLabel(action)), end);
+          return tr;
         });
+        if (!rows.length) {
+          const td = make("td", "hint", "Nothing here yet, so the Page gestures are used.");
+          td.colSpan = 3;
+          rows.push(make("tr"));
+          rows[0].append(td);
+        }
+        fill($("gesturesBody"), rows);
+      }
+
+      // Leaves a field alone while the user is in it.
+      function setField(id, value) {
+        const el = $(id);
+        if (el !== document.activeElement) el.value = value;
+      }
+
+      // `chosen` is empty until the user picks a folder; `used` is where files go right now.
+      function renderFolder(name, chosen, used) {
+        const missing = chosen && chosen !== used;
+        $(name + "DirText").textContent = missing ? `${chosen} isn't available, so files go to ${used}` : used;
+        $(name + "DirReset").hidden = !chosen;
+      }
+
+      function updateText(u) {
+        switch (u.state) {
+          case "checking": return "Checking for updates…";
+          case "up_to_date": return "You have the latest version.";
+          case "not_installed": return "This copy can't update itself. Install Edgey with its setup file to get updates.";
+          case "downloading": return `Downloading version ${u.version} (${u.progress || 0}%)…`;
+          case "ready_to_restart": return `Version ${u.version} is ready. Your windows and tabs come back after the restart.`;
+          case "error": return `Couldn't check for updates: ${u.message || "unknown error"}`;
+          default: return "Edgey checks when it starts and every 15 minutes.";
+        }
       }
 
       function renderAll(s) {
         data = s;
-        applyMotionMode(s.config.motion_mode || "full");
-        // Privacy
-        document.getElementById("httpsOnly").checked = !!s.config.https_only;
-        document.getElementById("stripTracking").checked = s.config.strip_tracking_params !== false;
-        document.getElementById("dohPreset").value = s.config.doh_preset || "system";
-        document.getElementById("dohCustomUrl").value = s.config.doh_custom_url || "";
-        document.getElementById("motionMode").value = s.config.motion_mode || "full";
-        document.getElementById("customDohWrap").style.display = s.config.doh_preset === "custom" ? "flex" : "none";
+        const c = s.config;
+        applyMotionMode(c.motion_mode || "full");
 
-        // Updates
-        if (s.repoUrl) {
-          document.getElementById("updateRepoHint").textContent = s.repoUrl;
-        }
+        // General
+        $("motionMode").value = c.motion_mode || "full";
+        $("defaultBrowserBtn").textContent = s.isDefaultBrowser ? "Open Windows settings" : "Set as default";
+        if (s.isDefaultBrowser) $("defaultBrowserStatus").textContent = "Edgey is your default browser.";
         const upd = s.updateStatus || { state: "idle", current: "" };
-        document.getElementById("aboutVersion").textContent = upd.current ? `v${upd.current}` : "";
-        const updText = document.getElementById("updateStatusText");
-        const updNotes = document.getElementById("updateNotes");
-        const applyBtn = document.getElementById("applyUpdateBtn");
-        const checkBtn = document.getElementById("checkUpdatesBtn");
-        applyBtn.style.display = "none";
-        updNotes.style.display = "none";
-        checkBtn.disabled = false;
-        if (upd.state === "checking") {
-          updText.textContent = "Checking GitHub Releases for updates…";
-          checkBtn.disabled = true;
-        } else if (upd.state === "up_to_date") {
-          updText.textContent = "You're on the latest version of Edgey.";
-        } else if (upd.state === "not_installed") {
-          updText.textContent = "Running a local/portable build — install Edgey Setup.exe to enable OTA updates.";
-        } else if (upd.state === "downloading") {
-          updText.textContent = `Downloading Edgey v${upd.version} (${upd.progress || 0}%)…`;
-          checkBtn.disabled = true;
-        } else if (upd.state === "ready_to_restart") {
-          updText.textContent = `Edgey v${upd.version} is downloaded and ready. Restarting preserves all windows & tabs.`;
-          applyBtn.style.display = "";
-          if (upd.notes) {
-            updNotes.textContent = upd.notes;
-            updNotes.style.display = "block";
-          }
-        } else if (upd.state === "error") {
-          updText.textContent = `Update check error: ${upd.message || "Unknown error"}`;
-        } else {
-          updText.textContent = "Checks automatically on startup and every 15 minutes.";
-        }
+        const ready = upd.state === "ready_to_restart";
+        $("aboutVersion").textContent = upd.current || "";
+        $("updateStatusText").textContent = updateText(upd);
+        $("checkUpdatesBtn").disabled = upd.state === "checking" || upd.state === "downloading";
+        $("applyUpdateBtn").hidden = !ready;
+        $("updateNotes").textContent = (ready && upd.notes) || "";
+        $("updateNotes").hidden = !(ready && upd.notes);
+        $("updateRepoHint").textContent = s.repoUrl || "";
 
-        const exc = document.getElementById("httpsExceptionsList");
-        exc.innerHTML = "";
-        if (!s.config.https_exceptions || !s.config.https_exceptions.length) {
-          exc.innerHTML = `<div class="hint">No HTTP exceptions added.</div>`;
-        } else {
-          s.config.https_exceptions.forEach((h) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            p.innerHTML = `<span class="mono">${esc(h)}</span>`;
-            const rm = document.createElement("button");
-            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
-            rm.addEventListener("click", () => send({ type: "settings_remove_https_exception", host: h }));
-            p.appendChild(rm); exc.appendChild(p);
-          });
-        }
+        // Tabs and workspaces
+        setField("softMin", c.hibernation_soft_minutes);
+        setField("deepMin", c.hibernation_deep_minutes);
+        renderList("workspacesIso", s.workspaces, "No workspaces.", (w) => {
+          const sw = make("input");
+          sw.type = "checkbox";
+          sw.setAttribute("role", "switch");
+          sw.setAttribute("aria-label", `Separate logins for ${w.name}`);
+          sw.checked = !!w.isolated;
+          sw.addEventListener("change", () => send({ type: "settings_toggle_workspace_isolated", id: w.id }));
+          return item(w.name, w.isolated ? "Has its own logins" : "Shares logins with other workspaces", sw);
+        });
 
-        // Gestures
-        const gesturesOn = s.config.gestures_enabled !== false;
-        document.getElementById("gesturesEnabled").checked = gesturesOn;
-        document.getElementById("gesturesControls").style.opacity = gesturesOn ? "1" : "0.5";
+        // Search
+        fill($("keywordsBody"), (s.keywords || []).map((k) => {
+          const tr = make("tr");
+          const end = make("td");
+          end.append(button("Remove", () => send({ type: "settings_delete_keyword", keyword: k.keyword })));
+          tr.append(make("td", "mono", k.keyword), make("td", "", k.name), make("td", "mono", k.url_template), end);
+          return tr;
+        }));
+
+        // Sites
+        renderList("sitePrefs", s.sitePrefs, "No saved site settings.", (sp) =>
+          item(
+            sp.host,
+            [
+              `Zoom ${Math.round((sp.zoom_factor || 1) * 100)}%`,
+              sp.auto_dark && "dark mode on",
+              sp.disable_js && "JavaScript off",
+              sp.custom_css && "custom CSS",
+            ].filter(Boolean).join(" · "),
+            button(sp.auto_dark ? "Turn dark mode off" : "Turn dark mode on", () => send({ type: "settings_toggle_site_auto_dark", host: sp.host })),
+            button(sp.disable_js ? "Turn JavaScript on" : "Turn JavaScript off", () => send({ type: "settings_toggle_site_disable_js", host: sp.host })),
+            button("Edit CSS", () => editSiteCss(sp.host, sp.custom_css)),
+            button("Reset", () => send({ type: "settings_reset_site_pref", host: sp.host }))
+          )
+        );
+        $("autoFormatJsonMd").checked = c.auto_format_json_md !== false;
+
+        // Downloads
+        renderFolder("download", c.download_dir, s.downloadDir);
+        renderFolder("torrent", c.torrent_dir, s.torrentDir);
+        $("downloadAsk").checked = !!c.download_ask;
+        $("torrentSeeding").value = c.torrent_seeding || "stop";
+        setField("torrentDown", c.torrent_down_kbps);
+        setField("torrentUp", c.torrent_up_kbps);
+        setField("torrentPeers", c.torrent_peers);
+
+        // Privacy and security
+        $("httpsOnly").checked = !!c.https_only;
+        $("stripTracking").checked = c.strip_tracking_params !== false;
+        if (!dnsPending) {
+          $("dohPreset").value = c.doh_preset || "system";
+          $("customDohWrap").hidden = c.doh_preset !== "custom";
+          setField("dohCustomUrl", c.doh_custom_url || "");
+        }
+        renderList("httpsExceptions", c.https_exceptions, "No sites.", (h) =>
+          item(h, "", button("Remove", () => send({ type: "settings_remove_https_exception", host: h })))
+        );
+
+        // Ad blocking
+        $("blockCookieBanners").checked = !!c.adblock_block_cookie_banners;
+        renderList("filterFiles", [["Built-in rules", 0], ...(s.filterFiles || [])], "", ([name, bytes]) =>
+          item(name, bytes ? `${Math.round(bytes / 1024).toLocaleString()} KB` : "Included with Edgey")
+        );
+        renderList("pausedHosts", s.pausedHosts, "Blocking is on for every site.", (h) =>
+          item(h, "", button("Turn blocking on", () => send({ type: "settings_resume_host", host: h })))
+        );
+        renderList("allowedDomains", s.allowedDomains, "No allowed domains.", (d) =>
+          item(d, "", button("Remove", () => send({ type: "settings_remove_allowed_domain", domain: d })))
+        );
+        renderList("zapperRules", s.zapperRules, "Nothing hidden.", (rule) => {
+          const at = rule.indexOf("##");
+          return item(at > 0 ? rule.slice(0, at) : rule, at > 0 ? rule.slice(at + 2) : "", button("Remove", () => send({ type: "settings_remove_zapper_rule", rule })));
+        });
+
+        // Passwords
+        $("requireHello").checked = !!c.vault_require_windows_hello;
+        setField("autoLockMin", c.vault_auto_lock_minutes);
+
+        // Gestures and macros
+        $("gesturesEnabled").checked = c.gestures_enabled !== false;
         renderGestures();
+        renderList("macros", s.macros, "No macros yet.", (m) =>
+          item(
+            m.name + (m.gesture ? ` (${m.gesture})` : ""),
+            m.description || `${(m.steps || []).length} step${(m.steps || []).length === 1 ? "" : "s"}`,
+            button("Run", () => send({ type: "settings_run_macro", macroId: m.id }), true),
+            button("Edit", () => loadMacroIntoEditor(m)),
+            button("Delete", () => send({ type: "settings_delete_macro", macroId: m.id }))
+          )
+        );
+        $("startRecordingBtn").textContent = s.isRecording ? "Recording…" : "Record on the active tab";
+        $("startRecordingBtn").disabled = !!s.isRecording;
+        renderList("recordedFlows", s.recordedFlows, "No recorded flows yet. Open a web page, then press Ctrl+K and choose Record Actions.", (f) =>
+          item(
+            f.name,
+            `${f.stepCount} step${f.stepCount === 1 ? "" : "s"}` + (f.startUrl ? ` · ${f.startUrl}` : ""),
+            button("Replay", () => send({ type: "settings_replay_flow", id: f.id }), true),
+            button("Copy for Claude", () => send({ type: "settings_copy_flow_claude", id: f.id })),
+            button("Copy JSON", () => send({ type: "settings_copy_flow_json", id: f.id })),
+            button("Delete", () => send({ type: "settings_delete_flow", id: f.id }))
+          )
+        );
 
-        // Keywords
-        const kb = document.getElementById("keywordsBody");
-        kb.innerHTML = "";
-        (s.keywords || []).forEach((k) => {
-          const tr = document.createElement("tr");
-          tr.innerHTML = `<td class="mono">${esc(k.keyword)}</td><td>${esc(k.name)}</td><td class="mono" style="color:#9aa3b2;">${esc(k.url_template)}</td><td></td>`;
-          const del = document.createElement("button");
-          del.className = "btn btn-ghost btn-sm"; del.textContent = "Delete";
-          del.addEventListener("click", () => send({ type: "settings_delete_keyword", keyword: k.keyword }));
-          tr.lastChild.appendChild(del); kb.appendChild(tr);
-        });
-
-        // Hibernation & Vault
-        document.getElementById("softMin").value = s.config.hibernation_soft_minutes;
-        document.getElementById("deepMin").value = s.config.hibernation_deep_minutes;
-        document.getElementById("requireHello").checked = !!s.config.vault_require_windows_hello;
-        document.getElementById("autoLockMin").value = s.config.vault_auto_lock_minutes;
-
-        // Adblock
-        document.getElementById("cacheStatus").textContent = s.adblockFromCache
-          ? "Engine loaded instantaneously from binary cache (engine.dat)."
-          : "Engine compiled from filter lists and cached to engine.dat.";
-        const ff = document.getElementById("filterFilesList");
-        ff.innerHTML = `<div class="pill"><span>Built-in Starter Rules</span><span class="mono hint">embedded</span></div>`;
-        (s.filterFiles || []).forEach(([name, bytes]) => {
-          const p = document.createElement("div");
-          p.className = "pill";
-          p.innerHTML = `<span class="mono">${esc(name)}</span><span class="mono hint">${(bytes / 1024).toFixed(1)} KB</span>`;
-          ff.appendChild(p);
-        });
-        document.getElementById("blockCookieBanners").checked = !!s.config.adblock_block_cookie_banners;
-        const ph = document.getElementById("pausedHostsList");
-        ph.innerHTML = "";
-        if (!s.pausedHosts || !s.pausedHosts.length) {
-          ph.innerHTML = `<div class="hint">Shield is active on all sites.</div>`;
-        } else {
-          s.pausedHosts.forEach((h) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            p.innerHTML = `<span class="mono">${esc(h)}</span>`;
-            const rm = document.createElement("button");
-            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Resume";
-            rm.addEventListener("click", () => send({ type: "settings_resume_host", host: h }));
-            p.appendChild(rm); ph.appendChild(p);
-          });
-        }
-        const adList = document.getElementById("allowedDomainsList");
-        adList.innerHTML = "";
-        if (!s.allowedDomains || !s.allowedDomains.length) {
-          adList.innerHTML = `<div class="hint">No allowed domain exceptions.</div>`;
-        } else {
-          s.allowedDomains.forEach((d) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const sp = document.createElement("span");
-            sp.className = "mono";
-            sp.textContent = d;
-            const rm = document.createElement("button");
-            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
-            rm.addEventListener("click", () => send({ type: "settings_remove_allowed_domain", domain: d }));
-            p.appendChild(sp); p.appendChild(rm); adList.appendChild(p);
-          });
-        }
-
-        // Zapper rules
-        const zr = document.getElementById("zapperRulesList");
-        zr.innerHTML = "";
-        if (!s.zapperRules || !s.zapperRules.length) {
-          zr.innerHTML = `<div class="hint">No custom element zapper rules yet.</div>`;
-        } else {
-          s.zapperRules.forEach((rule) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const sp = document.createElement("span");
-            sp.className = "mono";
-            sp.textContent = rule;
-            const rm = document.createElement("button");
-            rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
-            rm.addEventListener("click", () => send({ type: "settings_remove_zapper_rule", rule }));
-            p.appendChild(sp); p.appendChild(rm); zr.appendChild(p);
-          });
-        }
-
-        // Sites & CSS
-        const spList = document.getElementById("sitePrefsList");
-        spList.innerHTML = "";
-        if (!s.sitePrefs || !s.sitePrefs.length) {
-          spList.innerHTML = `<div class="hint">No per-site zoom or CSS overrides saved yet.</div>`;
-        } else {
-          s.sitePrefs.forEach((sp) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const info = document.createElement("div");
-            const lbl = document.createElement("div");
-            lbl.className = "label mono";
-            lbl.textContent = sp.host;
-            const hint = document.createElement("div");
-            hint.className = "hint";
-            hint.textContent =
-              `Zoom: ${Math.round((sp.zoom_factor || 1) * 100)}%` +
-              (sp.auto_dark ? " · Auto-Dark" : "") +
-              (sp.disable_js ? " · JS Off" : "") +
-              (sp.custom_css ? ` · Custom CSS (${sp.custom_css.length} chars)` : "");
-            info.appendChild(lbl); info.appendChild(hint);
-            const btns = document.createElement("div");
-            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-            const darkBtn = document.createElement("button");
-            darkBtn.className = sp.auto_dark ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
-            darkBtn.textContent = sp.auto_dark ? "Dark: On" : "Dark: Off";
-            darkBtn.addEventListener("click", () => send({ type: "settings_toggle_site_auto_dark", host: sp.host }));
-            const jsBtn = document.createElement("button");
-            jsBtn.className = sp.disable_js ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
-            jsBtn.textContent = sp.disable_js ? "JS: Off" : "JS: On";
-            jsBtn.addEventListener("click", () => send({ type: "settings_toggle_site_disable_js", host: sp.host }));
-            const editBtn = document.createElement("button");
-            editBtn.className = "btn btn-ghost btn-sm"; editBtn.textContent = "Edit CSS";
-            editBtn.addEventListener("click", () => {
-              document.getElementById("siteCssHost").value = sp.host;
-              document.getElementById("siteCssBody").value = sp.custom_css || "";
-              document.getElementById("siteCssBody").focus();
-            });
-            const rst = document.createElement("button");
-            rst.className = "btn btn-ghost btn-sm"; rst.textContent = "Reset";
-            rst.addEventListener("click", () => send({ type: "settings_reset_site_pref", host: sp.host }));
-            btns.appendChild(darkBtn); btns.appendChild(jsBtn); btns.appendChild(editBtn); btns.appendChild(rst);
-            p.appendChild(info); p.appendChild(btns); spList.appendChild(p);
-          });
-        }
-
-        // Default browser status
-        const dbBtn = document.getElementById("defaultBrowserBtn");
-        const dbStatus = document.getElementById("defaultBrowserStatus");
-        if (s.isDefaultBrowser) {
-          dbBtn.textContent = "Open Windows Default Apps";
-          dbStatus.textContent = "Edgey is currently set as your default browser.";
-        } else {
-          dbBtn.textContent = "Set as Default Browser";
-        }
-
-        // AI Agents
-        document.getElementById("agentEnabled").checked = s.config.agent_enabled !== false;
-        document.getElementById("agentMode").value = s.config.agent_read_only ? "read_only" : "standard";
-        document.getElementById("agentAllowEval").checked = s.config.agent_allow_eval !== false;
-        document.getElementById("agentAllowFileUrls").checked = !!s.config.agent_allow_file_urls;
-        document.getElementById("agentMcpCmd").textContent = s.agentMcpCommand || "";
-
-        // Automation & Dev
-        document.getElementById("autoFormatJsonMd").checked = s.config.auto_format_json_md !== false;
-        const recBtn = document.getElementById("startRecordingBtn");
-        recBtn.textContent = s.isRecording ? "Recording…" : "Record on Active Tab";
-        recBtn.disabled = !!s.isRecording;
-
-        const mList = document.getElementById("macrosList");
-        mList.innerHTML = "";
-        if (!s.macros || !s.macros.length) {
-          mList.innerHTML = `<div class="hint">No macros configured yet.</div>`;
-        } else {
-          s.macros.forEach((m) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const info = document.createElement("div");
-            const lbl = document.createElement("div");
-            lbl.className = "label";
-            lbl.textContent = m.name + (m.gesture ? ` (${m.gesture})` : "");
-            const hint = document.createElement("div");
-            hint.className = "hint";
-            hint.textContent = m.description || `${(m.steps || []).length} step(s)`;
-            info.appendChild(lbl); info.appendChild(hint);
-            const btns = document.createElement("div");
-            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-            const runBtn = document.createElement("button");
-            runBtn.className = "btn btn-primary btn-sm"; runBtn.textContent = "Run";
-            runBtn.addEventListener("click", () => send({ type: "settings_run_macro", macroId: m.id }));
-            const editBtn = document.createElement("button");
-            editBtn.className = "btn btn-ghost btn-sm"; editBtn.textContent = "Edit";
-            editBtn.addEventListener("click", () => loadMacroIntoEditor(m));
-            const delBtn = document.createElement("button");
-            delBtn.className = "btn btn-ghost btn-sm"; delBtn.textContent = "Delete";
-            delBtn.addEventListener("click", () => send({ type: "settings_delete_macro", macroId: m.id }));
-            btns.appendChild(runBtn); btns.appendChild(editBtn); btns.appendChild(delBtn);
-            p.appendChild(info); p.appendChild(btns); mList.appendChild(p);
-          });
-        }
-
-        const fList = document.getElementById("recordedFlowsList");
-        fList.innerHTML = "";
-        if (!s.recordedFlows || !s.recordedFlows.length) {
-          fList.innerHTML = `<div class="hint">No recorded flows yet. Open a webpage tab and click Record (or run Ctrl+K → Record Actions).</div>`;
-        } else {
-          s.recordedFlows.forEach((f) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const info = document.createElement("div");
-            const lbl = document.createElement("div");
-            lbl.className = "label";
-            lbl.textContent = f.name;
-            const hint = document.createElement("div");
-            hint.className = "hint mono";
-            hint.textContent = `${f.stepCount} steps` + (f.startUrl ? ` · ${f.startUrl}` : "");
-            info.appendChild(lbl); info.appendChild(hint);
-            const btns = document.createElement("div");
-            btns.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
-            const replayBtn = document.createElement("button");
-            replayBtn.className = "btn btn-primary btn-sm"; replayBtn.textContent = "Replay";
-            replayBtn.addEventListener("click", () => send({ type: "settings_replay_flow", id: f.id }));
-            const claudeBtn = document.createElement("button");
-            claudeBtn.className = "btn btn-ghost btn-sm"; claudeBtn.textContent = "Copy for Claude";
-            claudeBtn.addEventListener("click", () => send({ type: "settings_copy_flow_claude", id: f.id }));
-            const jsonBtn = document.createElement("button");
-            jsonBtn.className = "btn btn-ghost btn-sm"; jsonBtn.textContent = "Copy JSON";
-            jsonBtn.addEventListener("click", () => send({ type: "settings_copy_flow_json", id: f.id }));
-            const delBtn = document.createElement("button");
-            delBtn.className = "btn btn-ghost btn-sm"; delBtn.textContent = "Delete";
-            delBtn.addEventListener("click", () => send({ type: "settings_delete_flow", id: f.id }));
-            btns.appendChild(replayBtn); btns.appendChild(claudeBtn); btns.appendChild(jsonBtn); btns.appendChild(delBtn);
-            p.appendChild(info); p.appendChild(btns); fList.appendChild(p);
-          });
-        }
-
-        const wsList = document.getElementById("workspacesIsoList");
-        wsList.innerHTML = "";
-        (s.workspaces || []).forEach((w) => {
-          const p = document.createElement("div");
-          p.className = "pill";
-          const info = document.createElement("div");
-          const lbl = document.createElement("div");
-          lbl.className = "label";
-          lbl.textContent = w.name;
-          const hint = document.createElement("div");
-          hint.className = "hint mono";
-          hint.textContent = w.isolated ? `Isolated container (ws-${w.id})` : "Shared default profile";
-          info.appendChild(lbl); info.appendChild(hint);
-          const chkWrap = document.createElement("label");
-          chkWrap.style.cssText = "display:flex;align-items:center;gap:8px;font-size:12px;color:#cbd5e1;cursor:pointer;";
-          const chk = document.createElement("input");
-          chk.type = "checkbox";
-          chk.checked = !!w.isolated;
-          chk.addEventListener("change", () => send({ type: "settings_toggle_workspace_isolated", id: w.id }));
-          const sp = document.createElement("span");
-          sp.textContent = "Isolated";
-          chkWrap.appendChild(chk); chkWrap.appendChild(sp);
-          p.appendChild(info); p.appendChild(chkWrap); wsList.appendChild(p);
-        });
-        const connN = s.agentConnectedCount || 0;
-        const connEl = document.getElementById("agentConnStatus");
-        connEl.textContent = connN > 0
-          ? `${connN} client${connN === 1 ? "" : "s"} connected${s.agentPaused ? " (paused)" : ""}.`
+        // AI agents
+        $("agentEnabled").checked = c.agent_enabled !== false;
+        $("agentMode").value = c.agent_read_only ? "read_only" : "standard";
+        $("agentAllowEval").checked = c.agent_allow_eval !== false;
+        $("agentAllowFileUrls").checked = !!c.agent_allow_file_urls;
+        $("agentMcpCmd").textContent = s.agentMcpCommand || "";
+        const n = s.agentConnectedCount || 0;
+        $("agentConnStatus").textContent = n
+          ? `${n} agent${n === 1 ? "" : "s"} connected${s.agentPaused ? " (paused)" : ""}.`
           : "No agent connected.";
-        const agList = document.getElementById("agentTabsList");
-        agList.innerHTML = "";
-        if (!s.agentTabs || !s.agentTabs.length) {
-          agList.innerHTML = `<div class="hint">No tabs are currently shared with AI agents.</div>`;
-        } else {
-          s.agentTabs.forEach((t) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            const info = document.createElement("div");
-            const title = document.createElement("div");
-            title.className = "label";
-            title.textContent = `${t.title || t.url} (${t.workspaceName})`;
-            const sub = document.createElement("div");
-            sub.className = "hint mono";
-            sub.textContent = `${t.url}${t.owned ? " · opened by agent" : " · shared"}`;
-            info.appendChild(title);
-            info.appendChild(sub);
-            const rev = document.createElement("button");
-            rev.className = "btn btn-ghost btn-sm";
-            rev.textContent = "Revoke";
-            rev.addEventListener("click", () => send({ type: "settings_revoke_agent_tab", tabId: t.id }));
-            p.appendChild(info);
-            p.appendChild(rev);
-            agList.appendChild(p);
-          });
-        }
+        renderList("agentTabs", s.agentTabs, "No tabs.", (t) =>
+          item(
+            `${t.title || t.url} (${t.workspaceName})`,
+            `${t.url} · ${t.owned ? "opened by the agent" : "shared by you"}`,
+            button("Stop sharing", () => send({ type: "settings_revoke_agent_tab", tabId: t.id }))
+          )
+        );
+        $("revokeAllAgentBtn").hidden = !(s.agentTabs || []).length;
 
-        // Detected browsers
-        const bl = document.getElementById("browsersList");
-        bl.innerHTML = "";
-        if (!s.detectedBrowsers || !s.detectedBrowsers.length) {
-          bl.innerHTML = `<div class="hint">No Opera, Chrome, or Edge bookmark files detected on this PC.</div>`;
-        } else {
-          s.detectedBrowsers.forEach((b) => {
-            const p = document.createElement("div");
-            p.className = "pill";
-            p.innerHTML = `<div><div class="label">${esc(b.name)}</div><div class="hint mono">${esc(b.bookmarks_path)}</div></div>`;
-            const btn = document.createElement("button");
-            btn.className = "btn btn-primary btn-sm"; btn.textContent = "Import Bookmarks";
-            btn.addEventListener("click", () => {
-              document.getElementById("importBmStatus").textContent = `Importing from ${b.name}…`;
-              send({ type: "settings_import_bookmarks", browserId: b.id });
-            });
-            p.appendChild(btn); bl.appendChild(p);
-          });
-        }
+        // Import and backup
+        renderList("browsers", s.detectedBrowsers, "No bookmarks from Chrome, Edge or Opera found on this PC.", (b) =>
+          item(b.name, b.bookmarks_path, button("Import", () => {
+            setStatus("importBmStatus", `Importing from ${b.name}…`);
+            send({ type: "settings_import_bookmarks", browserId: b.id });
+          }))
+        );
       }
 
-      function saveConfigPayload() {
-        return {
+      // --- Saving. Switches, menus and numbers save as soon as they change. ---
+      function saveConfig(changes) {
+        if (!data) return;
+        const c = Object.assign(data.config, changes);
+        send({
           type: "settings_save_config",
-          httpsOnly: document.getElementById("httpsOnly").checked,
-          dohPreset: document.getElementById("dohPreset").value,
-          dohCustomUrl: document.getElementById("dohCustomUrl").value.trim(),
-          softMin: parseInt(document.getElementById("softMin").value || "15", 10),
-          deepMin: parseInt(document.getElementById("deepMin").value || "60", 10),
-          requireHello: document.getElementById("requireHello").checked,
-          autoLockMin: parseInt(document.getElementById("autoLockMin").value || "15", 10),
-          motionMode: document.getElementById("motionMode").value,
-          stripTrackingParams: document.getElementById("stripTracking").checked,
-        };
+          httpsOnly: c.https_only,
+          dohPreset: c.doh_preset,
+          dohCustomUrl: c.doh_custom_url,
+          softMin: c.hibernation_soft_minutes,
+          deepMin: c.hibernation_deep_minutes,
+          requireHello: c.vault_require_windows_hello,
+          autoLockMin: c.vault_auto_lock_minutes,
+          motionMode: c.motion_mode,
+          stripTrackingParams: c.strip_tracking_params,
+        });
+        toast("Saved");
       }
+      const onChange = (id, fn) => $(id).addEventListener("change", (e) => fn(e.target));
+      const onClick = (id, fn) => $(id).addEventListener("click", fn);
 
-      document.getElementById("motionMode").addEventListener("change", () => {
-        applyMotionMode(document.getElementById("motionMode").value);
-        send(saveConfigPayload());
-        setStatus("privacyStatus", "Motion updated.");
+      onChange("httpsOnly", (el) => saveConfig({ https_only: el.checked }));
+      onChange("stripTracking", (el) => saveConfig({ strip_tracking_params: el.checked }));
+      onChange("requireHello", (el) => saveConfig({ vault_require_windows_hello: el.checked }));
+      onChange("motionMode", (el) => {
+        applyMotionMode(el.value);
+        saveConfig({ motion_mode: el.value });
+      });
+      function onNumber(id, key, save, min, max, offBelowMin) {
+        onChange(id, (el) => {
+          const n = Number(el.value);
+          const valid = el.value.trim() && Number.isInteger(n) && n <= max && (n >= min || (offBelowMin && n === 0));
+          if (valid) {
+            save({ [key]: n });
+          } else {
+            if (data) el.value = data.config[key];
+            const range = `from ${min} to ${max.toLocaleString("en-US")}`;
+            toast(`Not saved. Enter ${offBelowMin ? "0, or " : ""}a whole number ${range}.`);
+          }
+        });
+      }
+      onNumber("softMin", "hibernation_soft_minutes", saveConfig, 0, 1440);
+      onNumber("deepMin", "hibernation_deep_minutes", saveConfig, 0, 1440);
+      onNumber("autoLockMin", "vault_auto_lock_minutes", saveConfig, 0, 1440);
+
+      function saveDownloads(changes) {
+        if (!data) return;
+        const c = Object.assign(data.config, changes);
+        send({
+          type: "settings_save_downloads",
+          downloadAsk: c.download_ask,
+          torrentDownKbps: c.torrent_down_kbps,
+          torrentUpKbps: c.torrent_up_kbps,
+          torrentSeeding: c.torrent_seeding,
+          torrentPeers: c.torrent_peers,
+        });
+        toast("Saved");
+      }
+      onChange("downloadAsk", (el) => saveDownloads({ download_ask: el.checked }));
+      onChange("torrentSeeding", (el) => saveDownloads({ torrent_seeding: el.value }));
+      // Matches MIN_LIMIT_KBPS in downloads.rs.
+      onNumber("torrentDown", "torrent_down_kbps", saveDownloads, 32, 1000000, true);
+      onNumber("torrentUp", "torrent_up_kbps", saveDownloads, 32, 1000000, true);
+      onNumber("torrentPeers", "torrent_peers", saveDownloads, 1, 1000);
+      ["download", "torrent"].forEach((name) => {
+        $(name + "DirPick").addEventListener("click", () => send({ type: "settings_pick_folder", folder: name + "s" }));
+        $(name + "DirReset").addEventListener("click", () => send({ type: "settings_reset_folder", folder: name + "s" }));
       });
 
-      document.getElementById("exportBackupBtn").addEventListener("click", () => {
-        setStatus("backupStatus", "Exporting backup…");
+      function saveCustomDns() {
+        const url = $("dohCustomUrl").value.trim();
+        if (!/^https:\/\/[^\s/]+/i.test(url)) {
+          setStatus("dohStatus", "Not saved yet. Enter the provider's address, starting with https://.");
+          return;
+        }
+        dnsPending = false;
+        saveConfig({ doh_preset: "custom", doh_custom_url: url });
+        setStatus("dohStatus", "Saved. Restart Edgey to use it.");
+      }
+      onChange("dohPreset", (el) => {
+        dnsPending = el.value === "custom";
+        $("customDohWrap").hidden = !dnsPending;
+        if (dnsPending) {
+          $("dohCustomUrl").focus();
+          saveCustomDns();
+        } else {
+          saveConfig({ doh_preset: el.value });
+          setStatus("dohStatus", "Saved. Restart Edgey to use it.");
+        }
+      });
+      onChange("dohCustomUrl", () => {
+        dnsPending = true;
+        saveCustomDns();
+      });
+
+      ["agentEnabled", "agentMode", "agentAllowEval", "agentAllowFileUrls"].forEach((id) =>
+        onChange(id, () => {
+          if (!data) return;
+          send({
+            type: "settings_save_agent_config",
+            agentEnabled: $("agentEnabled").checked,
+            agentReadOnly: $("agentMode").value === "read_only",
+            agentAllowEval: $("agentAllowEval").checked,
+            agentAllowFileUrls: $("agentAllowFileUrls").checked,
+          });
+        })
+      );
+      onChange("autoFormatJsonMd", (el) => {
+        send({ type: "settings_set_auto_format", enabled: el.checked });
+        toast("Saved");
+      });
+      onChange("gesturesEnabled", (el) => {
+        send({ type: "settings_set_gestures_enabled", enabled: el.checked });
+        toast("Saved");
+      });
+      onChange("blockCookieBanners", (el) => {
+        setStatus("adblockStatus", el.checked ? "Turning on cookie banner blocking…" : "Turning off cookie banner blocking…");
+        send({ type: "settings_set_cookie_banners", enabled: el.checked });
+      });
+
+      // --- Buttons and editors ---
+      onClick("defaultBrowserBtn", () => {
+        setStatus("defaultBrowserStatus", "Opening Windows settings…");
+        send({ type: "register_default_browser" });
+      });
+      onClick("checkUpdatesBtn", () => send({ type: "settings_check_updates" }));
+      onClick("applyUpdateBtn", () => send({ type: "settings_apply_update" }));
+      onClick("updateFiltersBtn", () => {
+        setStatus("adblockStatus", "Updating filter lists…");
+        send({ type: "settings_update_filters" });
+      });
+      onClick("openPasswordsBtn", () => send({ type: "settings_open_passwords" }));
+      onClick("goImportPasswordsBtn", () => openTarget("passwords/csv"));
+      onClick("importCsvBtn", () => {
+        const csv = $("csvInput").value;
+        if (!csv.trim()) return setStatus("importPwStatus", "Paste the CSV contents first.");
+        send({ type: "settings_import_csv", csv });
+        $("csvInput").value = "";
+      });
+      onClick("copyMcpCmdBtn", () => {
+        send({ type: "settings_copy_mcp_command" });
+        toast("Command copied");
+      });
+      onClick("revokeAllAgentBtn", () => send({ type: "settings_revoke_all_agent_tabs" }));
+      onClick("exportBackupBtn", () => {
+        setStatus("backupStatus", "Exporting…");
         send({ type: "settings_export_backup" });
       });
-      document.getElementById("importBackupBtn").addEventListener("click", () => {
-        document.getElementById("backupFileInput").click();
-      });
-      document.getElementById("backupFileInput").addEventListener("change", (e) => {
-        const file = e.target.files && e.target.files[0];
+      onClick("importBackupBtn", () => $("backupFileInput").click());
+      onChange("backupFileInput", (el) => {
+        const file = el.files && el.files[0];
         if (!file) return;
         const reader = new FileReader();
         reader.onload = () => {
-          setStatus("backupStatus", "Importing backup…");
+          setStatus("backupStatus", "Restoring…");
           send({ type: "settings_import_backup", backupJson: String(reader.result || "") });
-          e.target.value = "";
+          el.value = "";
         };
         reader.readAsText(file);
       });
 
-      document.getElementById("savePrivacyBtn").addEventListener("click", () => {
-        send(saveConfigPayload());
-        setStatus("privacyStatus", "Saved.");
+      onClick("addKwBtn", () => {
+        const keyword = $("kwKey").value.trim();
+        const name = $("kwName").value.trim();
+        const urlTemplate = $("kwTpl").value.trim();
+        if (!keyword || !name) return setStatus("kwStatus", "Enter a keyword and a name.");
+        if (!urlTemplate.includes("{query}")) return setStatus("kwStatus", "The address must include {query}.");
+        send({ type: "settings_upsert_keyword", keyword, name, urlTemplate });
+        ["kwKey", "kwName", "kwTpl"].forEach((id) => ($(id).value = ""));
+        setStatus("kwStatus", "");
+        toast("Keyword saved");
       });
 
-      document.getElementById("saveHibBtn").addEventListener("click", () => {
-        send(saveConfigPayload());
-        setStatus("hibStatus", "Saved.");
+      function editSiteCss(host, css) {
+        openTarget("sites/css");
+        $("siteCssHost").value = host;
+        $("siteCssBody").value = css || "";
+        $("siteCssBody").focus();
+      }
+      onClick("saveSiteCssBtn", () => {
+        const host = $("siteCssHost").value.trim().toLowerCase();
+        if (!host) return setStatus("siteCssStatus", "Enter a site, for example example.com.");
+        send({ type: "settings_upsert_site_css", host, css: $("siteCssBody").value });
+        setStatus("siteCssStatus", `Saved for ${host}.`);
       });
 
-      document.getElementById("gesturesEnabled").addEventListener("change", (e) => {
-        const on = !!e.target.checked;
-        document.getElementById("gesturesControls").style.opacity = on ? "1" : "0.5";
-        document.getElementById("gesturesStatus").textContent = on
-          ? "Mouse gestures enabled."
-          : "Mouse gestures disabled.";
-        send({ type: "settings_set_gestures_enabled", enabled: on });
-      });
-
-      document.getElementById("addGestureBtn").addEventListener("click", () => {
-        const stroke = document.getElementById("newStroke").value.trim();
-        if (!stroke || !data) return;
+      const ctxTabs = [...document.querySelectorAll(".ctx-tab")];
+      ctxTabs.forEach((btn) =>
+        btn.addEventListener("click", () => {
+          activeCtx = btn.dataset.ctx;
+          ctxTabs.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+          renderGestures();
+        })
+      );
+      ACTIONS.forEach(([value, label]) => $("newAction").add(new Option(label, value)));
+      onClick("addGestureBtn", () => {
+        const stroke = $("newStroke").value.trim();
+        if (!data) return;
+        if (!stroke) return toast("Enter a movement first, for example UD.");
         data.gestures[activeCtx] = data.gestures[activeCtx] || {};
-        data.gestures[activeCtx][stroke] = actionSel.value;
-        document.getElementById("newStroke").value = "";
+        data.gestures[activeCtx][stroke] = $("newAction").value;
+        $("newStroke").value = "";
         send({ type: "settings_save_gestures", gestures: data.gestures });
-        document.getElementById("gesturesStatus").textContent = "Applied live.";
+        toast("Gesture saved");
       });
-
-      document.getElementById("resetGesturesBtn").addEventListener("click", () => {
+      onClick("resetGesturesBtn", () => {
         send({ type: "settings_reset_gestures" });
-        document.getElementById("gesturesStatus").textContent = "Reset to defaults.";
-      });
-
-      document.getElementById("addKwBtn").addEventListener("click", () => {
-        const keyword = document.getElementById("kwKey").value.trim();
-        const name = document.getElementById("kwName").value.trim();
-        const tpl = document.getElementById("kwTpl").value.trim();
-        if (!keyword || !name || !tpl.includes("{query}")) {
-          document.getElementById("kwStatus").textContent = "Template must include {query}.";
-          return;
-        }
-        send({ type: "settings_upsert_keyword", keyword, name, urlTemplate: tpl });
-        document.getElementById("kwKey").value = "";
-        document.getElementById("kwName").value = "";
-        document.getElementById("kwTpl").value = "";
-        document.getElementById("kwStatus").textContent = "Keyword saved.";
-      });
-
-      document.getElementById("updateFiltersBtn").addEventListener("click", () => {
-        document.getElementById("adblockStatus").textContent = "Downloading EasyList, EasyPrivacy & uBlock lists…";
-        send({ type: "settings_update_filters" });
-      });
-      document.getElementById("blockCookieBanners").addEventListener("change", (e) => {
-        const on = !!e.target.checked;
-        document.getElementById("adblockStatus").textContent = on
-          ? "Enabling cookie banner blocking…"
-          : "Disabling cookie banner blocking…";
-        send({ type: "settings_set_cookie_banners", enabled: on });
-      });
-
-      document.getElementById("importCsvBtn").addEventListener("click", () => {
-        const csv = document.getElementById("csvInput").value;
-        if (!csv.trim()) return;
-        send({ type: "settings_import_csv", csv });
-        document.getElementById("csvInput").value = "";
-      });
-
-      document.getElementById("saveSiteCssBtn").addEventListener("click", () => {
-        const host = document.getElementById("siteCssHost").value.trim().toLowerCase();
-        const css = document.getElementById("siteCssBody").value;
-        if (!host) {
-          setStatus("siteCssStatus", "Enter a hostname (e.g. example.com).");
-          return;
-        }
-        send({ type: "settings_upsert_site_css", host, css });
-        setStatus("siteCssStatus", `Saved User-CSS for ${host}.`);
-      });
-
-      document.getElementById("defaultBrowserBtn").addEventListener("click", () => {
-        send({ type: "register_default_browser" });
-        setStatus("defaultBrowserStatus", "Opening Windows Default Apps…");
-      });
-
-      document.getElementById("checkUpdatesBtn").addEventListener("click", () => {
-        send({ type: "settings_check_updates" });
-      });
-
-      document.getElementById("applyUpdateBtn").addEventListener("click", () => {
-        send({ type: "settings_apply_update" });
-      });
-
-      document.getElementById("copyMcpCmdBtn").addEventListener("click", () => {
-        send({ type: "settings_copy_mcp_command" });
-        setStatus("agentCopyStatus", "Copied command to clipboard.");
-      });
-
-      document.getElementById("saveAgentBtn").addEventListener("click", () => {
-        send({
-          type: "settings_save_agent_config",
-          agentEnabled: document.getElementById("agentEnabled").checked,
-          agentReadOnly: document.getElementById("agentMode").value === "read_only",
-          agentAllowEval: document.getElementById("agentAllowEval").checked,
-          agentAllowFileUrls: document.getElementById("agentAllowFileUrls").checked,
-        });
-      });
-
-      document.getElementById("revokeAllAgentBtn").addEventListener("click", () => {
-        send({ type: "settings_revoke_all_agent_tabs" });
+        toast("Gestures reset");
       });
 
       const MACRO_STEP_TYPES = [
@@ -1257,135 +1294,80 @@
       ];
 
       function addMacroStepRow(step) {
-        const container = document.getElementById("macroStepsContainer");
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;gap:6px;align-items:center;";
-        const sel = document.createElement("select");
-        sel.style.width = "195px";
-        MACRO_STEP_TYPES.forEach(([k, label]) => {
-          const opt = document.createElement("option");
-          opt.value = k; opt.textContent = label;
-          if (step && step.type === k) opt.selected = true;
-          sel.appendChild(opt);
-        });
-        const valInput = document.createElement("input");
-        valInput.type = "text";
-        valInput.style.flex = "1";
-        function syncInput() {
+        const row = make("div", "step");
+        const sel = make("select");
+        sel.setAttribute("aria-label", "Step");
+        MACRO_STEP_TYPES.forEach(([value, label]) => sel.add(new Option(label, value)));
+        if (step) sel.value = step.type;
+        const input = make("input", "grow");
+        input.type = "text";
+        function sync() {
           const def = MACRO_STEP_TYPES.find((t) => t[0] === sel.value);
-          if (!def || !def[2]) {
-            valInput.style.display = "none";
-            valInput.value = "";
-          } else {
-            valInput.style.display = "";
-            valInput.placeholder = def[3];
-            if (step && step.type === sel.value && step[def[2]] !== undefined) {
-              valInput.value = step[def[2]];
-            }
-          }
+          input.hidden = !def?.[2];
+          input.value = (def?.[2] && step?.type === sel.value && step[def[2]]) || "";
+          input.placeholder = def?.[3] || "";
+          input.setAttribute("aria-label", def?.[3] || "Value");
         }
-        sel.addEventListener("change", syncInput);
-        syncInput();
-        const rmBtn = document.createElement("button");
-        rmBtn.className = "btn btn-ghost btn-sm";
-        rmBtn.textContent = "✕";
-        rmBtn.addEventListener("click", () => row.remove());
-        row.appendChild(sel); row.appendChild(valInput); row.appendChild(rmBtn);
-        container.appendChild(row);
+        sel.addEventListener("change", sync);
+        sync();
+        const rm = button("Remove", () => row.remove());
+        row.append(sel, input, rm);
+        $("macroStepsContainer").append(row);
       }
-
       function clearMacroEditor() {
-        document.getElementById("macroEditorTitle").textContent = "New Macro";
-        document.getElementById("macroEditId").value = "";
-        document.getElementById("macroName").value = "";
-        document.getElementById("macroGesture").value = "";
-        document.getElementById("macroDesc").value = "";
-        document.getElementById("macroStepsContainer").innerHTML = "";
+        $("macroEditorTitle").textContent = "New macro";
+        ["macroEditId", "macroName", "macroGesture", "macroDesc"].forEach((id) => ($(id).value = ""));
+        $("macroStepsContainer").replaceChildren();
         setStatus("macroStatus", "");
       }
-
       function loadMacroIntoEditor(m) {
         clearMacroEditor();
-        document.getElementById("macroEditorTitle").textContent = `Edit Macro: ${m.name}`;
-        document.getElementById("macroEditId").value = m.id || "";
-        document.getElementById("macroName").value = m.name || "";
-        document.getElementById("macroGesture").value = m.gesture || "";
-        document.getElementById("macroDesc").value = m.description || "";
-        (m.steps || []).forEach((st) => addMacroStepRow(st));
-        document.getElementById("macroName").focus();
+        $("macroEditorTitle").textContent = `Edit ${m.name}`;
+        $("macroEditId").value = m.id || "";
+        $("macroName").value = m.name || "";
+        $("macroGesture").value = m.gesture || "";
+        $("macroDesc").value = m.description || "";
+        (m.steps || []).forEach(addMacroStepRow);
+        $("macroName").focus();
       }
-
-      document.getElementById("addMacroStepBtn").addEventListener("click", () => addMacroStepRow(null));
-      document.getElementById("clearMacroEditorBtn").addEventListener("click", clearMacroEditor);
-      document.getElementById("openMacrosTomlBtn").addEventListener("click", () => send({ type: "settings_open_macros_toml" }));
-      document.getElementById("startRecordingBtn").addEventListener("click", () => send({ type: "settings_start_recording" }));
-      document.getElementById("autoFormatJsonMd").addEventListener("change", (e) => {
-        send({ type: "settings_set_auto_format", enabled: !!e.target.checked });
-      });
-      document.getElementById("saveMacroBtn").addEventListener("click", () => {
-        const name = document.getElementById("macroName").value.trim();
-        if (!name) {
-          setStatus("macroStatus", "Enter a macro name.");
-          return;
-        }
-        const steps = [];
-        document.querySelectorAll("#macroStepsContainer > div").forEach((row) => {
+      onClick("addMacroStepBtn", () => addMacroStepRow(null));
+      onClick("clearMacroEditorBtn", clearMacroEditor);
+      onClick("openMacrosTomlBtn", () => send({ type: "settings_open_macros_toml" }));
+      onClick("startRecordingBtn", () => send({ type: "settings_start_recording" }));
+      onClick("saveMacroBtn", () => {
+        const name = $("macroName").value.trim();
+        if (!name) return setStatus("macroStatus", "Enter a name.");
+        const steps = [...$("macroStepsContainer").children].map((row) => {
           const type = row.querySelector("select").value;
-          const val = row.querySelector("input").value.trim();
           const def = MACRO_STEP_TYPES.find((t) => t[0] === type);
-          const obj = { type };
-          if (def && def[2]) obj[def[2]] = val;
-          steps.push(obj);
+          return def?.[2] ? { type, [def[2]]: row.querySelector("input").value.trim() } : { type };
         });
-        if (!steps.length) {
-          setStatus("macroStatus", "Add at least one step.");
-          return;
-        }
+        if (!steps.length) return setStatus("macroStatus", "Add at least one step.");
         send({
           type: "settings_save_macro",
           macroData: {
-            id: document.getElementById("macroEditId").value.trim(),
+            id: $("macroEditId").value.trim(),
             name,
-            description: document.getElementById("macroDesc").value.trim(),
-            gesture: document.getElementById("macroGesture").value.trim(),
+            description: $("macroDesc").value.trim(),
+            gesture: $("macroGesture").value.trim(),
             steps,
           },
         });
         clearMacroEditor();
-        setStatus("macroStatus", `Saved "${name}".`);
+        toast("Macro saved");
       });
-
-      function activateSection(sec, instant) {
-        if (!sec) return;
-        const navBtn = document.querySelector(`.nav-item[data-sec="${sec}"]`);
-        const secEl = document.getElementById(`sec-${sec}`);
-        if (!navBtn || !secEl) return;
-        document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b === navBtn));
-        document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s === secEl));
-        positionNavIndicator(!!instant);
-      }
-
-      if (location.hash && location.hash.length > 1) {
-        activateSection(location.hash.slice(1), true);
-      }
 
       window.chrome?.webview?.addEventListener("message", (event) => {
         try {
           const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
           if (msg.type === "settings_state") renderAll(msg);
-          else if (msg.type === "open_settings_section" && msg.section) {
-            activateSection(msg.section, false);
-          } else if (msg.type === "open_site_css" && msg.host) {
-            activateSection("sites", false);
-            document.getElementById("siteCssHost").value = msg.host;
-            document.getElementById("siteCssBody").value = msg.css || "";
-            document.getElementById("siteCssBody").focus();
-          } else if (msg.type === "settings_status") {
-            setStatus(msg.target, msg.text);
-          }
+          else if (msg.type === "open_settings_section") openTarget(msg.section);
+          else if (msg.type === "open_site_css" && msg.host) editSiteCss(msg.host, msg.css);
+          else if (msg.type === "settings_status") setStatus(msg.target, msg.text);
         } catch (_) {}
       });
 
+      showSection("general");
       send({ type: "settings_ready" });
     })();
   </script>

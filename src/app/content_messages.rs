@@ -281,6 +281,23 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
                 enqueue_event(AppEvent::SettingsSaveGestures(gestures));
             }
         }
+        "settings_save_downloads" => {
+            let d = Config::default();
+            enqueue_event(AppEvent::SettingsSaveDownloads {
+                ask: msg.download_ask.unwrap_or(d.download_ask),
+                torrent_down_kbps: msg.torrent_down_kbps.unwrap_or(d.torrent_down_kbps),
+                torrent_up_kbps: msg.torrent_up_kbps.unwrap_or(d.torrent_up_kbps),
+                torrent_seeding: msg.torrent_seeding.unwrap_or(d.torrent_seeding),
+                torrent_peers: msg.torrent_peers.unwrap_or(d.torrent_peers),
+            });
+        }
+        "settings_pick_folder" => enqueue_event(AppEvent::SettingsPickFolder {
+            torrents: msg.folder.as_deref() == Some("torrents"),
+        }),
+        "settings_reset_folder" => enqueue_event(AppEvent::SettingsResetFolder {
+            torrents: msg.folder.as_deref() == Some("torrents"),
+        }),
+        "settings_open_passwords" => enqueue_event(AppEvent::OpenPasswords),
         "settings_reset_gestures" => enqueue_event(AppEvent::SettingsResetGestures),
         "settings_set_gestures_enabled" => {
             if let Some(en) = msg.enabled {
@@ -617,6 +634,10 @@ mod tests {
         for msg in [
             r#"{"type":"downloads_open_file","path":"calc.exe"}"#,
             r#"{"type":"settings_save_agent_config"}"#,
+            r#"{"type":"settings_open_passwords"}"#,
+            r#"{"type":"settings_save_downloads"}"#,
+            r#"{"type":"settings_pick_folder"}"#,
+            r#"{"type":"settings_reset_folder"}"#,
             r#"{"type":"history_search_text"}"#,
             r#"{"type":"extensions_install_cws","input":"x"}"#,
             r#"{"type":"gesture","type":"history_clear_all"}"#,
