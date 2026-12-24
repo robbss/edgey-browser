@@ -129,6 +129,12 @@ pub fn resolve_input(raw: &str) -> String {
 }
 
 fn resolve_non_keyword(trimmed: &str) -> String {
+    // Default: Google search
+    resolve_direct(trimmed).unwrap_or_else(|| google_search_url(trimmed))
+}
+
+/// Resolves input that is itself an address (URL, magnet link, file path, domain), if it is one.
+fn resolve_direct(trimmed: &str) -> Option<String> {
     // Explicit scheme
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -138,7 +144,7 @@ fn resolve_non_keyword(trimmed: &str) -> String {
         || lower.starts_with("chrome-extension://")
         || lower.starts_with("magnet:")
     {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
 
     // Local Windows drive or UNC file path
@@ -149,41 +155,26 @@ fn resolve_non_keyword(trimmed: &str) -> String {
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     if is_win_drive || trimmed.starts_with("\\\\") {
         if let Ok(url) = Url::from_file_path(trimmed) {
-            return url.into();
+            return Some(url.into());
         }
     }
 
     // No whitespace -> check for localhost / IP / domain
     if !trimmed.contains(char::is_whitespace) {
         if is_localhost_or_loopback(&lower) {
-            return format!("http://{trimmed}");
+            return Some(format!("http://{trimmed}"));
         }
         if looks_like_domain(trimmed) {
-            return format!("https://{trimmed}");
+            return Some(format!("https://{trimmed}"));
         }
     }
-
-    // Default: Google search
-    google_search_url(trimmed)
+    None
 }
 
 /// Returns true if `raw` resolves directly as a URL/domain rather than a search query.
 pub fn is_direct_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
-        || lower.starts_with("edgey://")
-        || lower.starts_with("chrome-extension://")
-    {
-        return true;
-    }
-    !trimmed.contains(char::is_whitespace)
-        && (is_localhost_or_loopback(&lower) || looks_like_domain(trimmed))
+    !trimmed.is_empty() && resolve_direct(trimmed).is_some()
 }
 
 pub fn extract_host(url_str: &str) -> String {
@@ -525,7 +516,7 @@ pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let _ = url.query()?;
+    let query = url.query()?.to_string();
     const EXACT_TRACKERS: &[&str] = &[
         "fbclid",
         "gclid",
@@ -538,7 +529,6 @@ pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
         "mc_eid",
         "igshid",
         "igsh",
-        "si",
         "_hsenc",
         "_hsmi",
         "mkt_tok",
@@ -546,28 +536,27 @@ pub fn strip_tracking_params(raw_url: &str) -> Option<String> {
         "oly_enc_id",
         "oly_anon_id",
     ];
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            !(kl.starts_with("utm_") || EXACT_TRACKERS.contains(&kl.as_str()))
-        })
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let orig_count = url.query_pairs().count();
-    if kept.len() == orig_count {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let si_is_tracker = ["youtube.com", "youtu.be", "youtube-nocookie.com", "spotify.com"]
+        .iter()
+        .any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')));
+    let is_tracker = |segment: &str| {
+        let key = url::form_urlencoded::parse(segment.as_bytes())
+            .next()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .unwrap_or_default();
+        key.starts_with("utm_")
+            || EXACT_TRACKERS.contains(&key.as_str())
+            || (key == "si" && si_is_tracker)
+    };
+    // Work on the raw segments so the remaining parameters stay byte for byte the same.
+    let segments: Vec<&str> = query.split('&').collect();
+    let kept: Vec<&str> = segments.iter().copied().filter(|s| !is_tracker(s)).collect();
+    if kept.len() == segments.len() {
         return None;
     }
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        let mut ser = url.query_pairs_mut();
-        ser.clear();
-        for (k, v) in kept {
-            ser.append_pair(&k, &v);
-        }
-        drop(ser);
-    }
+    let kept = kept.join("&");
+    url.set_query((!kept.is_empty()).then_some(kept.as_str()));
     Some(url.into())
 }
 
@@ -839,6 +828,9 @@ mod tests {
         assert_eq!(resolve_input("192.168.1.1"), "https://192.168.1.1");
         assert!(is_direct_url("github.com"));
         assert!(!is_direct_url("rust webview2"));
+        assert!(is_direct_url("magnet:?xt=urn:btih:deadbeef"));
+        assert!(is_direct_url(r"C:\docs\my page.html"));
+        assert!(is_direct_url(r"\\server\share\page.html"));
     }
 
     #[test]
@@ -960,6 +952,12 @@ mod tests {
         assert_eq!(
             strip_tracking_params("https://example.com/search?q=rust&page=2"),
             None
+        );
+        // `si` is only a tracker on some sites, and other parameters keep their exact encoding.
+        assert_eq!(strip_tracking_params("https://example.com/list?si=50&page=2"), None);
+        assert_eq!(
+            strip_tracking_params("https://example.com/a?q=x%20y&flag&utm_source=n&sig=a%2Bb"),
+            Some("https://example.com/a?q=x%20y&flag&sig=a%2Bb".to_string())
         );
     }
 

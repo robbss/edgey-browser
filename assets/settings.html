@@ -639,10 +639,16 @@
         actionSel.appendChild(opt);
       });
 
+      function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g, c => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        }[c]));
+      }
+
       function send(msg) {
         try {
           if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage(JSON.stringify(msg));
+            window.chrome.webview.postMessage("__EDGEY_TOKEN__" + JSON.stringify(msg));
           }
         } catch (_) {}
       }
@@ -706,7 +712,7 @@
         }
         entries.forEach(([stroke, action]) => {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td class="mono">${stroke}</td><td>${actionLabel(action)}</td><td></td>`;
+          tr.innerHTML = `<td class="mono">${esc(stroke)}</td><td>${esc(actionLabel(action))}</td><td></td>`;
           const del = document.createElement("button");
           del.className = "btn btn-ghost btn-sm";
           del.textContent = "Remove";
@@ -774,7 +780,7 @@
           s.config.https_exceptions.forEach((h) => {
             const p = document.createElement("div");
             p.className = "pill";
-            p.innerHTML = `<span class="mono">${h}</span>`;
+            p.innerHTML = `<span class="mono">${esc(h)}</span>`;
             const rm = document.createElement("button");
             rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Remove";
             rm.addEventListener("click", () => send({ type: "settings_remove_https_exception", host: h }));
@@ -793,7 +799,7 @@
         kb.innerHTML = "";
         (s.keywords || []).forEach((k) => {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td class="mono">${k.keyword}</td><td>${k.name}</td><td class="mono" style="color:#9aa3b2;">${k.url_template}</td><td></td>`;
+          tr.innerHTML = `<td class="mono">${esc(k.keyword)}</td><td>${esc(k.name)}</td><td class="mono" style="color:#9aa3b2;">${esc(k.url_template)}</td><td></td>`;
           const del = document.createElement("button");
           del.className = "btn btn-ghost btn-sm"; del.textContent = "Delete";
           del.addEventListener("click", () => send({ type: "settings_delete_keyword", keyword: k.keyword }));
@@ -815,7 +821,7 @@
         (s.filterFiles || []).forEach(([name, bytes]) => {
           const p = document.createElement("div");
           p.className = "pill";
-          p.innerHTML = `<span class="mono">${name}</span><span class="mono hint">${(bytes / 1024).toFixed(1)} KB</span>`;
+          p.innerHTML = `<span class="mono">${esc(name)}</span><span class="mono hint">${(bytes / 1024).toFixed(1)} KB</span>`;
           ff.appendChild(p);
         });
         document.getElementById("blockCookieBanners").checked = !!s.config.adblock_block_cookie_banners;
@@ -827,7 +833,7 @@
           s.pausedHosts.forEach((h) => {
             const p = document.createElement("div");
             p.className = "pill";
-            p.innerHTML = `<span class="mono">${h}</span>`;
+            p.innerHTML = `<span class="mono">${esc(h)}</span>`;
             const rm = document.createElement("button");
             rm.className = "btn btn-ghost btn-sm"; rm.textContent = "Resume";
             rm.addEventListener("click", () => send({ type: "settings_resume_host", host: h }));
@@ -1072,7 +1078,7 @@
           s.detectedBrowsers.forEach((b) => {
             const p = document.createElement("div");
             p.className = "pill";
-            p.innerHTML = `<div><div class="label">${b.name}</div><div class="hint mono">${b.bookmarks_path}</div></div>`;
+            p.innerHTML = `<div><div class="label">${esc(b.name)}</div><div class="hint mono">${esc(b.bookmarks_path)}</div></div>`;
             const btn = document.createElement("button");
             btn.className = "btn btn-primary btn-sm"; btn.textContent = "Import Bookmarks";
             btn.addEventListener("click", () => {

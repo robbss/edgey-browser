@@ -1,6 +1,51 @@
 use super::*;
 
-pub fn parse_content_message(tab_id: u64, raw: &str) {
+/// Messages that the scripts Edgey injects into websites may send. The website itself can send
+/// these too, so nothing here may reach files, settings or stored data without the user.
+const PAGE_MESSAGES: &[&str] = &[
+    "split_scroll_sync",
+    "bg_open_hint",
+    "gesture",
+    "video_progress",
+    "session_cookies_dirty",
+    "vault_capture",
+    "vault_field_focus",
+    "vault_field_blur",
+    "zapper_add_rule",
+    "recorder_step",
+    "recorder_stop",
+    "recorder_cancel",
+    "index_page_text",
+];
+
+/// Extra messages for the Chrome Web Store, where Edgey adds its own install buttons.
+const WEB_STORE_MESSAGES: &[&str] = &[
+    "extensions_cws_get_state",
+    "extensions_install_cws",
+    "extensions_remove",
+];
+
+fn is_page_message_allowed(raw: &str, source: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Kind {
+        #[serde(rename = "type")]
+        msg_type: String,
+    }
+    let Ok(kind) = serde_json::from_str::<Kind>(raw) else {
+        return false;
+    };
+    PAGE_MESSAGES.contains(&kind.msg_type.as_str())
+        || (WEB_STORE_MESSAGES.contains(&kind.msg_type.as_str())
+            && source.starts_with("https://")
+            && is_cws_url(source))
+}
+
+pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
+    let raw = match raw.strip_prefix(crate::webview::internal_page_token()) {
+        Some(internal) => internal,
+        None if is_page_message_allowed(raw, source) => raw,
+        None => return,
+    };
     if raw.contains("\"split_scroll_sync\"") {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
             if v.get("type").and_then(|t| t.as_str()) == Some("split_scroll_sync") {
@@ -130,6 +175,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
         "video_progress" => {
             if let (Some(url), Some(time_secs)) = (msg.url, msg.time) {
                 enqueue_event(AppEvent::VideoProgress {
+                    tab_id,
                     url,
                     time_secs,
                     duration_secs: msg.duration.unwrap_or(0),
@@ -172,6 +218,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 if !password.is_empty() {
                     enqueue_event(AppEvent::VaultCapture {
                         tab_id,
+                        source_url: source.to_string(),
                         username: msg.username.unwrap_or_default(),
                         password,
                     });
@@ -467,6 +514,11 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
                 enqueue_event(AppEvent::CopyText(text));
             }
         }
+        "passwords_copy_secret" => {
+            if let Some(text) = msg.text {
+                enqueue_event(AppEvent::CopySecretText(text));
+            }
+        }
         "recorder_step" => {
             if let Some(step) = msg.step {
                 enqueue_event(AppEvent::RecorderStepReceived { tab_id, step });
@@ -522,6 +574,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
         "index_page_text" => {
             if let (Some(url), Some(text)) = (msg.url, msg.text) {
                 enqueue_event(AppEvent::IndexPageText {
+                    tab_id,
                     url,
                     title: msg.title.unwrap_or_default(),
                     text,
@@ -552,3 +605,27 @@ pub fn parse_content_message(tab_id: u64, raw: &str) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websites_cannot_send_privileged_messages() {
+        let site = "https://evil.example/";
+        let store = "https://chromewebstore.google.com/detail/x";
+        assert!(is_page_message_allowed(r#"{"type":"gesture"}"#, site));
+        for msg in [
+            r#"{"type":"downloads_open_file","path":"calc.exe"}"#,
+            r#"{"type":"settings_save_agent_config"}"#,
+            r#"{"type":"history_search_text"}"#,
+            r#"{"type":"extensions_install_cws","input":"x"}"#,
+            r#"{"type":"gesture","type":"history_clear_all"}"#,
+            "not json",
+        ] {
+            assert!(!is_page_message_allowed(msg, site), "{msg}");
+            assert!(!is_page_message_allowed(msg, "about:blank"), "{msg}");
+        }
+        assert!(is_page_message_allowed(r#"{"type":"extensions_install_cws"}"#, store));
+        assert!(!is_page_message_allowed(r#"{"type":"extensions_pick_unpacked"}"#, store));
+    }
+}

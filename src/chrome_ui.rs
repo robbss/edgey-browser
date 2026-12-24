@@ -773,10 +773,20 @@ pub fn paint_window_d2d(
 
                 let fav_x = if pinned { tr.0 + 10.0 } else { tr.0 + 9.0 };
                 let fav_y = 10.5;
-                if sleeping {
-                    ctx.stroke_rounded(fav_x + 1.0, fav_y + 1.0, fav_x + 15.0, fav_y + 15.0, 7.0, rgb_f(100, 116, 139), 1.2);
-                } else if let Some(bmp) = ui.bitmaps.get_or_decode(rt, &shared, fav) {
-                    ctx.draw_bitmap(&bmp, fav_x, fav_y, fav_x + 16.0, fav_y + 16.0, 1.0);
+                let bmp = if sleeping {
+                    ui.bitmaps.get_or_decode_grayscale(rt, &shared, fav)
+                } else {
+                    ui.bitmaps.get_or_decode(rt, &shared, fav)
+                };
+                if let Some(bmp) = bmp {
+                    ctx.draw_bitmap(
+                        &bmp,
+                        fav_x,
+                        fav_y,
+                        fav_x + 16.0,
+                        fav_y + 16.0,
+                        if sleeping { 0.60 } else { 1.0 },
+                    );
                 } else {
                     let ch = title
                         .chars()
@@ -791,7 +801,13 @@ pub fn paint_window_d2d(
                         fav_x + 16.0,
                         fav_y + 16.0,
                         3.0,
-                        if is_active { rgba(255, 255, 255, 0.13) } else { rgba(255, 255, 255, 0.06) },
+                        if sleeping {
+                            rgba(255, 255, 255, 0.04)
+                        } else if is_active {
+                            rgba(255, 255, 255, 0.13)
+                        } else {
+                            rgba(255, 255, 255, 0.06)
+                        },
                     );
                     ctx.draw_text(
                         &letter,
@@ -800,7 +816,13 @@ pub fn paint_window_d2d(
                         fav_y,
                         fav_x + 16.0,
                         fav_y + 16.0,
-                        if is_active { rgb_f(248, 250, 252) } else { rgb_f(203, 213, 225) },
+                        if sleeping {
+                            rgba(148, 163, 184, 0.55)
+                        } else if is_active {
+                            rgb_f(248, 250, 252)
+                        } else {
+                            rgb_f(203, 213, 225)
+                        },
                     );
                 }
 

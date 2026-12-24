@@ -5,6 +5,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/edgey.ico");
 
+    // The engine cache format depends on the adblock crate version (see `compute_filters_stamp`).
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let lock = fs::read_to_string("Cargo.lock").unwrap_or_default();
+    let adblock_version = lock
+        .lines()
+        .skip_while(|l| l.trim() != "name = \"adblock\"")
+        .nth(1)
+        .and_then(|l| l.split('"').nth(1))
+        .unwrap_or("unknown");
+    println!("cargo:rustc-env=EDGEY_ADBLOCK_VERSION={adblock_version}");
+
     let icon_path = Path::new("assets/edgey.ico");
     if let Some(parent) = icon_path.parent() {
         let _ = fs::create_dir_all(parent);

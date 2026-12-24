@@ -293,7 +293,7 @@ pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::Overlay
                     .iter()
                     .any(|h| h.eq_ignore_ascii_case(&host));
             let pref = if !host.is_empty() {
-                st.storage.get_site_prefs(&host)
+                st.site_prefs(&host)
             } else {
                 None
             };
@@ -1661,6 +1661,7 @@ pub(super) fn execute_overlay_action(
                 st.config.save(&st.config_path);
                 st.config.https_only
             };
+            sync_settings_across_windows(state_rc);
             push_toast(
                 state_rc,
                 if enabled {
@@ -1678,6 +1679,7 @@ pub(super) fn execute_overlay_action(
                 st.config.save(&st.config_path);
                 st.config.doh_preset.display_name()
             };
+            sync_settings_across_windows(state_rc);
             push_toast(state_rc, &format!("DoH: {name} (restart to apply)"));
             broadcast_settings_state(state_rc);
         }
@@ -1685,6 +1687,7 @@ pub(super) fn execute_overlay_action(
         OverlayAction::ClearHistory => {
             state_rc.borrow().storage.clear_history();
             push_history_state(state_rc);
+            broadcast_speed_dial(state_rc);
             push_toast(state_rc, "History cleared");
         }
         OverlayAction::OpenGesturesConfig => {
@@ -1746,9 +1749,9 @@ pub(super) fn execute_overlay_action(
         }
         OverlayAction::GenerateAndFillPassword => {
             let pw = generate_password(20, false);
-            copy_to_clipboard(&pw);
+            copy_secret_to_clipboard(&pw);
             if let Some(wv) = active_webview(state_rc) {
-                execute_autofill(&wv, "", &pw);
+                execute_autofill(&wv, &crate::webview::live_source(&wv), "", &pw);
             }
             push_toast(state_rc, "Generated & copied password");
         }

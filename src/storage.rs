@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -703,7 +703,7 @@ impl Storage {
             .is_ok()
     }
 
-    fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+    pub(crate) fn set_meta(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![key, value],
@@ -711,12 +711,22 @@ impl Storage {
         Ok(())
     }
 
-    pub fn get_meta(&self, key: &str) -> Option<String> {
+    /// Like `get_meta`, but keeps a read error apart from a missing row.
+    pub fn try_get_meta(&self, key: &str) -> rusqlite::Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
                 r.get(0)
             })
-            .ok()
+            .optional()
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.try_get_meta(key).ok().flatten()
+    }
+
+    pub fn has_vault_credentials(&self) -> rusqlite::Result<bool> {
+        self.conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM vault_credentials)", [], |r| r.get(0))
     }
 
     pub fn set_meta_value(&self, key: &str, value: &str) {
@@ -880,8 +890,32 @@ impl Storage {
     }
 
     pub fn clear_history(&self) {
-        let _ = self.conn.execute("DELETE FROM history", []);
-        let _ = self.conn.execute("DELETE FROM history_pages", []);
+        if let Err(e) = self.try_clear_history() {
+            eprintln!("Clearing history failed: {e}");
+        }
+    }
+
+    fn try_clear_history(&self) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for table in ["history", "history_pages", "closed_tabs", "video_resume"] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        // Keep only the favicons that bookmarks and Speed Dial still show.
+        let keep: std::collections::HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT url FROM bookmarks UNION SELECT url FROM speed_dial")?;
+            let urls = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            urls.map(|u| u.map(|u| crate::omnibox::extract_host(&u)))
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let hosts: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT host FROM host_favicons")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for host in hosts.iter().filter(|h| !keep.contains(*h)) {
+            tx.execute("DELETE FROM host_favicons WHERE host = ?1", params![host])?;
+        }
+        tx.commit()
     }
 
     pub fn delete_history_url(&self, url: &str) {
@@ -2739,8 +2773,15 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].url, "https://sqlite.org/fts5.html");
 
+        db.push_closed_tab("https://sqlite.org/fts5.html", "FTS5");
+        db.toggle_bookmark("https://kept.example/", "Kept");
+        db.upsert_host_favicon("kept.example", "data:image/png;base64,AA");
+        db.upsert_host_favicon("sqlite.org", "data:image/png;base64,AA");
         db.clear_history();
         assert!(db.search_history("", 10).is_empty());
+        assert!(db.pop_closed_tab().is_none());
+        assert!(db.has_host_favicon("kept.example"));
+        assert!(!db.has_host_favicon("sqlite.org"));
     }
 
     #[test]

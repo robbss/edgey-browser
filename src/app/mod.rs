@@ -485,6 +485,7 @@ pub enum AppEvent {
     VaultAutofillActive,
     VaultCapture {
         tab_id: u64,
+        source_url: String,
         username: String,
         password: String,
     },
@@ -525,6 +526,14 @@ pub enum AppEvent {
     DownloadCancel(u64),
     DownloadOpenFile(String),
     AddTorrentSource(String),
+    /// A page offered a torrent: ask before joining the swarm and writing to Downloads.
+    ConfirmTorrent(String),
+    PopupRequested {
+        opener_tab_id: u64,
+        popup: Rc<crate::webview::PendingPopup>,
+        activate: bool,
+    },
+    TorrentAddFailed(String),
     AddTorrentBytes {
         filename: String,
         bytes: Vec<u8>,
@@ -652,6 +661,11 @@ pub enum AppEvent {
     WindowToggleMaximize,
     WindowClose,
     // Tab WebView updates
+    /// A new page began to show (`loaded: false`) or its content is there (`loaded: true`).
+    TabPageBackground {
+        tab_id: u64,
+        loaded: bool,
+    },
     TabNavigationStarting {
         tab_id: u64,
     },
@@ -688,6 +702,7 @@ pub enum AppEvent {
         shift: bool,
         context: GestureContextPayload,
     },
+    CopySecretText(String),
     CopyText(String),
     // Workspaces & Custom Context Menus
     SwitchWorkspace(i64),
@@ -793,6 +808,7 @@ pub enum AppEvent {
     },
     ToggleBrowserFullscreen,
     VideoProgress {
+        tab_id: u64,
         url: String,
         time_secs: i64,
         duration_secs: i64,
@@ -885,6 +901,7 @@ pub enum AppEvent {
     },
     // Full-Text History Search & Backup
     IndexPageText {
+        tab_id: u64,
         url: String,
         title: String,
         text: String,
@@ -1054,6 +1071,16 @@ pub struct Tab {
     pub cert_info: Option<crate::cert::CertificateInfo>,
     pub session_override: Option<TabSessionOverride>,
     pub viewer_payload: Option<String>,
+    /// Set until the tab's webview exists and can be handed to the page that opened it.
+    pub pending_popup: Option<Rc<crate::webview::PendingPopup>>,
+    pub opened_as_popup: bool,
+}
+
+impl Tab {
+    /// Guest tabs are private even inside a normal window, so nothing from them may be stored.
+    pub fn is_guest(&self) -> bool {
+        matches!(self.session_override, Some(TabSessionOverride::GuestPrivate))
+    }
 }
 
 #[derive(Serialize)]
@@ -1260,6 +1287,32 @@ struct RawContentMessage {
     domain: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrivateSitePref {
+    auto_dark: Option<bool>,
+    disable_js: Option<bool>,
+}
+
+impl AppState {
+    /// Stored preferences for `host`, with the in-memory choices from private browsing on top.
+    fn site_prefs(&self, host: &str) -> Option<crate::storage::SitePref> {
+        let stored = self.storage.get_site_prefs(host);
+        let Some(private) = self.private_site_prefs.get(&host.trim().to_ascii_lowercase()) else {
+            return stored;
+        };
+        let mut pref = stored.unwrap_or_else(|| crate::storage::SitePref {
+            host: host.to_string(),
+            zoom_factor: 1.0,
+            custom_css: String::new(),
+            auto_dark: false,
+            disable_js: false,
+        });
+        pref.auto_dark = private.auto_dark.unwrap_or(pref.auto_dark);
+        pref.disable_js = private.disable_js.unwrap_or(pref.disable_js);
+        Some(pref)
+    }
+}
+
 pub struct AppState {
     pub hwnd: HWND,
     pub dpi: u32,
@@ -1276,7 +1329,6 @@ pub struct AppState {
     pub speed_dial_recent: Vec<crate::speed_dial_ui::ContinueItem>,
     pub overlay_hwnd: HWND,
     pub overlay_ui: crate::overlay_ui::OverlayUiState,
-    pub cookies_restored: bool,
     pub overlay_mode: OverlayMode,
     pub active_menu_kind: ActiveMenuKind,
     pub overlay_opened_at: Instant,
@@ -1311,6 +1363,8 @@ pub struct AppState {
     pub save_session_enabled: bool,
     pub filters_dir: PathBuf,
     pub config: Config,
+    /// Auto-dark and JavaScript choices made in a private window or guest tab. Never stored.
+    pub private_site_prefs: std::collections::HashMap<String, PrivateSitePref>,
     pub config_path: PathBuf,
     pub storage: Rc<Storage>,
     pub update_status: crate::updater::UpdateStatus,
@@ -1363,6 +1417,7 @@ pub struct AppState {
 }
 
 pub enum BgEvent {
+    TorrentAddFailed(String),
     VaultAuthCompleted {
         ok: bool,
         pending_action: PendingVaultAction,
@@ -1493,6 +1548,8 @@ pub fn clear_shared_env() {
     SHARED_ENV.with(|s| {
         *s.borrow_mut() = None;
     });
+    // Session cookies die with the browser process, so the next one restores them again.
+    COOKIES_RESTORED.with(|r| r.borrow_mut().clear());
 }
 
 fn resolve_default_hwnd() -> isize {
@@ -1701,7 +1758,7 @@ pub fn check_site_disable_js(uri: &str) -> bool {
         state_rc
             .try_borrow()
             .ok()
-            .and_then(|st| st.storage.get_site_prefs(&host).map(|p| p.disable_js))
+            .and_then(|st| st.site_prefs(&host).map(|p| p.disable_js))
             .unwrap_or(false)
     })
     .unwrap_or(false)
@@ -1716,20 +1773,30 @@ pub fn check_site_auto_dark(uri: &str) -> bool {
         state_rc
             .try_borrow()
             .ok()
-            .and_then(|st| st.storage.get_site_prefs(&host).map(|p| p.auto_dark))
+            .and_then(|st| st.site_prefs(&host).map(|p| p.auto_dark))
             .unwrap_or(false)
     })
     .unwrap_or(false)
 }
 
 fn list_auto_dark_hosts(st: &AppState) -> Vec<String> {
-    st.storage
+    let mut hosts: Vec<String> = st
+        .storage
         .list_site_prefs()
         .into_iter()
         .filter(|p| p.auto_dark)
         .map(|p| p.host.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty())
-        .collect()
+        .collect();
+    for (host, pref) in &st.private_site_prefs {
+        if let Some(dark) = pref.auto_dark {
+            hosts.retain(|h| h != host);
+            if dark {
+                hosts.push(host.clone());
+            }
+        }
+    }
+    hosts
 }
 
 fn sync_auto_dark_preload_all_tabs(state_rc: &Rc<RefCell<AppState>>) {
@@ -1847,6 +1914,7 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                     rates_json,
                     fetched_at,
                 },
+                BgEvent::TorrentAddFailed(error) => AppEvent::TorrentAddFailed(error),
                 BgEvent::TorrentsSnapshot(list) => AppEvent::TorrentsSnapshot(list),
                 BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
                 BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
@@ -2483,6 +2551,28 @@ struct DownloadsStatePayload {
     default_dir: String,
 }
 
+/// True when `path` belongs to a download or torrent that the Downloads page can list.
+fn is_known_download_path(st: &AppState, path: &str) -> bool {
+    !path.is_empty()
+        && (st.downloads.iter().any(|d| d.path == path)
+            || st.torrents.iter().any(|t| t.output_dir == path)
+            || st
+                .storage
+                .list_download_history(200)
+                .iter()
+                .any(|r| r.path == path))
+}
+
+/// Opens a file or folder with its default app, without a command shell in between.
+fn shell_open_path(path: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let file = windows_core::HSTRING::from(path);
+    unsafe {
+        ShellExecuteW(None, windows_core::w!("open"), &file, None, None, SW_SHOWNORMAL);
+    }
+}
+
 fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
     let (targets, payload) = {
         let st = state_rc.borrow();
@@ -2590,6 +2680,35 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
     };
     for wv in targets {
         post_json_to_webview(&wv, &payload);
+    }
+}
+
+/// Copies this window's settings to every other window. Each window has its own copy, and one that
+/// kept old values would act on them and write them back to disk with its next save.
+fn sync_settings_across_windows(state_rc: &Rc<RefCell<AppState>>) {
+    let (config, gestures, macros, agent_paused) = {
+        let st = state_rc.borrow();
+        (
+            st.config.clone(),
+            st.gestures.clone(),
+            st.macros.clone(),
+            st.agent_paused,
+        )
+    };
+    for w in all_window_states() {
+        if Rc::ptr_eq(&w, state_rc) {
+            continue;
+        }
+        if let Ok(mut s) = w.try_borrow_mut() {
+            s.config = config.clone();
+            s.gestures = gestures.clone();
+            s.macros = macros.clone();
+            s.agent_paused = agent_paused;
+        } else {
+            continue;
+        }
+        push_chrome_state(&w);
+        broadcast_settings_state(&w);
     }
 }
 
@@ -2771,9 +2890,11 @@ pub fn save_session_immediate(state_rc: &Rc<RefCell<AppState>>) {
             height: 820,
             maximized: false,
         });
+    // Guest tabs are left out: they would come back signed in with the normal profile.
     let items: Vec<(String, String, bool, bool, i64, i64)> = st
         .tabs
         .iter()
+        .filter(|t| !t.is_guest())
         .map(|t| {
             (
                 t.url.clone(),
@@ -2785,6 +2906,9 @@ pub fn save_session_immediate(state_rc: &Rc<RefCell<AppState>>) {
             )
         })
         .collect();
+    if items.is_empty() {
+        return;
+    }
     st.storage
         .save_window_session(&st.window_id, st.active_workspace_id, &placement, &items);
 }
@@ -2973,6 +3097,11 @@ fn handle_controller_failure(
         if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tid) {
             tab.is_creating = false;
             tab.creating_since = None;
+            if let Some(popup) = tab.pending_popup.take() {
+                if !popup.uri.is_empty() {
+                    tab.url = popup.uri.clone();
+                }
+            }
         }
     }
 
@@ -3177,7 +3306,11 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
                     }
                 }
                 if tab.controller.is_none() && !tab.is_creating {
-                    let is_default_profile = !has_override && !effective_private && effective_profile.is_none();
+                    // A popup needs a webview that was never navigated, so it can't use the spare.
+                    let is_default_profile = !has_override
+                        && !effective_private
+                        && effective_profile.is_none()
+                        && tab.pending_popup.is_none();
                     let mut spare_opt = if is_default_profile {
                         SPARE_POOL.with(|p| p.borrow_mut().0.take())
                     } else {
@@ -3291,6 +3424,17 @@ fn ensure_tab_loaded(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
             );
         }
         LoadPlan::None => {}
+    }
+}
+
+/// True when the active tab must not leave traces: a private window or a guest tab.
+fn in_private_context(st: &AppState) -> bool {
+    st.is_private || st.tabs.iter().any(|t| t.id == st.active_tab_id && t.is_guest())
+}
+
+fn set_tab_url(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, url: &str) {
+    if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
+        tab.url = url.to_string();
     }
 }
 
@@ -3575,6 +3719,8 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         cert_info: None,
         session_override: None,
         viewer_payload: None,
+        pending_popup: None,
+        opened_as_popup: false,
     }
 }
 
@@ -3895,11 +4041,13 @@ fn execute_browser_macro(state_rc: &Rc<RefCell<AppState>>, macro_id: &str) {
             }
             crate::macros::MacroStep::PauseAgent => {
                 state_rc.borrow_mut().agent_paused = true;
+                sync_settings_across_windows(state_rc);
                 push_chrome_state(state_rc);
                 broadcast_settings_state(state_rc);
             }
             crate::macros::MacroStep::ResumeAgent => {
                 state_rc.borrow_mut().agent_paused = false;
+                sync_settings_across_windows(state_rc);
                 push_chrome_state(state_rc);
                 broadcast_settings_state(state_rc);
             }
@@ -4124,10 +4272,15 @@ fn execute_gesture_action(
         }
         GestureAction::OpenLinkNewWindow => {
             if !context.url.is_empty() {
+                let is_private = {
+                    let st = state_rc.borrow();
+                    st.is_private
+                        || st.tabs.iter().any(|t| t.id == st.active_tab_id && t.is_guest())
+                };
                 let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
                     initial_url: context.url,
                     has_explicit_url: true,
-                    is_private: false,
+                    is_private,
                     force_new_window: true,
                     restore_window_id: None,
                     initial_pos: None,
@@ -4425,32 +4578,78 @@ fn copy_png_to_clipboard(png_bytes: &[u8], saved_path: Option<&std::path::Path>)
     });
 }
 
+const CF_UNICODETEXT: u32 = 13;
+
 fn copy_to_clipboard(text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    set_clipboard_data(&[(CF_UNICODETEXT, utf16_bytes(&wide))]);
+}
+
+/// Copies a password: kept out of clipboard history and cloud sync, and cleared after a delay
+/// unless something else was copied meanwhile.
+fn copy_secret_to_clipboard(text: &str) {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+        RegisterClipboardFormatW,
+    };
+    const CLEAR_AFTER: std::time::Duration = std::time::Duration::from_secs(45);
+
+    // The markers go first, so a clipboard monitor never sees the text without them.
+    let mut formats: Vec<(u32, Vec<u8>)> = [
+        windows_core::w!("ExcludeClipboardContentFromMonitorProcessing"),
+        windows_core::w!("CanIncludeInClipboardHistory"),
+        windows_core::w!("CanUploadToCloudClipboard"),
+    ]
+    .into_iter()
+    .map(|name| (unsafe { RegisterClipboardFormatW(name) }, vec![0u8; 4]))
+    .filter(|(fmt, _)| *fmt != 0)
+    .collect();
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    formats.push((CF_UNICODETEXT, utf16_bytes(&wide)));
+    if !set_clipboard_data(&formats) {
+        return;
+    }
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    std::thread::spawn(move || {
+        std::thread::sleep(CLEAR_AFTER);
+        unsafe {
+            if GetClipboardSequenceNumber() == seq && OpenClipboard(None).is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+        }
+    });
+}
+
+fn utf16_bytes(wide: &[u16]) -> Vec<u8> {
+    wide.iter().flat_map(|u| u.to_ne_bytes()).collect()
+}
+
+fn set_clipboard_data(formats: &[(u32, Vec<u8>)]) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
-    const CF_UNICODETEXT: u32 = 13;
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let byte_len = wide.len() * std::mem::size_of::<u16>();
-
     unsafe {
         if OpenClipboard(None).is_err() {
-            return;
+            return false;
         }
         let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
-            let ptr = GlobalLock(hmem) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+        for (format, bytes) in formats {
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                let ptr = GlobalLock(hmem) as *mut u8;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(*format, Some(HANDLE(hmem.0)));
+                }
             }
         }
         let _ = CloseClipboard();
     }
+    true
 }
 
 pub(super) fn read_clipboard_text() -> Option<String> {
@@ -4458,7 +4657,6 @@ pub(super) fn read_clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 
-    const CF_UNICODETEXT: u32 = 13;
     const MAX_CLIP_U16: usize = 20_000_000;
 
     unsafe {
@@ -4557,7 +4755,7 @@ pub(super) fn classify_clipboard_title(text: &str) -> &'static str {
 }
 
 fn maybe_snapshot_session_cookies(state_rc: &Rc<RefCell<AppState>>, min_interval_secs: u64) {
-    let target = {
+    let targets = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
@@ -4565,11 +4763,33 @@ fn maybe_snapshot_session_cookies(state_rc: &Rc<RefCell<AppState>>, min_interval
             return;
         }
         st.last_cookie_snapshot = Instant::now();
-        st.tabs.iter().find_map(|t| t.webview.clone())
+        session_cookie_sources(&st)
     };
-    if let Some(wv) = target {
-        crate::webview::snapshot_session_cookies_async(&wv);
+    for (profile, wv) in targets {
+        crate::webview::snapshot_session_cookies_async(&wv, profile);
     }
+}
+
+/// One loaded tab for each WebView2 profile in use. Guest tabs have nothing to save.
+pub fn session_cookie_sources(st: &AppState) -> Vec<(Option<String>, ICoreWebView2)> {
+    let mut out: Vec<(Option<String>, ICoreWebView2)> = Vec::new();
+    for tab in st.tabs.iter().filter(|t| !t.is_guest()) {
+        if let Some(ref wv) = tab.webview {
+            if !out.iter().any(|(p, _)| *p == tab.profile_name) {
+                out.push((tab.profile_name.clone(), wv.clone()));
+            }
+        }
+    }
+    out
+}
+
+thread_local! {
+    static COOKIES_RESTORED: RefCell<std::collections::HashSet<Option<String>>> = RefCell::default();
+}
+
+/// True the first time it is called for `profile` with the current WebView2 environment.
+fn claim_cookie_restore(profile: &Option<String>) -> bool {
+    COOKIES_RESTORED.with(|r| r.borrow_mut().insert(profile.clone()))
 }
 
 fn maybe_apply_video_resume(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
@@ -4580,7 +4800,7 @@ fn maybe_apply_video_resume(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
         if st.is_private {
             return;
         }
-        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id && !t.is_guest()) else {
             return;
         };
         if crate::storage::url_has_explicit_timestamp(&tab.url) {

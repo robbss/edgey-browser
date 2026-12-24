@@ -43,6 +43,7 @@ use webview2_com::{
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BrowserProcessExitedEventHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    ContentLoadingEventHandler, DOMContentLoadedEventHandler,
     ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DevToolsProtocolEventReceivedEventHandler,
@@ -98,9 +99,9 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
     received = true;
     pre.textContent = e.data;
     window.__edgeyViewerClipboard = true;
-    try { wv.postMessage(JSON.stringify({ type: "viewer_payload_ready" })); } catch (_) {}
+    try { wv.postMessage("__EDGEY_TOKEN__" + JSON.stringify({ type: "viewer_payload_ready" })); } catch (_) {}
   });
-  try { wv.postMessage(JSON.stringify({ type: "viewer_shell_ready" })); } catch (_) {}
+  try { wv.postMessage("__EDGEY_TOKEN__" + JSON.stringify({ type: "viewer_shell_ready" })); } catch (_) {}
 })();
 </script>
 </body>
@@ -574,6 +575,13 @@ pub fn claim_spare_webview(
     (spare.controller, spare.webview)
 }
 
+fn started_navigation_id(
+    args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationStartingEventArgs,
+) -> Option<u64> {
+    let mut id = 0u64;
+    unsafe { args.NavigationId(&mut id) }.is_ok().then_some(id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_webview_handlers(
     env_for_block: &ICoreWebView2Environment,
@@ -586,7 +594,7 @@ fn attach_webview_handlers(
     is_private: bool,
 ) {
     set_controller_visible(controller, false);
-    set_controller_bg_color(controller, 0x0c, 0x0e, 0x13);
+    set_page_background(controller, false);
     set_dark_color_scheme(webview);
     configure_content_settings(webview);
     register_accelerators_for(controller, owner_hwnd_cell.clone());
@@ -640,13 +648,26 @@ fn attach_webview_handlers(
             let mut pw = windows_core::PWSTR::null();
             if unsafe { args.TryGetWebMessageAsString(&mut pw) }.is_ok() {
                 let msg = take_pwstr(pw);
-                parse_content_message(tab_id, &msg);
+                let mut src = windows_core::PWSTR::null();
+                let source = if unsafe { args.Source(&mut src) }.is_ok() {
+                    take_pwstr(src)
+                } else {
+                    String::new()
+                };
+                parse_content_message(tab_id, &msg, &source);
             }
         }
         Ok(())
             })
     }));
 
+    // Navigations that a newer one replaced: cancelled here to continue at a rewritten address, or
+    // still loading when the next began. Their completion reports a failure that says nothing
+    // about the newer navigation, such as an HTTPS upgrade.
+    let replaced_navs: Rc<std::cell::RefCell<std::collections::HashSet<u64>>> = Rc::default();
+    let current_nav: Rc<std::cell::Cell<Option<u64>>> = Rc::default();
+    let replaced_navs_start = replaced_navs.clone();
+    let current_nav_start = current_nav.clone();
     let tid_nav = tab_id_cell.clone();
     let own_nav = owner_hwnd_cell.clone();
     let cached_src_nav = cached_source.clone();
@@ -667,13 +688,22 @@ fn attach_webview_handlers(
                     unsafe {
                         let _ = args.SetCancel(true);
                     }
-                    enqueue_event_for(owner, AppEvent::AddTorrentSource(uri));
+                    enqueue_event_for(owner, AppEvent::ConfirmTorrent(uri));
                     return Ok(());
                 }
-                if let Some(cleaned) = crate::app::check_strip_tracking(&uri) {
+                // Cancelling and navigating again would drop a form's POST body.
+                let has_body = unsafe { args.RequestHeaders() }.is_ok_and(|h| {
+                    let mut found = windows_core::BOOL(0);
+                    let name = HSTRING::from("Content-Type");
+                    unsafe { h.Contains(&name, &mut found) }.is_ok() && found.as_bool()
+                });
+                if let Some(cleaned) =
+                    crate::app::check_strip_tracking(&uri).filter(|_| !has_body)
+                {
                     unsafe {
                         let _ = args.SetCancel(true);
                     }
+                    replaced_navs_start.borrow_mut().extend(started_navigation_id(&args));
                     enqueue_event_for(
                         owner,
                         AppEvent::TrackingStrippedNavigate {
@@ -683,10 +713,12 @@ fn attach_webview_handlers(
                     );
                     return Ok(());
                 }
-                if let Some(https_url) = crate::app::check_https_upgrade(&uri) {
+                if let Some(https_url) = crate::app::check_https_upgrade(&uri).filter(|_| !has_body)
+                {
                     unsafe {
                         let _ = args.SetCancel(true);
                     }
+                    replaced_navs_start.borrow_mut().extend(started_navigation_id(&args));
                     enqueue_event_for(
                         owner,
                         AppEvent::HttpsUpgrade {
@@ -718,6 +750,10 @@ fn attach_webview_handlers(
                         *g = (uri.clone(), extract_host(&uri));
                     }
                 }
+                let nav_id = started_navigation_id(&args);
+                if let Some(prev) = current_nav_start.replace(nav_id).filter(|p| Some(*p) != nav_id) {
+                    replaced_navs_start.borrow_mut().insert(prev);
+                }
                 if let Some(wv) = sender {
                     let disable_js = crate::app::check_site_disable_js(&uri);
                     set_script_enabled(&wv, !disable_js);
@@ -743,8 +779,16 @@ fn attach_webview_handlers(
         let owner = HWND(own_done.load(Ordering::Acquire) as *mut _);
         let mut ok = windows_core::BOOL::from(true);
         if let Some(args) = args {
+            let mut nav_id = 0u64;
             unsafe {
                 let _ = args.IsSuccess(&mut ok);
+                let _ = args.NavigationId(&mut nav_id);
+            }
+            if current_nav.get() == Some(nav_id) {
+                current_nav.set(None);
+            }
+            if replaced_navs.borrow_mut().remove(&nav_id) && !ok.as_bool() {
+                return Ok(());
             }
         }
         enqueue_event_for(
@@ -883,18 +927,27 @@ fn attach_webview_handlers(
                 return Ok(());
             }
 
-            if !uri.is_empty() {
-                if is_cross_site {
-                    if let Ok(mut g) = last_cross_popup_at.lock() {
-                        *g = Some(std::time::Instant::now());
-                    }
+            if crate::torrent::is_magnet_url(&uri) {
+                enqueue_event_for(owner, AppEvent::ConfirmTorrent(uri));
+                return Ok(());
+            }
+            if is_cross_site {
+                if let Ok(mut g) = last_cross_popup_at.lock() {
+                    *g = Some(std::time::Instant::now());
                 }
-                let open_in_bg = crate::app::consume_bg_open_hint(1200)
-                    || unsafe { (GetKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            }
+            let open_in_bg = crate::app::consume_bg_open_hint(1200)
+                || unsafe { (GetKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if let Ok(deferral) = unsafe { args.GetDeferral() } {
                 enqueue_event_for(
                     owner,
-                    AppEvent::NewTab {
-                        url: uri,
+                    AppEvent::PopupRequested {
+                        opener_tab_id: tab_id,
+                        popup: Rc::new(PendingPopup {
+                            uri,
+                            args,
+                            deferral,
+                        }),
                         activate: !open_in_bg,
                     },
                 );
@@ -1034,9 +1087,34 @@ fn attach_webview_handlers(
         })
     }));
 
+    let tid_cl = tab_id_cell.clone();
+    let own_cl = owner_hwnd_cell.clone();
+    let content_loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+        guard_com_callback("ContentLoadingEventHandler", || {
+            let tab_id = tid_cl.load(Ordering::Acquire);
+            let owner = HWND(own_cl.load(Ordering::Acquire) as *mut _);
+            enqueue_event_for(owner, AppEvent::TabPageBackground { tab_id, loaded: false });
+            Ok(())
+        })
+    }));
+    let tid_dcl = tab_id_cell.clone();
+    let own_dcl = owner_hwnd_cell.clone();
+    let dom_loaded = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+        guard_com_callback("DOMContentLoadedEventHandler", || {
+            let tab_id = tid_dcl.load(Ordering::Acquire);
+            let owner = HWND(own_dcl.load(Ordering::Acquire) as *mut _);
+            enqueue_event_for(owner, AppEvent::TabPageBackground { tab_id, loaded: true });
+            Ok(())
+        })
+    }));
+
     unsafe {
         let mut token = 0i64;
         let _ = webview.add_WebMessageReceived(&msg_handler, &mut token);
+        let _ = webview.add_ContentLoading(&content_loading, &mut token);
+        if let Ok(wv2) = webview.cast::<ICoreWebView2_2>() {
+            let _ = wv2.add_DOMContentLoaded(&dom_loaded, &mut token);
+        }
         let _ = webview.add_NavigationStarting(&nav_start, &mut token);
         let _ = webview.add_NavigationCompleted(&nav_done, &mut token);
         let _ = webview.add_SourceChanged(&src_changed, &mut token);
@@ -1340,8 +1418,9 @@ fn attach_webview_handlers(
                                         || mime_for_state
                                             .eq_ignore_ascii_case("application/x-bittorrent")
                                     {
-                                        crate::torrent::add_torrent_file(
-                                            std::path::PathBuf::from(&path_for_state),
+                                        enqueue_event_for(
+                                            owner,
+                                            AppEvent::ConfirmTorrent(path_for_state.clone()),
                                         );
                                     }
                                     "Complete"
@@ -1947,30 +2026,80 @@ fn register_accelerators_for(
     }
 }
 
+/// Secret prefix that proves a web message came from one of Edgey's own pages. Those pages load
+/// through `NavigateToString`, so their URL alone can't tell them apart from a website.
+pub fn internal_page_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    })
+}
+
+fn internal_page_html(html: &str) -> HSTRING {
+    HSTRING::from(html.replace("__EDGEY_TOKEN__", internal_page_token()))
+}
+
+/// URL of the document that is on screen now, unlike `Tab::url`, which may be a pending address.
+pub fn live_source(webview: &ICoreWebView2) -> String {
+    let mut pw = windows_core::PWSTR::null();
+    if unsafe { webview.Source(&mut pw) }.is_ok() {
+        take_pwstr(pw)
+    } else {
+        String::new()
+    }
+}
+
+/// A `window.open` or `target=_blank` request waiting for its new tab's webview. The opener is
+/// held until this is dropped; if no window was attached by then, `window.open` returns null.
+#[derive(Debug)]
+pub struct PendingPopup {
+    pub uri: String,
+    args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+}
+
+impl PendingPopup {
+    /// Hands `webview` to the opener. WebView2 then navigates it, keeping `window.opener` and any
+    /// POST body.
+    pub fn attach(&self, webview: &ICoreWebView2) -> bool {
+        unsafe { self.args.SetNewWindow(webview) }.is_ok()
+    }
+}
+
+impl Drop for PendingPopup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.deferral.Complete();
+        }
+    }
+}
+
 pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
     let res = unsafe {
         if url.eq_ignore_ascii_case(NEWTAB_URL) {
             return true;
         } else if url.eq_ignore_ascii_case(SETTINGS_URL) {
-            let html = HSTRING::from(SETTINGS_HTML);
+            let html = internal_page_html(SETTINGS_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(DOWNLOADS_URL) {
-            let html = HSTRING::from(DOWNLOADS_HTML);
+            let html = internal_page_html(DOWNLOADS_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(HISTORY_URL) {
-            let html = HSTRING::from(HISTORY_HTML);
+            let html = internal_page_html(HISTORY_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(BOOKMARKS_URL) {
-            let html = HSTRING::from(BOOKMARKS_HTML);
+            let html = internal_page_html(BOOKMARKS_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(PASSWORDS_URL) {
-            let html = HSTRING::from(PASSWORDS_HTML);
+            let html = internal_page_html(PASSWORDS_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(EXTENSIONS_URL) {
-            let html = HSTRING::from(EXTENSIONS_HTML);
+            let html = internal_page_html(EXTENSIONS_HTML);
             webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(VIEWER_URL) {
-            let html = HSTRING::from(VIEWER_HTML);
+            let html = internal_page_html(VIEWER_HTML);
             webview.NavigateToString(&html)
         } else {
             let target = HSTRING::from(url);
@@ -1985,6 +2114,7 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
 }
 
 fn build_https_interstitial_html(original_http: &str) -> String {
+    let token = internal_page_token();
     let url_json = serde_json::to_string(original_http)
         .unwrap_or_else(|_| "\"\"".into())
         .replace('&', "\\u0026")
@@ -2024,7 +2154,7 @@ document.getElementById("backBtn").addEventListener("click", () => {{
   if (history.length > 1) history.back(); else window.close();
 }});
 document.getElementById("proceedBtn").addEventListener("click", () => {{
-  window.chrome?.webview?.postMessage(JSON.stringify({{ type: "allow_http_host", url: targetUrl }}));
+  window.chrome?.webview?.postMessage("{token}" + JSON.stringify({{ type: "allow_http_host", url: targetUrl }}));
 }});
 </script></body></html>"#
     )
@@ -2038,11 +2168,17 @@ pub fn show_https_interstitial(webview: &ICoreWebView2, original_http: &str) {
     }
 }
 
-pub fn execute_autofill(webview: &ICoreWebView2, username: &str, password: &str) {
+/// Fills the login form, but only while the document is still the one at `page_url`'s origin.
+pub fn execute_autofill(webview: &ICoreWebView2, page_url: &str, username: &str, password: &str) {
+    let Ok(origin) = url::Url::parse(page_url).map(|u| u.origin().ascii_serialization()) else {
+        return;
+    };
+    let o_json = serde_json::to_string(&origin).unwrap_or_else(|_| "\"\"".into());
     let u_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
     let p_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
     let script = format!(
         r#"(() => {{
+            if (location.origin !== {o_json}) return;
             const isVisibleEditable = (el) => {{
                 if (!el || el.tagName !== 'INPUT' || el.disabled || el.readOnly) return false;
                 const r = el.getBoundingClientRect();
@@ -2564,11 +2700,26 @@ pub struct SavedSessionCookie {
     pub same_site: i32,
 }
 
-pub fn session_cookies_path() -> std::path::PathBuf {
-    crate::gestures::default_config_dir().join("session_cookies.bin")
+/// Each WebView2 profile has its own file, so an isolated workspace's logins stay in it.
+/// `None` is the default profile.
+pub fn session_cookies_path(profile: Option<&str>) -> std::path::PathBuf {
+    let name = match profile {
+        Some(p) => {
+            let safe: String = p
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+                .collect();
+            format!("session_cookies.{safe}.bin")
+        }
+        None => "session_cookies.bin".to_string(),
+    };
+    crate::gestures::default_config_dir().join(name)
 }
 
-static LAST_SAVED_COOKIE_JSON: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// Last JSON written per file, to skip unchanged snapshots.
+static LAST_SAVED_COOKIE_JSON: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// WebView2 reports cookies with unspecified `SameSite` as `NONE (0)`, which Chromium rejects
 /// on restore when `is_secure` is false. Normalize those to `LAX (1)` to match browser defaults.
@@ -2580,22 +2731,15 @@ pub fn normalize_cookie_same_site(same_site: i32, is_secure: bool) -> i32 {
     }
 }
 
-fn should_skip_empty_cookie_write(saved_is_empty: bool, file_exists: bool) -> bool {
-    saved_is_empty && file_exists
-}
-
-fn write_session_cookies_file(saved: &[SavedSessionCookie]) {
-    let target = session_cookies_path();
+fn write_session_cookies_file(profile: Option<&str>, saved: &[SavedSessionCookie]) {
+    let target = session_cookies_path(profile);
     let target_exists = target.exists();
-    if should_skip_empty_cookie_write(saved.is_empty(), target_exists) {
-        return;
-    }
     let Ok(json) = serde_json::to_vec(saved) else {
         return;
     };
     if target_exists {
         if let Ok(last) = LAST_SAVED_COOKIE_JSON.lock() {
-            if *last == json {
+            if last.get(&target) == Some(&json) {
                 return;
             }
         }
@@ -2606,7 +2750,7 @@ fn write_session_cookies_file(saved: &[SavedSessionCookie]) {
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = target.with_file_name(format!("session_cookies.{}.tmp", std::process::id()));
+    let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
     if std::fs::write(&tmp, blob).is_err() {
         return;
     }
@@ -2622,17 +2766,18 @@ fn write_session_cookies_file(saved: &[SavedSessionCookie]) {
     }
     if renamed {
         if let Ok(mut last) = LAST_SAVED_COOKIE_JSON.lock() {
-            *last = json;
+            last.insert(target, json);
         }
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
 }
 
-fn collect_session_cookies(list: &ICoreWebView2CookieList) -> Vec<SavedSessionCookie> {
+/// `None` when the list could not be read, so that a failure is not saved as "no cookies".
+fn collect_session_cookies(list: &ICoreWebView2CookieList) -> Option<Vec<SavedSessionCookie>> {
     let mut count = 0u32;
     if unsafe { list.Count(&mut count) }.is_err() {
-        return Vec::new();
+        return None;
     }
     let mut saved: Vec<SavedSessionCookie> = Vec::new();
     for i in 0..count {
@@ -2677,13 +2822,13 @@ fn collect_session_cookies(list: &ICoreWebView2CookieList) -> Vec<SavedSessionCo
             same_site: same_site.0,
         });
     }
-    saved
+    Some(saved)
 }
 
 /// Restores DPAPI-encrypted session cookies (such as YouTube's `wide=1` Theater mode cookie)
 /// before saved tabs start navigating.
-pub fn restore_session_cookies(webview: &ICoreWebView2) {
-    let path = session_cookies_path();
+pub fn restore_session_cookies(webview: &ICoreWebView2, profile: Option<&str>) {
+    let path = session_cookies_path(profile);
     let Ok(blob) = std::fs::read(&path) else {
         return;
     };
@@ -2721,14 +2866,14 @@ pub fn restore_session_cookies(webview: &ICoreWebView2) {
 
 /// Snapshots all current session cookies (no expiry) asynchronously and saves them encrypted
 /// with Windows DPAPI so they persist across restarts.
-pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
+pub fn snapshot_session_cookies_async(webview: &ICoreWebView2, profile: Option<String>) {
     let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
         return;
     };
     let Ok(cm) = (unsafe { wv2.CookieManager() }) else {
         return;
     };
-    let handler = GetCookiesCompletedHandler::create(Box::new(|res, list_opt| {
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |res, list_opt| {
         guard_com_callback("GetCookiesCompletedHandler", || {
         if res.is_err() {
             return Ok(());
@@ -2736,10 +2881,11 @@ pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
         let Some(list) = list_opt else {
             return Ok(());
         };
-        let saved = collect_session_cookies(&list);
-        std::thread::spawn(move || {
-            write_session_cookies_file(&saved);
-        });
+        if let Some(saved) = collect_session_cookies(&list) {
+            std::thread::spawn(move || {
+                write_session_cookies_file(profile.as_deref(), &saved);
+            });
+        }
         Ok(())
             })
     }));
@@ -2750,7 +2896,11 @@ pub fn snapshot_session_cookies_async(webview: &ICoreWebView2) {
 
 /// Snapshots and writes all current session cookies synchronously, pumping Win32 messages
 /// for up to `timeout_ms` so teardown (`WM_CLOSE`) flushes late changes like YouTube `wide=1`.
-pub fn snapshot_session_cookies_sync(webview: &ICoreWebView2, timeout_ms: u64) {
+pub fn snapshot_session_cookies_sync(
+    webview: &ICoreWebView2,
+    profile: Option<String>,
+    timeout_ms: u64,
+) {
     let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
         return;
     };
@@ -2763,8 +2913,9 @@ pub fn snapshot_session_cookies_sync(webview: &ICoreWebView2, timeout_ms: u64) {
         guard_com_callback("GetCookiesCompletedHandler", || {
         if res.is_ok() {
             if let Some(list) = list_opt {
-                let saved = collect_session_cookies(&list);
-                write_session_cookies_file(&saved);
+                if let Some(saved) = collect_session_cookies(&list) {
+                    write_session_cookies_file(profile.as_deref(), &saved);
+                }
             }
         }
         done_cb.store(true, std::sync::atomic::Ordering::Release);
@@ -3032,6 +3183,16 @@ pub fn set_controller_visible(controller: &ICoreWebView2Controller, visible: boo
         }
     }
     true
+}
+
+/// Sets the colour behind pages that have no background of their own. It is dark while a page
+/// loads, to avoid a white flash, and white once a web page's content is there, as sites expect.
+pub fn set_page_background(controller: &ICoreWebView2Controller, white: bool) {
+    if white {
+        set_controller_bg_color(controller, 0xff, 0xff, 0xff);
+    } else {
+        set_controller_bg_color(controller, 0x0c, 0x0e, 0x13);
+    }
 }
 
 pub fn set_controller_bg_color(controller: &ICoreWebView2Controller, r: u8, g: u8, b: u8) {
@@ -4092,6 +4253,26 @@ mod tests {
     }
 
     #[test]
+    fn internal_pages_carry_the_message_token() {
+        for html in [
+            SETTINGS_HTML,
+            DOWNLOADS_HTML,
+            HISTORY_HTML,
+            BOOKMARKS_HTML,
+            PASSWORDS_HTML,
+            EXTENSIONS_HTML,
+            VIEWER_HTML,
+        ] {
+            assert_eq!(
+                html.matches("postMessage(").count(),
+                html.matches("postMessage(\"__EDGEY_TOKEN__\" + ").count()
+            );
+            assert!(internal_page_html(html).to_string().contains(internal_page_token()));
+        }
+        assert!(build_https_interstitial_html("http://a.example/").contains(internal_page_token()));
+    }
+
+    #[test]
     fn guard_com_callback_catches_panic_and_preserves_ok() {
         assert!(guard_com_callback("test_ok", || Ok(())).is_ok());
         assert!(guard_com_callback("test_panic", || {
@@ -4125,11 +4306,11 @@ mod tests {
     }
 
     #[test]
-    fn write_session_cookies_skips_empty_overwrite() {
-        assert!(should_skip_empty_cookie_write(true, true));
-        assert!(!should_skip_empty_cookie_write(true, false));
-        assert!(!should_skip_empty_cookie_write(false, true));
-        assert!(!should_skip_empty_cookie_write(false, false));
+    fn session_cookies_are_kept_per_profile() {
+        let name = |p| session_cookies_path(p).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(None), "session_cookies.bin");
+        assert_eq!(name(Some("ws-2")), "session_cookies.ws-2.bin");
+        assert_eq!(name(Some("..\\x")), "session_cookies.___x.bin");
     }
 
     #[test]

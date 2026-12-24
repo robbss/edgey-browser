@@ -352,6 +352,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return;
                 };
+                if tab.opened_as_popup {
+                    // Sign-in popups close themselves when they are done.
+                    drop(st);
+                    handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
+                    return;
+                }
                 if tab
                     .url
                     .trim()
@@ -430,10 +436,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             webview,
         } => {
             let wv_for_nav = webview.clone();
+            let popup;
+            // The tab's profile, or `None` for a guest tab, which gets no saved cookies.
+            let restore_profile: Option<Option<String>>;
             let (activate, awaiting_first_load, attach_agent, dev_to_apply, restore_cookies, nav_url) = {
                 let mut st = state_rc.borrow_mut();
                 let (attach, dev_opt, current_url) = if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     let cur_url = tab.url.clone();
+                    popup = tab.pending_popup.take();
+                    restore_profile = (!tab.is_guest()).then(|| tab.profile_name.clone());
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
                     tab.is_creating = false;
@@ -459,14 +470,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     return;
                 };
-                let do_restore = !st.is_private && !st.cookies_restored;
-                if do_restore {
-                    st.cookies_restored = true;
-                }
+                let do_restore = !st.is_private
+                    && restore_profile.as_ref().is_some_and(claim_cookie_restore);
                 (st.active_tab_id == tab_id, false, attach, dev_opt, do_restore, current_url)
             };
             if restore_cookies {
-                crate::webview::restore_session_cookies(&wv_for_nav);
+                let profile = restore_profile.flatten();
+                crate::webview::restore_session_cookies(&wv_for_nav, profile.as_deref());
             }
             type PendingExtSync = (
                 webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7,
@@ -518,7 +528,18 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 apply_tab_dev_overrides(&wv_for_nav, &dev, scale);
             }
             resolve_pending_agent_tab_waits(state_rc, tab_id, false);
-            if let Some((profile7, owner_hwnd, desired)) = defer_nav_until_ext_sync {
+            let popup_attached = popup.as_ref().is_some_and(|p| p.attach(&wv_for_nav));
+            let nav_url = popup
+                .as_ref()
+                .map(|p| p.uri.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(nav_url);
+            drop(popup);
+            if popup_attached {
+                // WebView2 loads the popup's page itself, with the opener attached. A blank popup
+                // is filled in by its opener and never reports loading, so make it white now.
+                handle_event(state_rc, AppEvent::TabPageBackground { tab_id, loaded: true });
+            } else if let Some((profile7, owner_hwnd, desired)) = defer_nav_until_ext_sync {
                 let wv_cb = wv_for_nav.clone();
                 let url_cb = nav_url.clone();
                 let owner_raw = owner_hwnd.0 as isize;
@@ -573,7 +594,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::NewTab { url, activate } => {
             hide_overlay_if_open(state_rc);
             if crate::torrent::is_magnet_url(&url) {
-                handle_event(state_rc, AppEvent::AddTorrentSource(url));
+                // The link may come from a page (gesture or context menu), so ask first.
+                handle_event(state_rc, AppEvent::ConfirmTorrent(url));
                 return;
             }
             let (tab_id, focus_url_bar, outgoing_id) = {
@@ -610,6 +632,56 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 refresh_speed_dial_cache(state_rc);
                 handle_event(state_rc, AppEvent::FocusOmnibox);
             }
+            push_history_state(state_rc);
+            save_session_now(state_rc);
+        }
+
+        AppEvent::PopupRequested {
+            opener_tab_id,
+            popup,
+            activate,
+        } => {
+            let (tab_id, activate, outgoing_id) = {
+                let mut st = state_rc.borrow_mut();
+                let Some((ws_id, session_override)) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == opener_tab_id)
+                    .map(|t| (t.workspace_id, t.session_override.clone()))
+                else {
+                    return;
+                };
+                let activate = activate && ws_id == st.active_workspace_id;
+                let prev_id = (activate && st.active_tab_id > 0).then_some(st.active_tab_id);
+                let id = next_tab_id_global();
+                // The address stays blank until the page itself commits.
+                let blank = "about:blank".to_string();
+                let title = default_title_for_url(&blank);
+                let mut tab = make_tab(id, ws_id, blank, title, false);
+                tab.session_override = session_override;
+                tab.pending_popup = Some(popup);
+                tab.opened_as_popup = true;
+                st.tabs.push(tab);
+                if activate {
+                    st.active_tab_id = id;
+                    st.tab_close_mode = TabCloseMode::History;
+                    record_tab_active(&mut st.tab_mru, id);
+                    st.speed_dial_ui.dismiss_transient_overlays();
+                }
+                (id, activate, prev_id)
+            };
+            if activate {
+                hide_overlay_if_open(state_rc);
+            }
+            if let Some(prev_id) = outgoing_id {
+                maybe_capture_tab_preview(state_rc, prev_id, 2);
+            }
+            ensure_tab_loaded(state_rc, tab_id);
+            if activate {
+                layout_webviews(state_rc);
+                update_pdf_mouse_hook(state_rc);
+            }
+            push_chrome_state(state_rc);
             push_history_state(state_rc);
             save_session_now(state_rc);
         }
@@ -651,14 +723,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.tabs
                     .iter()
                     .find(|t| t.id == tab_id)
-                    .map(|t| t.url.clone())
+                    .map(|t| (t.url.clone(), st.is_private || t.is_guest()))
             };
-            if let Some(url) = url {
+            if let Some((url, is_private)) = url {
                 let has_explicit = url != NEWTAB_URL;
                 let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
                     initial_url: url,
                     has_explicit_url: has_explicit,
-                    is_private: false,
+                    is_private,
                     force_new_window: true,
                     restore_window_id: None,
                     initial_pos: None,
@@ -692,7 +764,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     st.adblock.clear_tab_pause(target_id);
                     st.tab_mru.retain(|&id| id != target_id);
                     let removed_ws = removed.workspace_id;
-                    if !st.is_private && removed.url != NEWTAB_URL {
+                    if !st.is_private && !removed.is_guest() && removed.url != NEWTAB_URL {
                         st.storage.push_closed_tab(&removed.url, &removed.title);
                     }
                     let id = next_tab_id_global();
@@ -727,7 +799,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let removed = st.tabs.remove(idx);
                     st.adblock.clear_tab_pause(target_id);
                     st.tab_mru.retain(|&id| id != target_id);
-                    if !st.is_private && removed.url != NEWTAB_URL {
+                    if !st.is_private && !removed.is_guest() && removed.url != NEWTAB_URL {
                         st.storage.push_closed_tab(&removed.url, &removed.title);
                     }
                     if st.active_tab_id == target_id {
@@ -2344,6 +2416,22 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::ToggleShield => {
             hide_overlay_if_open(state_rc);
+            let tab_only = {
+                let st = state_rc.borrow();
+                let host = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .map(|t| extract_host(&t.url))
+                    .unwrap_or_default();
+                // A host that is already stored as paused can be resumed without a new trace.
+                in_private_context(&st) && !host.is_empty() && st.adblock.is_host_enabled(&host)
+            };
+            if tab_only {
+                // Pausing a site stores its host, so private browsing pauses just this tab.
+                handle_event(state_rc, AppEvent::ToggleShieldForTab);
+                return;
+            }
             let wv_sync = {
                 let st = state_rc.borrow();
                 let active = st.tabs.iter().find(|t| t.id == st.active_tab_id);
@@ -2455,7 +2543,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let info = st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
                     let next = ((t.zoom_factor + delta) * 10.0).round() / 10.0;
                     t.zoom_factor = next.clamp(0.5, 3.0);
-                    let host = if t.url.starts_with("http://") || t.url.starts_with("https://") {
+                    let host = if !t.is_guest()
+                        && (t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    {
                         extract_host(&t.url)
                     } else {
                         String::new()
@@ -2482,7 +2572,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let active_id = st.active_tab_id;
                 let info = st.tabs.iter_mut().find(|t| t.id == active_id).and_then(|t| {
                     t.zoom_factor = 1.0;
-                    let host = if t.url.starts_with("http://") || t.url.starts_with("https://") {
+                    let host = if !t.is_guest()
+                        && (t.url.starts_with("http://") || t.url.starts_with("https://"))
+                    {
                         extract_host(&t.url)
                     } else {
                         String::new()
@@ -2516,6 +2608,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::HistoryClearAll => {
             state_rc.borrow().storage.clear_history();
             push_history_state(state_rc);
+            broadcast_speed_dial(state_rc);
             push_toast(state_rc, "History cleared");
         }
 
@@ -2633,6 +2726,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.config.strip_tracking_params = strip_tracking_params;
                 st.config.save(&st.config_path);
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
             push_chrome_state(state_rc);
             push_history_state(state_rc);
@@ -2650,6 +2744,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .retain(|h| !h.eq_ignore_ascii_case(&host));
                 st.config.save(&st.config_path);
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
         }
 
@@ -2659,6 +2754,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.gestures = gestures;
                 st.gestures.save(&default_gestures_path());
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
         }
 
@@ -2668,6 +2764,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.gestures = GestureConfig::default();
                 st.gestures.save(&default_gestures_path());
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
         }
 
@@ -2853,6 +2950,17 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::VaultLock => {
             state_rc.borrow_mut().vault.lock();
             push_passwords_state(state_rc);
+            for w in all_window_states() {
+                if Rc::ptr_eq(&w, state_rc) {
+                    continue;
+                }
+                if let Ok(mut s) = w.try_borrow_mut() {
+                    s.vault.lock();
+                } else {
+                    continue;
+                }
+                push_passwords_state(&w);
+            }
             push_toast(state_rc, "Vault locked");
         }
 
@@ -2896,14 +3004,18 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .tabs
                     .iter()
                     .find(|t| t.id == st.active_tab_id)
-                    .and_then(|t| normalize_origin(&t.url).zip(t.webview.clone()));
+                    .and_then(|t| t.webview.clone())
+                    .and_then(|wv| {
+                        let page_url = crate::webview::live_source(&wv);
+                        normalize_origin(&page_url).map(|o| (o, wv, page_url))
+                    });
                 let rec = st
                     .storage
                     .list_vault_credentials()
                     .into_iter()
                     .find(|r| r.id == id);
                 match (active_wv, rec) {
-                    (Some((active_origin, wv)), Some(r))
+                    (Some((active_origin, wv, page_url)), Some(r))
                         if origins_match_site(&active_origin, &r.origin) =>
                     {
                         st.vault
@@ -2914,13 +3026,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                                 &r.password_ct,
                             )
                             .ok()
-                            .map(|pw| (wv, r.username, pw))
+                            .map(|pw| (wv, page_url, r.username, pw))
                     }
                     _ => None,
                 }
             };
-            if let Some((wv, u, p)) = fill {
-                execute_autofill(&wv, &u, &p);
+            if let Some((wv, page_url, u, p)) = fill {
+                execute_autofill(&wv, &page_url, &u, &p);
                 push_toast(state_rc, "Autofilled");
             }
         }
@@ -2944,7 +3056,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 })
             };
             if let Some(p) = pw {
-                copy_to_clipboard(&p);
+                copy_secret_to_clipboard(&p);
                 push_toast(state_rc, "Password copied");
             }
         }
@@ -2979,8 +3091,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let Some(tab) = st.tabs.iter().find(|t| t.id == st.active_tab_id) else {
                     return;
                 };
-                let (Some(origin), Some(wv)) = (normalize_origin(&tab.url), tab.webview.clone())
-                else {
+                let Some(wv) = tab.webview.clone() else {
+                    return;
+                };
+                let page_url = crate::webview::live_source(&wv);
+                let Some(origin) = normalize_origin(&page_url) else {
                     return;
                 };
                 let recs = st.storage.find_vault_credentials_for_site(&origin);
@@ -2992,10 +3107,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.vault
                     .decrypt_password(&r.origin, &r.username, &r.password_nonce, &r.password_ct)
                     .ok()
-                    .map(|pw| (wv, r.username, pw))
+                    .map(|pw| (wv, page_url, r.username, pw))
             };
-            if let Some((wv, u, p)) = fill {
-                execute_autofill(&wv, &u, &p);
+            if let Some((wv, page_url, u, p)) = fill {
+                execute_autofill(&wv, &page_url, &u, &p);
                 push_toast(state_rc, "Autofilled");
             } else {
                 push_toast(state_rc, "Could not decrypt login");
@@ -3004,6 +3119,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::VaultCapture {
             tab_id,
+            source_url,
             username,
             password,
         } => {
@@ -3015,8 +3131,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let Some(origin) = st
                     .tabs
                     .iter()
-                    .find(|t| t.id == tab_id)
-                    .and_then(|t| normalize_origin(&t.url))
+                    .find(|t| t.id == tab_id && !t.is_guest())
+                    .and_then(|_| normalize_origin(&source_url))
                 else {
                     return;
                 };
@@ -3363,14 +3479,23 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::DownloadOpenFile(path) => {
-            if !path.is_empty() {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("cmd.exe")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["/C", "start", "", &path])
-                    .spawn();
+            if is_known_download_path(&state_rc.borrow(), &path) {
+                shell_open_path(&path);
             }
+        }
+
+        AppEvent::ConfirmTorrent(source) => {
+            let name = crate::torrent::source_display_name(&source);
+            show_prompt_overlay(
+                state_rc,
+                &format!("Add torrent to Downloads? {name}"),
+                "add_torrent",
+                &source,
+            );
+        }
+
+        AppEvent::TorrentAddFailed(error) => {
+            push_toast(state_rc, &format!("Torrent not added: {error}"));
         }
 
         AppEvent::AddTorrentSource(raw) => {
@@ -3379,14 +3504,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 return;
             }
             let p = std::path::Path::new(&src);
-            if p.exists() && src.to_ascii_lowercase().ends_with(".torrent") {
+            if p.is_file() {
                 crate::torrent::add_torrent_file(p.to_path_buf());
             } else {
                 crate::torrent::add_magnet_or_url(src);
             }
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
-            push_toast(state_rc, "Torrent download started");
+            push_toast(state_rc, "Adding torrent…");
         }
 
         AppEvent::AddTorrentBytes { filename, bytes } => {
@@ -3549,14 +3674,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.tabs
                     .iter()
                     .find(|t| t.id == tab_id)
-                    .map(|t| t.url.clone())
+                    .map(|t| (t.url.clone(), st.is_private || t.is_guest()))
             };
-            if let Some(url) = url {
+            if let Some((url, is_private)) = url {
                 let has_explicit = url != NEWTAB_URL;
                 let _ = crate::window::open_in_process_window(crate::window::WindowLaunchConfig {
                     initial_url: url,
                     has_explicit_url: has_explicit,
-                    is_private: false,
+                    is_private,
                     force_new_window: true,
                     restore_window_id: None,
                     initial_pos: Some((x, y)),
@@ -3567,6 +3692,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- #6 Auto-Dark, #9 FX Rates & #11 Power-User Site Toggles ---
         AppEvent::ToggleSiteAutoDark => {
+            let private = in_private_context(&state_rc.borrow());
             let target = {
                 let st = state_rc.borrow();
                 st.tabs
@@ -3575,13 +3701,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
                     .map(|t| {
                         let host = extract_host(&t.url);
-                        let cur = st
-                            .storage
-                            .get_site_prefs(&host)
-                            .map(|p| p.auto_dark)
-                            .unwrap_or(false);
+                        let cur = st.site_prefs(&host).map(|p| p.auto_dark).unwrap_or(false);
                         let next = !cur;
-                        st.storage.set_site_auto_dark(&host, next);
+                        if !private {
+                            st.storage.set_site_auto_dark(&host, next);
+                        }
                         let matching: Vec<ICoreWebView2> = st
                             .tabs
                             .iter()
@@ -3592,6 +3716,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     })
             };
             if let Some((host, next, wvs)) = target {
+                {
+                    let mut st = state_rc.borrow_mut();
+                    if private {
+                        st.private_site_prefs.entry(host.clone()).or_default().auto_dark = Some(next);
+                    } else if let Some(p) = st.private_site_prefs.get_mut(&host) {
+                        p.auto_dark = None;
+                    }
+                }
                 for wv in wvs {
                     inject_auto_dark(&wv, next);
                 }
@@ -3611,6 +3743,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleSiteDisableJs => {
+            let private = in_private_context(&state_rc.borrow());
             let target = {
                 let st = state_rc.borrow();
                 st.tabs
@@ -3619,17 +3752,23 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
                     .map(|t| {
                         let host = extract_host(&t.url);
-                        let cur = st
-                            .storage
-                            .get_site_prefs(&host)
-                            .map(|p| p.disable_js)
-                            .unwrap_or(false);
+                        let cur = st.site_prefs(&host).map(|p| p.disable_js).unwrap_or(false);
                         let next = !cur;
-                        st.storage.set_site_disable_js(&host, next);
+                        if !private {
+                            st.storage.set_site_disable_js(&host, next);
+                        }
                         (host, next, t.webview.clone())
                     })
             };
             if let Some((host, next, wv_opt)) = target {
+                {
+                    let mut st = state_rc.borrow_mut();
+                    if private {
+                        st.private_site_prefs.entry(host.clone()).or_default().disable_js = Some(next);
+                    } else if let Some(p) = st.private_site_prefs.get_mut(&host) {
+                        p.disable_js = None;
+                    }
+                }
                 if let Some(wv) = wv_opt {
                     set_script_enabled(&wv, !next);
                     webview_reload(&wv);
@@ -3804,12 +3943,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return;
                 };
+                // `Tab::url` follows once the navigation commits.
                 tab.upgraded_from_http = Some(original_http);
-                tab.url = https_url.clone();
                 tab.webview.clone()
             };
             if let Some(wv) = wv {
                 if !crate::webview::navigate_tab(&wv, &https_url) {
+                    set_tab_url(state_rc, tab_id, &https_url);
                     recover_single_tab(
                         state_rc,
                         tab_id,
@@ -3834,6 +3974,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.url = url.clone();
                 tab.webview.clone()
             };
+            sync_settings_across_windows(state_rc);
             if let Some(wv) = wv {
                 if !crate::webview::navigate_tab(&wv, &url) {
                     recover_single_tab(
@@ -4326,6 +4467,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::DeleteActiveWorkspace => {
+            let mut moved: Vec<u64> = Vec::new();
             let fallback = {
                 let mut st = state_rc.borrow_mut();
                 if st.workspaces.len() <= 1 {
@@ -4345,6 +4487,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 for tab in &mut st.tabs {
                     if tab.workspace_id == del_id {
                         tab.workspace_id = next_ws_id;
+                        moved.push(tab.id);
                     }
                 }
                 st.storage.delete_workspace(del_id);
@@ -4355,6 +4498,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
                 next_ws_id
             };
+            for id in moved {
+                rebind_tab_profile_if_needed(state_rc, id);
+            }
             switch_to_workspace(state_rc, fallback);
             save_session_now(state_rc);
             push_toast(state_rc, "Workspace deleted (tabs moved)");
@@ -4424,13 +4570,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 .tabs
                 .iter()
                 .find(|t| t.id == tab_id)
-                .map(|t| (t.url.clone(), t.workspace_id));
-            if let Some((url, ws_id)) = info {
+                .map(|t| (t.url.clone(), t.workspace_id, t.session_override.clone()));
+            if let Some((url, ws_id, session_override)) = info {
                 let new_id = {
                     let mut st = state_rc.borrow_mut();
                     let id = next_tab_id_global();
                     let title = default_title_for_url(&url);
-                    st.tabs.push(make_tab(id, ws_id, url, title, false));
+                    let mut tab = make_tab(id, ws_id, url, title, false);
+                    tab.session_override = session_override;
+                    st.tabs.push(tab);
                     st.active_workspace_id = ws_id;
                     st.active_tab_id = id;
                     st.tab_close_mode = TabCloseMode::History;
@@ -4750,6 +4898,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
+        AppEvent::TabPageBackground { tab_id, loaded } => {
+            let st = state_rc.borrow();
+            if let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) {
+                if let Some(ctrl) = &tab.controller {
+                    crate::webview::set_page_background(ctrl, loaded && !is_internal_url(&tab.url));
+                }
+            }
+        }
+
         AppEvent::TabNavigationStarting { tab_id } => {
             {
                 let mut st = state_rc.borrow_mut();
@@ -4764,6 +4921,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::TabNavigationCompleted { tab_id, success } => {
+            let mut zoom_reset: Option<ICoreWebView2Controller> = None;
             let (
                 inject,
                 site_apply,
@@ -4784,7 +4942,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .find(|t| t.id == tab_id)
                     .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
                     .map(|t| extract_host(&t.url))
-                    .and_then(|h| st.storage.get_site_prefs(&h));
+                    .and_then(|h| st.site_prefs(&h));
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.is_loading = false;
                     let revealed = tab.awaiting_first_load;
@@ -4793,15 +4951,33 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let is_st = is_internal_url(&tab.url) && !is_nt;
 
                     let https_fail = if !success {
-                        tab.upgraded_from_http
+                        // Nothing new may have loaded (a download, a 204, a cancelled request), so
+                        // go back to the address of the page that is really on screen.
+                        if tab.url.starts_with("http://") || tab.url.starts_with("https://") {
+                            if let Some(live) = tab
+                                .webview
+                                .as_ref()
+                                .map(crate::webview::live_source)
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            {
+                                tab.url = live;
+                            }
+                        }
+                        let failed = tab
+                            .upgraded_from_http
                             .take()
-                            .and_then(|orig| tab.webview.clone().map(|wv| (wv, orig)))
+                            .and_then(|orig| tab.webview.clone().map(|wv| (wv, orig)));
+                        if let Some((_, orig)) = &failed {
+                            // The interstitial replaces the page, so show the address it is about.
+                            tab.url = orig.replacen("http://", "https://", 1);
+                        }
+                        failed
                     } else {
                         tab.upgraded_from_http = None;
                         None
                     };
 
-                    let visit = if success && !is_private && !is_nt && !is_st {
+                    let visit = if success && !is_private && !tab.is_guest() && !is_nt && !is_st {
                         Some((
                             tab.url.clone(),
                             tab.title.clone(),
@@ -4836,6 +5012,17 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             pref.disable_js,
                         ))
                     } else {
+                        // No saved zoom for this site: don't carry over the previous site's zoom.
+                        // Private and guest zoom is never saved, so it is left as the user set it.
+                        if success
+                            && !is_private
+                            && !tab.is_guest()
+                            && !host.is_empty()
+                            && tab.zoom_factor != 1.0
+                        {
+                            tab.zoom_factor = 1.0;
+                            zoom_reset = tab.controller.clone();
+                        }
                         None
                     };
                     (
@@ -4853,6 +5040,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
             };
 
+            if let Some(ctrl) = zoom_reset {
+                set_controller_zoom(&ctrl, 1.0);
+            }
             if let Some((wv, orig_http)) = https_fail {
                 show_https_interstitial(&wv, &orig_http);
             }
@@ -5102,7 +5292,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if !title.is_empty() && !title.starts_with("data:") {
                         tab.title = title.clone();
-                        if !is_private && !is_internal_url(&tab.url) {
+                        if !is_private && !tab.is_guest() && !is_internal_url(&tab.url) {
                             Some((tab.url.clone(), title))
                         } else {
                             None
@@ -5132,11 +5322,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .find(|t| t.id == tab_id)
                     .map(|t| t.url.clone());
                 let host = tab_url.as_deref().map(extract_host).unwrap_or_default();
+                let is_guest = st.tabs.iter().any(|t| t.id == tab_id && t.is_guest());
                 if uri.starts_with("data:image/") {
                     if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                         t.favicon_uri = uri.clone();
                     }
-                    if !st.is_private && !host.is_empty() {
+                    if !st.is_private && !is_guest && !host.is_empty() {
                         st.storage.upsert_host_favicon_async(&host, &uri);
                     }
                 } else if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -5148,7 +5339,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                             t.favicon_uri = cached;
                         }
-                    } else if !host.is_empty() {
+                    } else if !host.is_empty() && !is_guest {
                         target = Some((host, uri));
                     }
                 } else if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -5248,10 +5439,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             copy_to_clipboard(&text);
         }
 
+        AppEvent::CopySecretText(text) => {
+            copy_secret_to_clipboard(&text);
+        }
+
         // --- M6: Password Generator ---
         AppEvent::VaultGeneratePassword { passphrase } => {
             let pw = generate_password(20, passphrase);
-            copy_to_clipboard(&pw);
+            copy_secret_to_clipboard(&pw);
             let targets: Vec<ICoreWebView2> = state_rc
                 .borrow()
                 .tabs
@@ -5282,15 +5477,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             tab_id,
             cleaned_url,
         } => {
-            let wv = {
-                let mut st = state_rc.borrow_mut();
-                st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| {
-                    t.url = cleaned_url.clone();
-                    t.webview.clone()
-                })
-            };
+            // `Tab::url` follows once the navigation commits; until then the old page is on screen.
+            let wv = state_rc
+                .borrow()
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.webview.clone());
             if let Some(wv) = wv {
                 if !crate::webview::navigate_tab(&wv, &cleaned_url) {
+                    set_tab_url(state_rc, tab_id, &cleaned_url);
                     recover_single_tab(
                         state_rc,
                         tab_id,
@@ -5690,6 +5886,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.agent_paused = !st.agent_paused;
                 st.agent_paused
             };
+            sync_settings_across_windows(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
             push_toast(
@@ -5786,6 +5983,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.config.agent_allow_file_urls = allow_file_urls;
                 st.config.save(&st.config_path);
             }
+            sync_settings_across_windows(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
             broadcast_settings_status(state_rc, "agentStatus", "AI Agent settings saved.");
@@ -5839,13 +6037,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::VideoProgress {
+            tab_id,
             url,
             time_secs,
             duration_secs,
             ended,
         } => {
             let st = state_rc.borrow();
-            if st.is_private {
+            if st.is_private || st.tabs.iter().any(|t| t.id == tab_id && t.is_guest()) {
                 return;
             }
             if let Some(key) = crate::storage::normalize_video_key(&url) {
@@ -6761,9 +6960,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
-        AppEvent::IndexPageText { url, title, text } => {
+        AppEvent::IndexPageText {
+            tab_id,
+            url,
+            title,
+            text,
+        } => {
             let st = state_rc.borrow();
-            if !st.is_private {
+            if !st.is_private && !st.tabs.iter().any(|t| t.id == tab_id && t.is_guest()) {
                 st.storage.upsert_page_text_async(&url, &title, &text);
             }
         }
@@ -6917,6 +7121,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 });
                 post_json_to_webview(&wv, &payload.to_string());
             }
+            sync_settings_across_windows(state_rc);
             sync_auto_dark_preload_all_tabs(state_rc);
             broadcast_settings_state(state_rc);
             push_chrome_state(state_rc);
@@ -6929,6 +7134,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.config.auto_format_json_md = enabled;
                 st.config.save(&st.config_path);
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
             push_toast(
                 state_rc,
@@ -7156,6 +7362,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.macros.save(&path);
                 n
             };
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
             if !name.is_empty() {
                 push_toast(state_rc, &format!("Saved macro \"{name}\""));
@@ -7169,6 +7376,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let path = st.macros_path.clone();
                 st.macros.save(&path);
             }
+            sync_settings_across_windows(state_rc);
             broadcast_settings_state(state_rc);
             push_toast(state_rc, "Macro deleted");
         }
@@ -7221,6 +7429,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if del_id == active_ws {
                         handle_event(state_rc, AppEvent::DeleteActiveWorkspace);
                     } else {
+                        let mut moved: Vec<u64> = Vec::new();
                         let deleted = {
                             let mut st = state_rc.borrow_mut();
                             if st.workspaces.len() <= 1 {
@@ -7230,6 +7439,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                                 for tab in &mut st.tabs {
                                     if tab.workspace_id == del_id {
                                         tab.workspace_id = fallback;
+                                        moved.push(tab.id);
                                     }
                                 }
                                 st.storage.delete_workspace(del_id);
@@ -7238,6 +7448,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                             }
                         };
                         if deleted {
+                            for id in moved {
+                                rebind_tab_profile_if_needed(state_rc, id);
+                            }
                             push_chrome_state(state_rc);
                             broadcast_settings_state(state_rc);
                             save_session_now(state_rc);

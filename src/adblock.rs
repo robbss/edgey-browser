@@ -332,6 +332,9 @@ impl AdblockService {
                 if let Ok(mut flag) = self.loaded_from_cache.write() {
                     *flag = from_cache;
                 }
+            } else {
+                // Unreadable cache: rebuild from the filter lists and rewrite it.
+                self.reload();
             }
         }
     }
@@ -524,7 +527,11 @@ impl AdblockService {
         }
         let trimmed = popup_url.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
-            return true;
+            // Sites open a blank window on a click and fill it afterwards; the caller has already
+            // checked for the click. Only known popunder sites lose this.
+            return STRICT_POPUP_HOSTS
+                .iter()
+                .any(|d| host_matches_domain(page_host, d));
         }
         let target_host = crate::omnibox::extract_host(trimmed);
         if STRICT_POPUP_HOSTS
@@ -1593,7 +1600,8 @@ fn save_engine_cache(engine: &Engine, cache_dir: &Path, stamp: &str) {
 
 fn compute_filters_stamp(filters_dir: Option<&Path>, include_cookie_banners: bool) -> String {
     let mut parts = vec![format!(
-        "v3:default={}:cookies_builtin={}:cookies={include_cookie_banners}",
+        "v3:adblock={}:default={}:cookies_builtin={}:cookies={include_cookie_banners}",
+        env!("EDGEY_ADBLOCK_VERSION"),
         DEFAULT_FILTERS.len(),
         DEFAULT_COOKIE_FILTERS.len()
     )];

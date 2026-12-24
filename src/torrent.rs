@@ -34,6 +34,30 @@ enum TorrentCmd {
 
 static TORRENT_TX: OnceLock<mpsc::UnboundedSender<TorrentCmd>> = OnceLock::new();
 
+const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Short name for a magnet link or `.torrent` path, for the "add this torrent?" prompt.
+pub fn source_display_name(source: &str) -> String {
+    let name = if is_magnet_url(source) {
+        url::Url::parse(source.trim()).ok().and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "dn")
+                .map(|(_, v)| v.into_owned())
+        })
+    } else {
+        Path::new(source)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    let name = name.unwrap_or_else(|| "(unnamed)".to_string());
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > 24 {
+        format!("{}…", clean.chars().take(23).collect::<String>())
+    } else {
+        clean
+    }
+}
+
 pub fn default_downloads_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let dir = PathBuf::from(profile).join("Downloads");
@@ -99,28 +123,16 @@ fn ensure_engine() -> &'static mpsc::UnboundedSender<TorrentCmd> {
                             let Some(cmd) = maybe_cmd else { break; };
                             match cmd {
                                 TorrentCmd::AddMagnetOrUrl(url) => {
-                                    let add_opts = AddTorrentOptions {
-                                        overwrite: true,
-                                        ..Default::default()
-                                    };
-                                    let _ = session.add_torrent(AddTorrent::from_url(url), Some(add_opts)).await;
+                                    spawn_add(session.clone(), async { Ok(AddTorrent::from_url(url)) });
                                 }
                                 TorrentCmd::AddTorrentFile(path) => {
-                                    if let Ok(bytes) = tokio::fs::read(&path).await {
-                                        let add_opts = AddTorrentOptions {
-                                            overwrite: true,
-                                            ..Default::default()
-                                        };
-                                        let _ = session.add_torrent(AddTorrent::from_bytes(bytes), Some(add_opts)).await;
-                                    }
+                                    spawn_add(session.clone(), async move {
+                                        Ok(AddTorrent::from_bytes(tokio::fs::read(&path).await?))
+                                    });
                                 }
                                 TorrentCmd::AddTorrentBytes(bytes) => {
                                     if !bytes.is_empty() {
-                                        let add_opts = AddTorrentOptions {
-                                            overwrite: true,
-                                            ..Default::default()
-                                        };
-                                        let _ = session.add_torrent(AddTorrent::from_bytes(bytes), Some(add_opts)).await;
+                                        spawn_add(session.clone(), async { Ok(AddTorrent::from_bytes(bytes)) });
                                     }
                                 }
                                 TorrentCmd::Pause(id) => {
@@ -156,6 +168,44 @@ fn ensure_engine() -> &'static mpsc::UnboundedSender<TorrentCmd> {
         });
         tx
     })
+}
+
+/// Adds a torrent in its own task: resolving a magnet can take forever when no peer answers, and
+/// must not hold up the other torrent commands.
+fn spawn_add<F>(session: Arc<Session>, source: F)
+where
+    F: std::future::Future<Output = std::io::Result<AddTorrent<'static>>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let add = async {
+            let source = source.await.map_err(|e| e.to_string())?;
+            let opts = AddTorrentOptions {
+                overwrite: false,
+                ..Default::default()
+            };
+            session
+                .add_torrent(source, Some(opts))
+                .await
+                .map(|_| ())
+                .map_err(|e| {
+                    let exists = e.chain().any(|c| {
+                        c.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+                    });
+                    if exists {
+                        "a file with the same name is already in Downloads".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })
+        };
+        let result = tokio::time::timeout(ADD_TIMEOUT, add)
+            .await
+            .unwrap_or_else(|_| Err("no peers answered".to_string()));
+        if let Err(error) = result {
+            enqueue_bg_event(BgEvent::TorrentAddFailed(error));
+        }
+    });
 }
 
 async fn emit_snapshot(

@@ -210,9 +210,8 @@
           ) {
             return origOpen.call(this, url, target, features);
           }
-        } else if (Date.now() - lastTrustedClickAt > 2000) {
-          postBlocked("about:blank");
-          return makeDummyWindow();
+        } else if (Date.now() - lastTrustedClickAt <= 2000) {
+          return origOpen.call(this, url, target, features);
         }
 
         // Cross-origin popup or empty popunder window

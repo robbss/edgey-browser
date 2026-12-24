@@ -234,7 +234,7 @@
 
       function send(payload) {
         if (window.chrome && window.chrome.webview) {
-          window.chrome.webview.postMessage(JSON.stringify(payload));
+          window.chrome.webview.postMessage("__EDGEY_TOKEN__" + JSON.stringify(payload));
         }
       }
 

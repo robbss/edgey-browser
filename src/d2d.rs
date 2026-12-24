@@ -9,10 +9,11 @@ use windows_numerics::{Matrix3x2, Vector2 as D2D_POINT_2F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -996,10 +997,34 @@ impl BitmapCache {
         shared: &D2dShared,
         data_uri: &str,
     ) -> Option<ID2D1Bitmap> {
+        self.get_or_decode_inner(rt, shared, data_uri, false)
+    }
+
+    pub fn get_or_decode_grayscale(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        shared: &D2dShared,
+        data_uri: &str,
+    ) -> Option<ID2D1Bitmap> {
+        self.get_or_decode_inner(rt, shared, data_uri, true)
+    }
+
+    fn get_or_decode_inner(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        shared: &D2dShared,
+        data_uri: &str,
+        grayscale: bool,
+    ) -> Option<ID2D1Bitmap> {
         if data_uri.is_empty() || !data_uri.starts_with("data:image/") {
             return None;
         }
-        let key = hash_key(data_uri);
+        let base_key = hash_key(data_uri);
+        let key = if grayscale {
+            base_key ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            base_key
+        };
         if let Some(bmp) = self.entries.get(&key) {
             return Some(bmp.clone());
         }
@@ -1009,7 +1034,11 @@ impl BitmapCache {
             return None;
         }
         let bytes = crate::webview::decode_base64(&data_uri[comma + 1..])?;
-        let bmp = decode_image_bytes(rt, shared, &bytes)?;
+        let bmp = if grayscale {
+            decode_image_bytes_grayscale(rt, shared, &bytes)?
+        } else {
+            decode_image_bytes(rt, shared, &bytes)?
+        };
         if self.entries.len() >= 128 {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -1018,6 +1047,76 @@ impl BitmapCache {
         self.order.push_back(key);
         self.entries.insert(key, bmp.clone());
         Some(bmp)
+    }
+}
+
+fn grayscale_pbgra_in_place(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let b = px[0] as u32;
+        let g = px[1] as u32;
+        let r = px[2] as u32;
+        let a = px[3] as u32;
+        let luma = ((r * 54 + g * 183 + b * 19 + 128) >> 8).min(a) as u8;
+        px[0] = luma;
+        px[1] = luma;
+        px[2] = luma;
+    }
+}
+
+fn decode_image_bytes_grayscale(
+    rt: &ID2D1HwndRenderTarget,
+    shared: &D2dShared,
+    bytes: &[u8],
+) -> Option<ID2D1Bitmap> {
+    unsafe {
+        let stream = shared.wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = shared
+            .wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let converter = shared.wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        converter.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let stride = w.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(h as usize)?;
+        let mut buf = vec![0u8; len];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut buf)
+            .ok()?;
+        grayscale_pbgra_in_place(&mut buf);
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            Some(buf.as_ptr() as *const _),
+            stride,
+            &props,
+        )
+        .ok()
     }
 }
 
@@ -1701,5 +1800,25 @@ mod tests {
         assert!(parse_hex_color("nope").is_none());
         assert!(parse_hex_color("€€").is_none());
         assert!(parse_hex_color("€").is_none());
+    }
+
+    #[test]
+    fn grayscale_pbgra_converts_colors_and_preserves_alpha() {
+        let mut pixels = vec![
+            0, 0, 255, 255,     // pure red (opaque) -> luma 54
+            0, 255, 0, 255,     // pure green (opaque) -> luma 182
+            255, 0, 0, 255,     // pure blue (opaque) -> luma 19
+            200, 100, 50, 0,    // fully transparent -> luma clamped to 0, alpha 0
+            0, 0, 100, 100,     // premultiplied red (alpha 100) -> luma <= 100, alpha 100
+        ];
+        grayscale_pbgra_in_place(&mut pixels);
+        assert_eq!(&pixels[0..4], &[54, 54, 54, 255]);
+        assert_eq!(&pixels[4..8], &[182, 182, 182, 255]);
+        assert_eq!(&pixels[8..12], &[19, 19, 19, 255]);
+        assert_eq!(&pixels[12..16], &[0, 0, 0, 0]);
+        assert_eq!(pixels[19], 100);
+        assert_eq!(pixels[16], pixels[17]);
+        assert_eq!(pixels[17], pixels[18]);
+        assert!(pixels[16] <= pixels[19]);
     }
 }

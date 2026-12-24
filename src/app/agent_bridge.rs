@@ -647,7 +647,28 @@ pub(super) struct AgentBatchCtx {
     rpc: std::sync::Arc<crate::agent::AgentRpcRequest>,
 }
 
+/// Why a running batch may no longer continue: the user can pause or revoke the agent at any time.
+fn agent_batch_stop_reason(ctx: &AgentBatchCtx) -> Option<String> {
+    {
+        let st = ctx.state_rc.borrow();
+        if !st.config.agent_enabled {
+            return Some("AI Agent MCP server is disabled in Edgey Settings.".to_string());
+        }
+        if st.agent_paused {
+            return Some("AI Agent is currently paused by the user.".to_string());
+        }
+        if st.config.agent_read_only {
+            return Some("AI Agent mode is set to Read-Only.".to_string());
+        }
+    }
+    get_agent_tab_webview(&ctx.state_rc, ctx.tab_id).err()
+}
+
 pub(super) fn run_agent_batch_step(ctx: AgentBatchCtx, idx: usize, mut results: Vec<serde_json::Value>) {
+    if let Some(reason) = agent_batch_stop_reason(&ctx) {
+        ctx.rpc.reply_err(format!("Batch stopped before step {idx}: {reason}"));
+        return;
+    }
     if idx >= ctx.steps.len() {
         if ctx.return_snapshot {
             let js = crate::agent::build_snapshot_js(true);
@@ -941,6 +962,12 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             };
             match res {
                 Ok((ws_id, ws_name)) => {
+                    let was_loaded = get_agent_tab_webview(state_rc, tab_id).is_ok();
+                    rebind_tab_profile_if_needed(state_rc, tab_id);
+                    if was_loaded {
+                        // The agent keeps working in this tab, so recreate it in its new profile now.
+                        ensure_tab_loaded(state_rc, tab_id);
+                    }
                     push_chrome_state(state_rc);
                     broadcast_settings_state(state_rc);
                     save_session_now(state_rc);

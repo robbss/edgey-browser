@@ -88,7 +88,10 @@ impl VaultService {
         if self.unlocked_key.is_some() {
             return Ok(());
         }
-        let key: [u8; 32] = if let Some(hex_str) = storage.get_meta(MASTER_KEY_META) {
+        let stored = storage
+            .try_get_meta(MASTER_KEY_META)
+            .map_err(|e| format!("Could not read the vault master key: {e}"))?;
+        let key: [u8; 32] = if let Some(hex_str) = stored {
             let wrapped = hex_decode(&hex_str)?;
             let mut plain = dpapi_unprotect(&wrapped)?;
             if plain.len() != 32 {
@@ -100,10 +103,16 @@ impl VaultService {
             zeroize_bytes(&mut plain);
             k
         } else {
+            // A new key would make every existing password undecryptable.
+            if storage.has_vault_credentials().map_err(|e| e.to_string())? {
+                return Err("Vault master key is missing but saved passwords exist".to_string());
+            }
             let mut k = [0u8; 32];
             aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut OsRng, &mut k);
             let wrapped = dpapi_protect(&k)?;
-            storage.set_meta_value(MASTER_KEY_META, &hex_encode(&wrapped));
+            storage
+                .set_meta(MASTER_KEY_META, &hex_encode(&wrapped))
+                .map_err(|e| format!("Could not store the vault master key: {e}"))?;
             k
         };
         self.unlocked_key = Some(key);

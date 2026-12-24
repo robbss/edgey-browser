@@ -744,7 +744,6 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         speed_dial_recent,
         overlay_hwnd,
         overlay_ui: crate::overlay_ui::OverlayUiState::default(),
-        cookies_restored: false,
         overlay_mode: OverlayMode::Hidden,
         active_menu_kind: ActiveMenuKind::None,
         overlay_opened_at: std::time::Instant::now(),
@@ -779,6 +778,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         save_session_enabled,
         filters_dir,
         config,
+        private_site_prefs: Default::default(),
         config_path,
         storage,
         update_status: crate::updater::default_status(),
@@ -794,7 +794,9 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         adblock,
         pending_events: VecDeque::new(),
         agent_connected_count: 0,
-        agent_paused: false,
+        agent_paused: crate::app::all_window_states()
+            .iter()
+            .any(|w| w.try_borrow().is_ok_and(|s| s.agent_paused)),
         agent_status_text: String::new(),
         agent_status_until: None,
         pending_agent_tab_waits: Vec::new(),
@@ -3258,9 +3260,9 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         st.borrow().storage.delete_session_window(&window_id);
                     }
                 }
-                let (cookie_wv, tab_ctrls) = {
+                let (cookie_wvs, tab_ctrls) = {
                     let mut s = st.borrow_mut();
-                    let cw = s.tabs.iter().find_map(|t| t.webview.clone());
+                    let cw = crate::app::session_cookie_sources(&s);
                     let ctrls: Vec<_> = s
                         .tabs
                         .iter_mut()
@@ -3268,13 +3270,13 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                         .collect();
                     (cw, ctrls)
                 };
-                Some((cookie_wv, tab_ctrls))
+                Some((cookie_wvs, tab_ctrls))
             })
             .flatten();
 
-            if let Some((cookie_wv, tab_ctrls)) = teardown {
-                if let Some(wv) = cookie_wv {
-                    crate::webview::snapshot_session_cookies_sync(&wv, 250);
+            if let Some((cookie_wvs, tab_ctrls)) = teardown {
+                for (profile, wv) in cookie_wvs {
+                    crate::webview::snapshot_session_cookies_sync(&wv, profile, 250);
                 }
                 for ctrl in tab_ctrls {
                     unsafe {

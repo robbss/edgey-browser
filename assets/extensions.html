@@ -176,7 +176,7 @@
   <script>
     const send = (msg) => {
       if (window.chrome && window.chrome.webview) {
-        window.chrome.webview.postMessage(JSON.stringify(msg));
+        window.chrome.webview.postMessage("__EDGEY_TOKEN__" + JSON.stringify(msg));
       }
     };
 
