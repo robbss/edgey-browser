@@ -3724,6 +3724,29 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
     }
 }
 
+/// The tabs the user can see: the active one, and its partner while it is part of a split view.
+fn on_screen_tab_ids(active_id: u64, split: Option<&SplitViewState>) -> [u64; 2] {
+    match split {
+        Some(sv) if sv.left_tab_id == active_id || sv.right_tab_id == active_id => {
+            [sv.left_tab_id, sv.right_tab_id]
+        }
+        _ => [active_id; 2],
+    }
+}
+
+/// Restarts a tab's idle time and wakes it if it was suspended. Returns whether it was.
+fn mark_tab_used(tab: &mut Tab) -> bool {
+    tab.last_active_at = Instant::now();
+    if tab.sleep_state != TabSleepState::SoftSleeping {
+        return false;
+    }
+    if let Some(wv) = &tab.webview {
+        resume_tab_webview(wv);
+    }
+    tab.sleep_state = TabSleepState::Active;
+    true
+}
+
 pub fn default_title_for_url(url: &str) -> String {
     if url == NEWTAB_URL {
         "Speed Dial".to_string()
@@ -4848,6 +4871,16 @@ fn sync_fullscreen_state(state_rc: &Rc<RefCell<AppState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_split_panes_count_as_on_screen() {
+        let sv = SplitViewState { left_tab_id: 3, right_tab_id: 7, ratio: 0.5, sync_scroll: false };
+        assert_eq!(on_screen_tab_ids(3, Some(&sv)), [3, 7]);
+        assert_eq!(on_screen_tab_ids(7, Some(&sv)), [3, 7]);
+        // Another tab is active, so the split is hidden.
+        assert_eq!(on_screen_tab_ids(5, Some(&sv)), [5, 5]);
+        assert_eq!(on_screen_tab_ids(5, None), [5, 5]);
+    }
 
     #[test]
     fn close_returns_to_most_recently_active_tab() {

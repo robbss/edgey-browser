@@ -102,6 +102,10 @@ pub struct Config {
     pub doh_custom_url: String,
     pub hibernation_soft_minutes: u64,
     pub hibernation_deep_minutes: u64,
+    /// Set once the shorter sleep times have replaced the old defaults in a saved file. Missing
+    /// means false, so files written before the change are updated once.
+    #[serde(default)]
+    pub shorter_sleep_applied: bool,
     pub vault_require_windows_hello: bool,
     pub vault_auto_lock_minutes: u64,
     pub motion_mode: MotionMode,
@@ -127,8 +131,9 @@ impl Default for Config {
             https_exceptions: Vec::new(),
             doh_preset: DohPreset::System,
             doh_custom_url: String::new(),
-            hibernation_soft_minutes: 15,
-            hibernation_deep_minutes: 60,
+            hibernation_soft_minutes: 5,
+            hibernation_deep_minutes: 30,
+            shorter_sleep_applied: true,
             vault_require_windows_hello: true,
             vault_auto_lock_minutes: 15,
             motion_mode: MotionMode::Full,
@@ -153,15 +158,38 @@ impl Config {
             return cfg;
         }
         match fs::read_to_string(path) {
-            Ok(content) => toml::from_str::<Self>(&content).unwrap_or_else(|err| {
-                eprintln!("[edgey] Failed to parse {}: {err}; using defaults", path.display());
-                Self::default()
-            }),
+            Ok(content) => match toml::from_str::<Self>(&content) {
+                Ok(mut cfg) => {
+                    if cfg.apply_shorter_sleep() {
+                        cfg.save(path);
+                    }
+                    cfg
+                }
+                Err(err) => {
+                    eprintln!("[edgey] Failed to parse {}: {err}; using defaults", path.display());
+                    Self::default()
+                }
+            },
             Err(err) => {
                 eprintln!("[edgey] Failed to read {}: {err}; using defaults", path.display());
                 Self::default()
             }
         }
+    }
+
+    /// Moves a file that still has the old default sleep times (15 and 60 minutes) to the new
+    /// ones, once. Times the user picked are kept. Returns whether the file needs saving.
+    fn apply_shorter_sleep(&mut self) -> bool {
+        if self.shorter_sleep_applied {
+            return false;
+        }
+        self.shorter_sleep_applied = true;
+        if (self.hibernation_soft_minutes, self.hibernation_deep_minutes) == (15, 60) {
+            let new = Self::default();
+            self.hibernation_soft_minutes = new.hibernation_soft_minutes;
+            self.hibernation_deep_minutes = new.hibernation_deep_minutes;
+        }
+        true
     }
 
     pub fn save(&self, path: &Path) {
@@ -330,6 +358,21 @@ mod tests {
             cfg.doh_template_url().as_deref(),
             Some("https://dns.example/dns-query")
         );
+    }
+
+    #[test]
+    fn old_default_sleep_times_are_shortened_once() {
+        let load = |text: &str| {
+            let mut cfg: Config = toml::from_str(text).unwrap();
+            let changed = cfg.apply_shorter_sleep();
+            (cfg.hibernation_soft_minutes, cfg.hibernation_deep_minutes, changed)
+        };
+        let old = "hibernation_soft_minutes = 15\nhibernation_deep_minutes = 60\n";
+        assert_eq!(load(old), (5, 30, true));
+        // The user's own times stay, including the old numbers when picked after the change.
+        assert_eq!(load("hibernation_soft_minutes = 0\nhibernation_deep_minutes = 60\n"), (0, 60, true));
+        assert_eq!(load(&format!("{old}shorter_sleep_applied = true\n")), (15, 60, false));
+        assert!(!Config::default().apply_shorter_sleep());
     }
 
     #[test]

@@ -3998,20 +3998,33 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
                 let soft_secs = st.config.hibernation_soft_minutes * 60;
                 let deep_secs = st.config.hibernation_deep_minutes * 60;
-                let active_id = st.active_tab_id;
+                let on_screen = on_screen_tab_ids(st.active_tab_id, st.split_view.as_ref());
+                // Unloading a tab could cut off a download it started.
+                let downloading = st
+                    .downloads
+                    .iter()
+                    .any(|d| d.is_live && !d.is_torrent && d.status == "Downloading");
                 let mut changed = false;
                 let mut to_close: Vec<ICoreWebView2Controller> = Vec::new();
 
                 for tab in &mut st.tabs {
-                    if tab.id == active_id
-                        || tab.pinned
+                    if on_screen.contains(&tab.id) {
+                        // Idle time counts from when a tab was last visible, not last opened.
+                        changed |= mark_tab_used(tab);
+                        continue;
+                    }
+                    if tab.pinned
                         || tab.is_playing_audio
                         || is_internal_url(&tab.url)
                     {
                         continue;
                     }
                     let idle = tab.last_active_at.elapsed().as_secs();
-                    if deep_secs > 0 && idle >= deep_secs && tab.controller.is_some() {
+                    if deep_secs > 0
+                        && idle >= deep_secs
+                        && !downloading
+                        && tab.controller.is_some()
+                    {
                         if let Some(ctrl) = tab.controller.take() {
                             to_close.push(ctrl);
                         }
@@ -4134,10 +4147,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::HibernateIdleTabs => {
             let count = {
                 let mut st = state_rc.borrow_mut();
-                let active_id = st.active_tab_id;
+                let on_screen = on_screen_tab_ids(st.active_tab_id, st.split_view.as_ref());
                 let mut n = 0usize;
                 for tab in &mut st.tabs {
-                    if tab.id == active_id
+                    if on_screen.contains(&tab.id)
                         || tab.pinned
                         || tab.is_playing_audio
                         || is_internal_url(&tab.url)
@@ -4995,7 +5008,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     let inject = tab.webview.clone().and_then(|wv| {
                         let script = if success { cosmetic.script } else { None };
                         if cosmetic.css.is_some() || script.is_some() {
-                            Some((wv, cosmetic.css, script))
+                            Some((wv, cosmetic.css, script, cosmetic.generic))
                         } else {
                             None
                         }
@@ -5079,9 +5092,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
             }
-            if let Some((wv, css, script)) = inject {
+            if let Some((wv, css, script, generic)) = inject {
                 if let Some(css) = css {
                     crate::webview::inject_cosmetic_css(&wv, &css);
+                }
+                if generic {
+                    crate::webview::inject_generic_hiding(&wv);
                 }
                 if let Some(script) = script {
                     crate::webview::inject_cosmetic_script(&wv, &script);

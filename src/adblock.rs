@@ -58,6 +58,8 @@ pub const COOKIE_FILTER_LISTS: &[(&str, &str)] = &[
 pub struct CosmeticResources {
     pub css: Option<String>,
     pub script: Option<String>,
+    /// The page should also report its class and id names, see `generic_hide_selectors`.
+    pub generic: bool,
 }
 static FILTER_DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -568,13 +570,37 @@ impl AdblockService {
             || self.should_block(target_url, source_url, "popup", page_host)
     }
 
+    fn has_cosmetic_rules(&self, page_url: &str, page_host: &str) -> bool {
+        self.is_host_enabled(page_host)
+            && (page_url.starts_with("http://") || page_url.starts_with("https://"))
+    }
+
+    /// Returns the any-site hiding rules that could match a page using these class and id names.
+    pub fn generic_hide_selectors(
+        &self,
+        page_url: &str,
+        page_host: &str,
+        classes: &[String],
+        ids: &[String],
+    ) -> Vec<String> {
+        self.apply_pending_engine();
+        if !self.has_cosmetic_rules(page_url, page_host) {
+            return Vec::new();
+        }
+        let Ok(engine) = self.engine.read() else {
+            return Vec::new();
+        };
+        let page = engine.url_cosmetic_resources(page_url);
+        if page.generichide {
+            return Vec::new();
+        }
+        engine.hidden_class_id_selectors(classes, ids, &page.exceptions)
+    }
+
     /// Returns cosmetic CSS rules and scriptlet JS to apply for `page_url`, if any.
     pub fn cosmetic_resources(&self, page_url: &str, page_host: &str) -> CosmeticResources {
         self.apply_pending_engine();
-        if !self.is_host_enabled(page_host) {
-            return CosmeticResources::default();
-        }
-        if !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        if !self.has_cosmetic_rules(page_url, page_host) {
             return CosmeticResources::default();
         }
 
@@ -587,16 +613,17 @@ impl AdblockService {
             return CosmeticResources::default();
         };
 
-        let mut css_chunks = Vec::new();
-        if !resources.hide_selectors.is_empty() {
-            let mut selectors: Vec<&str> =
-                resources.hide_selectors.iter().map(|s| s.as_str()).collect();
-            selectors.sort_unstable();
-            css_chunks.push(format!(
-                "{} {{ display: none !important; }}",
-                selectors.join(", ")
-            ));
-        }
+        // The built-in filters always give some selectors, so none means no filters are loaded yet.
+        let generic = !resources.generichide && !resources.hide_selectors.is_empty();
+
+        // One rule per selector: a selector the browser doesn't support drops its whole rule.
+        let mut selectors: Vec<&str> =
+            resources.hide_selectors.iter().map(|s| s.as_str()).collect();
+        selectors.sort_unstable();
+        let mut css_chunks: Vec<String> = selectors
+            .iter()
+            .map(|s| format!("{s} {{ display: none !important; }}"))
+            .collect();
 
         let mut procedural_css: Vec<(String, String)> = resources
             .procedural_actions
@@ -626,12 +653,11 @@ impl AdblockService {
             ))
         };
 
-        CosmeticResources { css, script }
-    }
-
-    /// Returns a CSS rule string hiding cosmetic ad selectors for `page_url`, if any.
-    pub fn cosmetic_hide_css(&self, page_url: &str, page_host: &str) -> Option<String> {
-        self.cosmetic_resources(page_url, page_host).css
+        CosmeticResources {
+            css,
+            script,
+            generic,
+        }
     }
 
     fn zapper_path(&self) -> Option<PathBuf> {
@@ -1908,7 +1934,8 @@ mod tests {
             "example.com"
         ));
         assert!(svc
-            .cosmetic_hide_css("https://example.com/", "example.com")
+            .cosmetic_resources("https://example.com/", "example.com")
+            .css
             .is_none());
         assert!(svc.toggle_host("example.com"));
         assert!(svc.is_host_enabled("example.com"));
@@ -1919,10 +1946,48 @@ mod tests {
     fn cosmetic_css_generated() {
         let svc = AdblockService::new(None);
         let css = svc
-            .cosmetic_hide_css("https://example.com/article", "example.com")
+            .cosmetic_resources("https://example.com/article", "example.com")
+            .css
             .expect("should return generic hide CSS");
-        assert!(css.contains(".adsbygoogle"));
+        assert!(css.contains("ins.adsbygoogle { display: none !important; }"));
         assert!(css.contains("display: none !important;"));
+    }
+
+    #[test]
+    fn any_site_rules_match_page_names_and_respect_exceptions() {
+        let dir = std::env::temp_dir().join(format!("edgey_generic_test_{}", std::process::id()));
+        let fdir = dir.join("filters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&fdir).unwrap();
+        fs::write(
+            fdir.join("easylist.txt"),
+            "##.TopAd\n###ad_box\n##.promo > .inner\nexcept.example#@#.TopAd\n\
+             @@||off.example^$generichide\n",
+        )
+        .unwrap();
+        let svc = AdblockService::new(Some(&fdir));
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let classes = names(&["article", "TopAd", "promo"]);
+        let ids = names(&["ad_box", "main"]);
+        let hidden = |host: &str| {
+            let mut sel =
+                svc.generic_hide_selectors(&format!("https://{host}/"), host, &classes, &ids);
+            sel.sort();
+            sel
+        };
+
+        assert_eq!(hidden("news.example"), ["#ad_box", ".TopAd", ".promo > .inner"]);
+        assert_eq!(hidden("except.example"), ["#ad_box", ".promo > .inner"]);
+        assert!(hidden("off.example").is_empty());
+        assert!(svc.cosmetic_resources("https://news.example/", "news.example").generic);
+        assert!(!svc.cosmetic_resources("https://off.example/", "off.example").generic);
+        assert!(svc
+            .generic_hide_selectors("file:///C:/a.html", "", &classes, &ids)
+            .is_empty());
+
+        svc.toggle_host("news.example");
+        assert!(hidden("news.example").is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

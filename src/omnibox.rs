@@ -143,6 +143,7 @@ fn resolve_direct(trimmed: &str) -> Option<String> {
         || lower.starts_with("edgey://")
         || lower.starts_with("chrome-extension://")
         || lower.starts_with("magnet:")
+        || lower.starts_with("data:image/")
     {
         return Some(trimmed.to_string());
     }
@@ -975,6 +976,14 @@ mod tests {
             resolve_input("D:/docs/sample.pdf"),
             "file:///D:/docs/sample.pdf"
         );
+    }
+
+    #[test]
+    fn resolves_embedded_images_directly() {
+        // Must never fall through to a web search, which would send the image to Google.
+        let img = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(resolve_input(img), img);
+        assert_eq!(resolve_input_with_keywords(img, &[]), img);
     }
 
     #[test]

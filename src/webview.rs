@@ -113,6 +113,7 @@ const READER_JS: &str = include_str!("../assets/reader_inject.js");
 const FORMAT_JS: &str = include_str!("../assets/format_inject.js");
 const RECORDER_JS: &str = include_str!("../assets/recorder_inject.js");
 const POPUP_SHIELD_JS: &str = include_str!("../assets/popup_shield_inject.js");
+const GENERIC_HIDE_JS: &str = include_str!("../assets/generic_hide_inject.js");
 const CWS_INJECT_JS: &str = include_str!("../assets/cws_inject.js");
 
 static EXTENSIONS_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -636,7 +637,8 @@ fn attach_webview_handlers(
 
     let tid_msg = tab_id_cell.clone();
     let own_msg = owner_hwnd_cell.clone();
-    let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+    let adblock_msg = adblock.clone();
+    let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
         guard_com_callback("WebMessageReceivedEventHandler", || {
         let tab_id = tid_msg.load(Ordering::Acquire);
         if tab_id == 0 {
@@ -654,6 +656,12 @@ fn attach_webview_handlers(
                 } else {
                     String::new()
                 };
+                if msg.starts_with(PAGE_NAMES_PREFIX) {
+                    if let Some(wv) = sender.filter(|_| !adblock_msg.is_tab_paused(tab_id)) {
+                        answer_page_names(&wv, &adblock_msg, &msg, &source);
+                    }
+                    return Ok(());
+                }
                 parse_content_message(tab_id, &msg, &source);
             }
         }
@@ -1089,9 +1097,22 @@ fn attach_webview_handlers(
 
     let tid_cl = tab_id_cell.clone();
     let own_cl = owner_hwnd_cell.clone();
-    let content_loading = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+    let adblock_cl = adblock.clone();
+    let content_loading = ContentLoadingEventHandler::create(Box::new(move |sender, _| {
         guard_com_callback("ContentLoadingEventHandler", || {
             let tab_id = tid_cl.load(Ordering::Acquire);
+            // Hide ad boxes before the first paint. TabNavigationCompleted applies the same rules
+            // again, for pages that replaced their style sheets or loaded before the filters did.
+            if let Some(wv) = sender.filter(|_| tab_id != 0 && !adblock_cl.is_tab_paused(tab_id)) {
+                let url = live_source(&wv);
+                let cosmetic = adblock_cl.cosmetic_resources(&url, &extract_host(&url));
+                if let Some(css) = cosmetic.css {
+                    inject_cosmetic_css(&wv, &css);
+                }
+                if cosmetic.generic {
+                    inject_generic_hiding(&wv);
+                }
+            }
             let owner = HWND(own_cl.load(Ordering::Acquire) as *mut _);
             enqueue_event_for(owner, AppEvent::TabPageBackground { tab_id, loaded: false });
             Ok(())
@@ -1143,10 +1164,7 @@ fn attach_webview_handlers(
                     {
                         return Ok(());
                     }
-                    let mut has_uri = windows_core::BOOL(0);
-                    if target.HasSourceUri(&mut has_uri).is_err() || !has_uri.as_bool() {
-                        return Ok(());
-                    }
+                    // HasSourceUri reports false even for images that have one, so read the URI itself.
                     let mut pw = windows_core::PWSTR::null();
                     if target.SourceUri(&mut pw).is_err() {
                         return Ok(());
@@ -2256,15 +2274,50 @@ pub fn resume_tab_webview(webview: &ICoreWebView2) {
     }
 }
 
+/// Safe to call repeatedly. An adopted style sheet works before the page has any elements, and
+/// the page's content security policy can't block it.
 pub fn inject_cosmetic_css(webview: &ICoreWebView2, css: &str) {
     let css_json = serde_json::to_string(css).unwrap_or_default();
     let script = format!(
-        "(() => {{ let s = document.getElementById('__edgey_cosmetic'); if (!s) {{ s = document.createElement('style'); s.id = '__edgey_cosmetic'; (document.head || document.documentElement).appendChild(s); }} s.textContent = {css_json}; }})();"
+        "(() => {{ const css = {css_json}; let c = window.__edgeyCosmetic; if (!c || c.css !== css) {{ if (c) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== c.sheet); const sheet = new CSSStyleSheet(); sheet.replaceSync(css); c = {{ css, sheet }}; Object.defineProperty(window, '__edgeyCosmetic', {{ value: c, configurable: true }}); }} if (!document.adoptedStyleSheets.includes(c.sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, c.sheet]; }})();"
     );
     unsafe {
         let h = HSTRING::from(script);
         let _ = webview.ExecuteScript(&h, None);
     }
+}
+
+/// How `generic_hide_inject.js` starts its messages.
+const PAGE_NAMES_PREFIX: &str = r#"{"type":"page_names","#;
+
+#[derive(serde::Deserialize)]
+struct PageNames {
+    page: u32,
+    classes: Vec<String>,
+    ids: Vec<String>,
+}
+
+/// Script that hides what the any-site rules say about the names a page reported, if anything.
+fn page_names_answer(adblock: &AdblockService, msg: &str, source: &str) -> Option<String> {
+    let names: PageNames = serde_json::from_str(msg).ok()?;
+    let selectors =
+        adblock.generic_hide_selectors(source, &extract_host(source), &names.classes, &names.ids);
+    if selectors.is_empty() {
+        return None;
+    }
+    let selectors = serde_json::to_string(&selectors).ok()?;
+    Some(format!("window.__edgeyGeneric?.hide({}, {selectors});", names.page))
+}
+
+fn answer_page_names(webview: &ICoreWebView2, adblock: &AdblockService, msg: &str, source: &str) {
+    if let Some(script) = page_names_answer(adblock, msg, source) {
+        inject_cosmetic_script(webview, &script);
+    }
+}
+
+/// Safe to call repeatedly: the page only looks again for names it hasn't reported yet.
+pub fn inject_generic_hiding(webview: &ICoreWebView2) {
+    inject_cosmetic_script(webview, GENERIC_HIDE_JS);
 }
 
 pub fn inject_cosmetic_script(webview: &ICoreWebView2, script: &str) {
@@ -4286,6 +4339,21 @@ mod tests {
         assert!(should_ignore_altgr(true, true, false));
         assert!(!should_ignore_altgr(true, false, true));
         assert!(!should_ignore_altgr(false, true, false));
+    }
+
+    #[test]
+    fn page_names_are_answered_with_matching_hide_rules() {
+        assert!(GENERIC_HIDE_JS.contains(r#"JSON.stringify({ type: "page_names", page: pageId,"#));
+        let svc = AdblockService::new(None);
+        let msg = format!(r#"{PAGE_NAMES_PREFIX}"page":7,"classes":["story","ad-banner"],"ids":[]}}"#);
+        assert_eq!(
+            page_names_answer(&svc, &msg, "https://example.com/").as_deref(),
+            Some(r#"window.__edgeyGeneric?.hide(7, [".ad-banner"]);"#)
+        );
+        assert!(page_names_answer(&svc, &msg, "edgey://settings").is_none());
+        let plain = msg.replace("ad-banner", "headline");
+        assert!(page_names_answer(&svc, &plain, "https://example.com/").is_none());
+        assert!(page_names_answer(&svc, "{}", "https://example.com/").is_none());
     }
 
     #[test]

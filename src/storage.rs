@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CLOSED_TABS: usize = 100;
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 enum BgDbOp {
     RecordVisit {
@@ -348,6 +348,9 @@ impl Storage {
                 visit_count INTEGER NOT NULL DEFAULT 1,
                 last_visited INTEGER NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_history_complete
+                ON history(url, visit_count, last_visited);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
                 url,
@@ -1013,10 +1016,34 @@ impl Storage {
             }
         }
 
-        if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT url FROM history WHERE lower(url) LIKE lower(?1) ESCAPE '\\' ORDER BY visit_count DESC, last_visited DESC LIMIT ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![pattern, limit as i64], |r| r.get::<_, String>(0)) {
+        // Inline completion only uses addresses that start with the typed text, so look those up in
+        // `idx_history_complete` instead of reading the whole history. Browsers store hosts in
+        // lower case; the rest of the address is compared without regard to case.
+        let host_len = q.find(['/', '?', '#']).map_or(q.len(), |i| i + 1);
+        let host = q[..host_len].to_ascii_lowercase();
+        let mut args: Vec<String> = Vec::with_capacity(9);
+        let mut ranges = Vec::with_capacity(4);
+        for scheme in ["https://", "https://www.", "http://", "http://www."] {
+            args.push(format!("{scheme}{host}"));
+            args.push(format!("{scheme}{host}\u{10FFFF}"));
+            let n = args.len();
+            ranges.push(format!(
+                "SELECT url, visit_count, last_visited FROM history WHERE url >= ?{} AND url < ?{n}",
+                n - 1
+            ));
+        }
+        let path_filter = if host_len < q.len() {
+            args.push(format!("%://%{escaped}%"));
+            "WHERE url LIKE ?9 ESCAPE '\\'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT url FROM ({}) {path_filter} ORDER BY visit_count DESC, last_visited DESC LIMIT {limit}",
+            ranges.join(" UNION ALL ")
+        );
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(&args), |r| r.get::<_, String>(0)) {
                 for url in rows.flatten() {
                     if seen.insert(url.clone()) {
                         out.push(url);
@@ -2905,6 +2932,17 @@ mod tests {
 
         let cands3 = db.autocomplete_url_candidates("https://www.you", 10);
         assert_eq!(cands3, vec!["https://www.youtube.com/watch?v=123"]);
+
+        // The path keeps its case but matches in any case; other sites that only mention the text
+        // can't be completed, so they are left out.
+        db.record_visit("https://example.org/?next=github.com", "Elsewhere");
+        db.record_visit("https://docs.example/Guide/Intro_1", "Guide");
+        db.record_visit("https://docs.example/Guide/IntroX1", "Guide X");
+        assert_eq!(db.autocomplete_url_candidates("github.c", 10).len(), 2);
+        assert_eq!(
+            db.autocomplete_url_candidates("Docs.example/guide/intro_", 10),
+            vec!["https://docs.example/Guide/Intro_1"]
+        );
 
         assert!(db.autocomplete_url_candidates("g foo", 10).is_empty());
         assert!(db.autocomplete_url_candidates("", 10).is_empty());

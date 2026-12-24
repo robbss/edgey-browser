@@ -753,6 +753,14 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
         return;
     }
 
+    // A background tab the agent is working in is not idle.
+    if let Some(id) = params.get("tab_id").and_then(|v| v.as_u64()) {
+        let mut st = state_rc.borrow_mut();
+        if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == id && t.agent_accessible) {
+            mark_tab_used(tab);
+        }
+    }
+
     match method.as_str() {
         "list_workspaces" => {
             let ws_list: Vec<serde_json::Value> = {
