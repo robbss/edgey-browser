@@ -4244,7 +4244,6 @@ fn pick_next_active_tab_with_mode(
     Some(remaining_ids[fallback_idx])
 }
 
-#[cfg(test)]
 fn pick_next_active_tab(remaining_ids: &[u64], closed_idx: usize, tab_mru: &[u64]) -> Option<u64> {
     pick_next_active_tab_with_mode(remaining_ids, closed_idx, tab_mru, TabCloseMode::History)
 }
