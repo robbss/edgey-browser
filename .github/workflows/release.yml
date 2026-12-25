@@ -34,9 +34,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        env:
-          CARGO_LOG: cargo::core::compiler::fingerprint=info
-        run: cargo test --locked
+        run: cargo test --locked -v
 
   build:
     runs-on: windows-latest
@@ -69,8 +67,6 @@ jobs:
           Set-Content -Path Cargo.toml -Value $updated -NoNewline
 
       - name: Build release binary
-        env:
-          CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Check if this commit is a release
