@@ -219,6 +219,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     crate::agent::start_agent_pipe_server();
                 }
                 if should_check {
+                    start_sync(state_rc);
                     let (filters_dir, adblock, last_fx, ext_dir, ext_cws, ext_last_chk) = {
                         let mut st = state_rc.borrow_mut();
                         st.last_update_check = Instant::now();
@@ -1001,6 +1002,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             open_or_focus_internal_tab(state_rc, BOOKMARKS_URL);
         }
 
+        AppEvent::OpenReadLater(article) => {
+            hide_overlay_if_open(state_rc);
+            state_rc.borrow_mut().read_later_open = article;
+            open_or_focus_internal_tab(state_rc, READ_LATER_URL);
+            push_read_later_changed(state_rc);
+        }
+
         AppEvent::OpenPasswords => {
             open_or_focus_internal_tab(state_rc, PASSWORDS_URL);
         }
@@ -1028,6 +1036,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleExtensionsMenu { anchor_right_dip } => {
+            if just_closed(state_rc, OverlayMode::ExtensionsMenu) {
+                return;
+            }
             show_extensions_menu(state_rc, anchor_right_dip);
         }
 
@@ -2074,16 +2085,95 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
+        AppEvent::ToggleDownloadsMenu => {
+            if !just_closed(state_rc, OverlayMode::DownloadsMenu) {
+                toggle_downloads_menu(state_rc);
+            }
+        }
+
+        AppEvent::DownloadMenu(action) => run_download_action(state_rc, action),
+
         AppEvent::ToggleShieldMenu { anchor_right_dip } => {
+            if just_closed(state_rc, OverlayMode::ShieldMenu) {
+                return;
+            }
             show_shield_menu(state_rc, anchor_right_dip);
         }
 
         AppEvent::ToggleSiteInfoMenu { anchor_left_dip } => {
+            if just_closed(state_rc, OverlayMode::SiteInfoMenu) {
+                return;
+            }
             show_site_info_menu(state_rc, anchor_left_dip);
         }
 
-        AppEvent::SiteInfoShowCertificate(show) => {
-            set_site_info_show_certificate(state_rc, show);
+        AppEvent::SiteInfoShowPage(page) => {
+            set_site_info_page(state_rc, page);
+        }
+
+        AppEvent::SiteInfoSetPermission { kind, state } => {
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == st.active_tab_id)
+                    .and_then(|t| Some((t.webview.clone()?, crate::permissions::origin_of(&t.url)?, st.hwnd, t.id)))
+            };
+            if let Some((wv, origin, owner, tab_id)) = target {
+                let list_from = wv.clone();
+                crate::permissions::set(&wv, &origin, kind, state, move |_| {
+                    crate::permissions::list(&list_from, move |items| {
+                        enqueue_event_for(owner, AppEvent::SitePermissionsLoaded { tab_id, items });
+                    });
+                });
+            }
+        }
+
+        AppEvent::SitePermissionsLoaded { tab_id, items } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                let origin = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id && t.id == st.active_tab_id)
+                    .and_then(|t| crate::permissions::origin_of(&t.url));
+                if let Some(origin) = origin {
+                    st.site_info_permissions =
+                        Some(items.into_iter().filter(|p| p.origin == origin).collect());
+                }
+            }
+            refresh_site_info_if_open(state_rc);
+            push_site_permissions(state_rc);
+        }
+
+        AppEvent::SettingsSetPermission { tab_id, origin, kind, state } => {
+            let target = {
+                let st = state_rc.borrow();
+                st.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| Some((t.webview.clone()?, st.hwnd)))
+            };
+            if let Some((wv, owner)) = target {
+                crate::permissions::set(&wv, &origin, &kind, state, move |_| {
+                    enqueue_event_for(owner, AppEvent::SettingsLoadPermissions);
+                });
+            }
+        }
+
+        AppEvent::SettingsLoadPermissions => push_site_permissions(state_rc),
+
+        AppEvent::SettingsSetPermissionBlocked { kind, blocked } => {
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.blocked_permissions.retain(|k| *k != kind);
+                if blocked && crate::permissions::KINDS.iter().any(|k| k.0 == kind) {
+                    st.config.blocked_permissions.push(kind);
+                }
+                st.config.save(&st.config_path);
+            }
+            sync_settings_across_windows(state_rc);
+            broadcast_settings_state(state_rc);
         }
 
         AppEvent::SiteInfoCopyCertFingerprint => {
@@ -2624,6 +2714,202 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             push_bookmarks_state(state_rc);
         }
 
+        AppEvent::SaveForLater => {
+            let target = active_site_url(state_rc).and_then(|_| {
+                let st = state_rc.borrow();
+                let tab = st.tabs.iter().find(|t| t.id == st.active_tab_id)?;
+                Some((tab.webview.clone()?, st.hwnd, tab.id))
+            });
+            let Some((wv, owner, tab_id)) = target else {
+                push_toast(state_rc, "Only web pages can be saved for later");
+                return;
+            };
+            push_toast(state_rc, "Saving this page…");
+            crate::read_later::capture(&wv, move |res| {
+                enqueue_event_for(
+                    owner,
+                    AppEvent::SavedForLater {
+                        tab_id,
+                        result: res.map(Box::new),
+                    },
+                );
+            });
+        }
+
+        AppEvent::SavedForLater { tab_id, result } => {
+            let is_site = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+            let saved = result.and_then(|a| {
+                if !is_site(&a.url) {
+                    return Err("The page changed".to_string());
+                }
+                state_rc.borrow().storage.save_article(&a)?;
+                Ok(a.text.chars().count())
+            });
+            match saved {
+                Ok(chars) => {
+                    let text = if chars < 200 {
+                        "Saved, but this page has almost no text to read"
+                    } else {
+                        "Saved for later"
+                    };
+                    push_toast_with_action(state_rc, text, Some("Open"), Some("read_later"));
+                    push_read_later_changed(state_rc);
+                }
+                Err(e) => {
+                    crate::webview::log_webview_error(&format!("Save for later, tab {tab_id}: {e}"));
+                    push_toast(state_rc, "This page could not be saved");
+                }
+            }
+        }
+
+        AppEvent::ReadLaterList { tab_id, query } => {
+            let (wv, payload) = {
+                let mut st = state_rc.borrow_mut();
+                let Some(wv) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id && t.url == READ_LATER_URL)
+                    .and_then(|t| t.webview.clone())
+                else {
+                    return;
+                };
+                let open = st.read_later_open.take();
+                let payload = serde_json::json!({
+                    "type": "read_later_list",
+                    "items": st.storage.list_articles(&query, 1000),
+                    "query": query,
+                    "open": open,
+                    "motionMode": st.config.motion_mode.as_str(),
+                });
+                (wv, payload.to_string())
+            };
+            post_json_to_webview(&wv, &payload);
+        }
+
+        AppEvent::ReadLaterGet { tab_id, url } => {
+            let (wv, payload) = {
+                let st = state_rc.borrow();
+                let wv = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id && t.url == READ_LATER_URL)
+                    .and_then(|t| t.webview.clone());
+                let (Some(wv), Some((html, images))) = (wv, st.storage.article_content(&url)) else {
+                    return;
+                };
+                let payload = serde_json::json!({
+                    "type": "read_later_article",
+                    "url": url,
+                    "html": html,
+                    "images": images,
+                });
+                (wv, payload.to_string())
+            };
+            post_json_to_webview(&wv, &payload);
+        }
+
+        AppEvent::ReadLaterDelete(url) => {
+            state_rc.borrow().storage.delete_article(&url);
+            push_read_later_changed(state_rc);
+        }
+
+        AppEvent::ReadLaterSetRead { url, read } => {
+            state_rc.borrow().storage.set_article_read(&url, read);
+            push_read_later_changed(state_rc);
+        }
+
+        AppEvent::TogglePictureInPicture => {
+            let target = {
+                let st = state_rc.borrow();
+                // A floating video is closed from any tab.
+                st.tabs
+                    .iter()
+                    .find(|t| t.in_pip && t.webview.is_some())
+                    .or_else(|| st.tabs.iter().find(|t| t.id == st.active_tab_id))
+                    .and_then(|t| Some((t.webview.clone()?, t.id, st.hwnd)))
+            };
+            let Some((wv, tab_id, owner)) = target else {
+                push_toast(state_rc, "There is no video on this page");
+                return;
+            };
+            crate::webview::toggle_picture_in_picture(&wv, move |result| {
+                enqueue_event_for(owner, AppEvent::PictureInPictureDone { tab_id, result });
+            });
+        }
+
+        AppEvent::PictureInPictureDone { tab_id, result } => {
+            let message = match result.as_str() {
+                "open" | "closed" => {
+                    let open = result == "open";
+                    handle_event(state_rc, AppEvent::PictureInPictureChanged { tab_id, open });
+                    return;
+                }
+                "frame" => "Right-click the video and pick Picture in picture",
+                "refused" => "This video can't float",
+                _ => "There is no video on this page",
+            };
+            push_toast(state_rc, message);
+        }
+
+        AppEvent::PictureInPictureChanged { tab_id, open } => {
+            let mut st = state_rc.borrow_mut();
+            if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.in_pip = open;
+            }
+        }
+
+        AppEvent::TranslatePage => {
+            let language = {
+                let st = state_rc.borrow();
+                crate::translate::target_language(&st.config.translate_language)
+            };
+            let url = active_site_url(state_rc).unwrap_or_default();
+            match crate::translate::page_url(&url, &language) {
+                Ok(url) => handle_event(state_rc, AppEvent::NewTab { url, activate: true }),
+                Err(message) => push_toast(state_rc, message),
+            }
+        }
+
+        AppEvent::TranslateText(Some(text)) => {
+            if text.trim().is_empty() {
+                push_toast(state_rc, "Select some text to translate first");
+                return;
+            }
+            let (url, shortened) = {
+                let st = state_rc.borrow();
+                let language = crate::translate::target_language(&st.config.translate_language);
+                crate::translate::text_url(&text, &language)
+            };
+            handle_event(state_rc, AppEvent::NewTab { url, activate: true });
+            if shortened {
+                push_toast(state_rc, "Only the start of the text fits in a translation");
+            }
+        }
+
+        AppEvent::TranslateText(None) => {
+            let target = active_webview(state_rc).map(|wv| (wv, state_rc.borrow().hwnd));
+            let Some((wv, owner)) = target else {
+                push_toast(state_rc, "Select some text to translate first");
+                return;
+            };
+            crate::webview::read_selected_text(&wv, move |text| {
+                enqueue_event_for(owner, AppEvent::TranslateText(Some(text)));
+            });
+        }
+
+        AppEvent::SettingsSetTranslateLanguage(language) => {
+            if !language.chars().all(|c| c.is_ascii_alphabetic() || c == '-') || language.len() > 8 {
+                return;
+            }
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.translate_language = language;
+                st.config.save(&st.config_path);
+            }
+            sync_settings_across_windows(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
         AppEvent::PasswordsReady => {
             push_passwords_state(state_rc);
         }
@@ -2648,6 +2934,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         // --- Settings ---
         AppEvent::SettingsReady => {
             broadcast_settings_state(state_rc);
+            push_site_permissions(state_rc);
             let pending_css = {
                 let mut st = state_rc.borrow_mut();
                 st.pending_settings_css_host.take().map(|host| {
@@ -2733,6 +3020,51 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 save_download_folder(state_rc, torrents, dir.to_string_lossy().into_owned());
             }
         }
+
+        AppEvent::SettingsPickSyncFolder { tab_id } => {
+            let owner = state_rc.borrow().hwnd;
+            let start = std::env::var_os("OneDrive").map(PathBuf::from);
+            let title = "Folder that all your PCs share";
+            if let Some(dir) = crate::downloads::pick_folder(owner, title, start.as_deref()) {
+                post_to_tab(
+                    state_rc,
+                    tab_id,
+                    &serde_json::json!({
+                        "type": "sync_folder",
+                        "folder": dir.to_string_lossy(),
+                        "used": crate::sync::has_sync_files(&dir),
+                    }),
+                );
+            }
+        }
+
+        AppEvent::SettingsSuggestPassphrase { tab_id } => {
+            post_to_tab(
+                state_rc,
+                tab_id,
+                &serde_json::json!({
+                    "type": "sync_passphrase",
+                    "text": crate::sync::suggest_passphrase(),
+                }),
+            );
+        }
+
+        AppEvent::SettingsTurnOnSync { folder, passphrase } => {
+            crate::sync::turn_on(sync_paths(), PathBuf::from(folder), passphrase);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsTurnOffSync => {
+            crate::sync::turn_off(&state_rc.borrow().storage);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SettingsSyncNow => {
+            start_sync(state_rc);
+            broadcast_settings_state(state_rc);
+        }
+
+        AppEvent::SyncFinished(result) => finish_sync(state_rc, result),
 
         AppEvent::SettingsResetFolder { torrents } => {
             save_download_folder(state_rc, torrents, String::new());
@@ -3311,6 +3643,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let mut st = state_rc.borrow_mut();
                 st.downloads
                     .retain(|d| d.status != "Complete" && d.status != "Interrupted");
+                {
+                    let st = &mut *st;
+                    st.download_ops.retain(|id, _| st.downloads.iter().any(|d| d.id == *id));
+                }
                 if !st.is_private {
                     st.storage.clear_completed_download_history();
                 }
@@ -3339,7 +3675,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if !st.is_private {
                     st.storage.delete_download_history(history_id);
                 }
+                let st = &mut *st;
                 st.downloads.retain(|d| d.history_id != Some(history_id));
+                st.download_ops.retain(|id, _| st.downloads.iter().any(|d| d.id == *id));
             }
             push_downloads_state(state_rc);
         }
@@ -3363,7 +3701,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     Some(picked) => {
                         let _ = args.SetResultFilePath(&windows_core::HSTRING::from(picked.as_path()));
                         let picked = picked.to_string_lossy().into_owned();
-                        crate::webview::track_download(owner, op, picked, source_url);
+                        crate::webview::track_download(owner, op, picked, source_url, None);
                     }
                     None => {
                         let _ = args.SetCancel(true);
@@ -3386,9 +3724,31 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Download")
                 .to_string();
-            let toast_msg = format!("Downloading {filename}");
             let _ = mime;
             let now_ts = unix_timestamp_now();
+            let continued = {
+                let mut st = state_rc.borrow_mut();
+                let item = st.downloads.iter_mut().find(|d| d.id == id);
+                item.map(|dl| {
+                    dl.status = "Downloading".to_string();
+                    dl.error = "";
+                    dl.is_live = true;
+                    dl.can_pause = true;
+                    dl.can_resume = false;
+                    dl.finished_at = 0;
+                })
+                .is_some()
+            };
+            if continued {
+                let mut st = state_rc.borrow_mut();
+                if let Some(earlier) = st.download_ops.insert(id, op) {
+                    st.earlier_download_ops.push((id, earlier));
+                }
+                drop(st);
+                push_chrome_state(state_rc);
+                push_downloads_state(state_rc);
+                return;
+            }
             {
                 let mut st = state_rc.borrow_mut();
                 let history_id = if !st.is_private {
@@ -3418,6 +3778,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         total_bytes,
                         speed_bps: 0,
                         status: "Downloading".to_string(),
+                        error: "",
                         is_torrent: false,
                         torrent_id: None,
                         peers: 0,
@@ -3425,6 +3786,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         can_resume: false,
                         is_live: true,
                         started_at: now_ts,
+                        finished_at: 0,
                         last_speed_bytes: 0,
                         last_speed_at: Some(Instant::now()),
                     },
@@ -3432,7 +3794,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
-            push_toast(state_rc, &toast_msg);
+            open_downloads_menu_briefly(state_rc);
         }
 
         AppEvent::DownloadUpdated {
@@ -3440,11 +3802,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             received_bytes,
             total_bytes,
             status,
+            error,
+            resumable,
         } => {
             {
                 let mut st = state_rc.borrow_mut();
+                let stopped = status == "Complete" || status == "Interrupted";
                 let is_private = st.is_private;
                 let mut db_update: Option<(i64, u64, u64, String, bool)> = None;
+                let mut outcome = None;
                 if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == id) {
                     let now = Instant::now();
                     if status == "Downloading" {
@@ -3475,9 +3841,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     dl.can_pause = status == "Downloading";
                     dl.can_resume = status == "Paused";
+                    if stopped && dl.status != status {
+                        outcome = Some((status == "Complete", now));
+                        dl.finished_at = unix_timestamp_now();
+                    }
                     dl.status = status.clone();
-                    if status == "Complete" || status == "Interrupted" {
-                        dl.is_live = false;
+                    dl.error = error;
+                    // A download that failed can be started again.
+                    dl.is_live = !stopped;
+                    if stopped {
                         if !is_private {
                             if let Some(hid) = dl.history_id {
                                 db_update = Some((hid, dl.received_bytes, dl.total_bytes, status.clone(), true));
@@ -3492,9 +3864,15 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if let Some((hid, recv, tot, st_label, done)) = db_update {
                     st.storage.update_download_history(hid, recv, tot, &st_label, done);
                 }
-                if status == "Complete" || status == "Interrupted" {
+                if outcome.is_some() {
+                    st.download_outcome = outcome;
+                }
+                if status == "Complete" || (status == "Interrupted" && !resumable) {
                     st.download_ops.remove(&id);
                 }
+            }
+            if status == "Complete" {
+                state_rc.borrow_mut().earlier_download_ops.retain(|(i, _)| *i != id);
             }
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
@@ -3519,6 +3897,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some(op) = op {
                 cancel_download_op(&op);
             }
+            state_rc.borrow_mut().earlier_download_ops.retain(|(i, _)| *i != id);
             {
                 let mut st = state_rc.borrow_mut();
                 let hid = st
@@ -3553,8 +3932,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             );
         }
 
-        AppEvent::TorrentAddFailed(error) => {
-            push_toast(state_rc, &format!("Torrent not added: {error}"));
+        AppEvent::TorrentNotice(message) => {
+            push_toast(state_rc, &message);
         }
 
         AppEvent::AddTorrentSource(raw) => {
@@ -3562,25 +3941,28 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if src.is_empty() {
                 return;
             }
+            let private = state_rc.borrow().is_private;
             let p = std::path::Path::new(&src);
             if p.is_file() {
-                crate::torrent::add_torrent_file(p.to_path_buf());
+                crate::torrent::add_torrent_file(p.to_path_buf(), private);
             } else {
-                crate::torrent::add_magnet_or_url(src);
+                crate::torrent::add_magnet_or_url(src, private);
             }
+            state_rc.borrow_mut().torrent_requested = true;
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
             push_toast(state_rc, "Adding torrent…");
         }
 
-        AppEvent::AddTorrentBytes { filename, bytes } => {
+        AppEvent::AddTorrentBytes { bytes } => {
             if bytes.is_empty() {
                 return;
             }
-            crate::torrent::add_torrent_bytes(bytes);
+            crate::torrent::add_torrent_bytes(bytes, state_rc.borrow().is_private);
+            state_rc.borrow_mut().torrent_requested = true;
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
-            push_toast(state_rc, &format!("Downloading {filename}"));
+            push_toast(state_rc, "Adding torrent…");
         }
 
         AppEvent::TorrentPause(id) => crate::torrent::pause_torrent(id),
@@ -3591,13 +3973,28 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::TorrentsSnapshot(list) => {
-            {
+            let added = {
                 let mut st = state_rc.borrow_mut();
+                let before = |id: usize| st.torrents.iter().find(|t| t.torrent_id == id);
+                let added = st.torrent_requested && list.iter().any(|t| before(t.torrent_id).is_none());
+                let ended = list.iter().find_map(|t| {
+                    let old = &before(t.torrent_id)?.status;
+                    let changed = |is: fn(&str) -> bool| is(&t.status) && !is(old);
+                    if changed(crate::download_menu::is_finished) {
+                        Some(true)
+                    } else {
+                        changed(crate::download_menu::is_failed).then_some(false)
+                    }
+                });
+                if let Some(ok) = ended {
+                    st.download_outcome = Some((ok, Instant::now()));
+                }
                 if !st.is_private {
                     let newly_done: Vec<_> = list
                         .iter()
                         .filter(|t| {
-                            matches!(t.status.as_str(), "Complete" | "Seeding")
+                            !t.private
+                                && matches!(t.status.as_str(), "Complete" | "Seeding")
                                 && !st.recorded_torrent_history.contains_key(&t.torrent_id)
                         })
                         .map(|t| {
@@ -3623,9 +4020,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
                 st.torrents = list;
-            }
+                if added {
+                    st.torrent_requested = false;
+                }
+                added
+            };
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
+            if added {
+                open_downloads_menu_briefly(state_rc);
+            }
         }
 
         // --- #5 Tab Groups & Drag-Out ---
@@ -4074,6 +4478,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                     if tab.pinned
                         || tab.is_playing_audio
+                        || tab.in_pip
                         || is_internal_url(&tab.url)
                     {
                         continue;
@@ -4161,6 +4566,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 );
             }
             if is_primary {
+                start_sync(state_rc);
                 maybe_snapshot_session_cookies(state_rc, 25);
             }
             if vault_locked_now {
@@ -4212,6 +4618,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     if on_screen.contains(&tab.id)
                         || tab.pinned
                         || tab.is_playing_audio
+                        || tab.in_pip
                         || is_internal_url(&tab.url)
                         || tab.sleep_state != TabSleepState::Active
                     {
@@ -4436,8 +4843,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     | OverlayMode::ExtensionsMenu
                     | OverlayMode::ShieldMenu
                     | OverlayMode::SiteInfoMenu
+                    | OverlayMode::DownloadsMenu
             ) && opened_at.elapsed() >= std::time::Duration::from_millis(200)
             {
+                state_rc.borrow_mut().panel_just_closed = Some((mode, Instant::now()));
                 hide_overlay_without_focus(state_rc);
             }
         }
@@ -4478,8 +4887,12 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     | OverlayMode::ExtensionsMenu
                     | OverlayMode::ShieldMenu
                     | OverlayMode::SiteInfoMenu
+                    | OverlayMode::DownloadsMenu
             ) && opened_at.elapsed() < std::time::Duration::from_millis(200);
+            // A downloads list that opened by itself is left to close by itself.
+            let closes_itself = state_rc.borrow().downloads_menu_close_at.is_some();
             if !in_grace
+                && !closes_itself
                 && matches!(
                     mode,
                     OverlayMode::Omnibox
@@ -4492,6 +4905,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         | OverlayMode::ExtensionsMenu
                         | OverlayMode::ShieldMenu
                         | OverlayMode::SiteInfoMenu
+                        | OverlayMode::DownloadsMenu
                 )
             {
                 hide_overlay_without_focus(state_rc);
@@ -4984,6 +5398,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let mut st = state_rc.borrow_mut();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.is_loading = true;
+                    tab.in_pip = false;
                     tab.blocked_count = 0;
                     tab.blocked_breakdown.clear();
                     tab.blocked_domains.clear();
@@ -7560,6 +7975,10 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             "bookmarks" => {
                 hide_overlay_if_open(state_rc);
                 handle_event(state_rc, AppEvent::OpenBookmarks);
+            }
+            "read_later" => {
+                hide_overlay_if_open(state_rc);
+                handle_event(state_rc, AppEvent::OpenReadLater(None));
             }
             "downloads" => {
                 hide_overlay_if_open(state_rc);

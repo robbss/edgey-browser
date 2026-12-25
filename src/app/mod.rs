@@ -8,9 +8,10 @@ use crate::importer::{
 use crate::omnibox::{
     eval_calculator, extract_host, find_inline_autocomplete, fuzzy_score, google_search_url,
     is_direct_url, match_keyword_preview, resolve_input_with_keywords, strip_tracking_params,
-    substring_score, is_internal_url, BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL,
+    substring_score, is_internal_url, BOOKMARKS_URL, READ_LATER_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL,
     NEWTAB_URL, PASSWORDS_URL, SETTINGS_URL, VIEWER_URL,
 };
+use crate::overlay_ui::SiteInfoPage;
 use crate::overlay::{hide_overlay, show_command_palette, show_omnibox_dropdown};
 use crate::storage::{
     derive_badge, BookmarkEntry, HistoryEntry, NewDownloadHistory, RecordedFlow, SearchKeyword,
@@ -65,6 +66,7 @@ use agent_bridge::*;
 pub use content_messages::parse_content_message;
 use events::*;
 pub use extensions::hide_extension_popup;
+pub use overlays::tick_downloads;
 use extensions::*;
 use overlays::*;
 
@@ -122,6 +124,7 @@ pub enum OverlayMode {
     ExtensionsMenu,
     ShieldMenu,
     SiteInfoMenu,
+    DownloadsMenu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,6 +172,9 @@ pub struct DownloadItem {
     pub total_bytes: u64,
     pub speed_bps: u64,
     pub status: String,
+    /// Why it stopped, when it did.
+    #[serde(skip)]
+    pub error: &'static str,
     pub is_torrent: bool,
     pub torrent_id: Option<usize>,
     pub peers: usize,
@@ -176,6 +182,9 @@ pub struct DownloadItem {
     pub can_resume: bool,
     pub is_live: bool,
     pub started_at: i64,
+    /// 0 when it has not finished, or when that is not known.
+    #[serde(skip)]
+    pub finished_at: i64,
     #[serde(skip)]
     pub last_speed_bytes: u64,
     #[serde(skip)]
@@ -195,7 +204,12 @@ pub enum OverlayAction {
     ToggleBookmark,
     ToggleShield,
     OpenHistory,
-    OpenBookmarks,
+    OpenBookmarks,    OpenReadLater(Option<String>),
+    SaveForLater,
+    TogglePictureInPicture,
+    TranslatePage,
+    TranslateSelection,
+
     OpenPasswords,
     OpenExtensions,
     TogglePinActive,
@@ -368,6 +382,8 @@ pub enum AppEvent {
     ReloadOrStop,
     Reload,
     Stop,
+    ToggleDownloadsMenu,
+    DownloadMenu(crate::download_menu::DownloadAction),
     ToggleShieldMenu {
         anchor_right_dip: f32,
     },
@@ -375,7 +391,27 @@ pub enum AppEvent {
         anchor_left_dip: f32,
     },
     ToggleSiteHttpsException,
-    SiteInfoShowCertificate(bool),
+    SiteInfoShowPage(SiteInfoPage),
+    SiteInfoSetPermission {
+        kind: &'static str,
+        state: crate::permissions::PermissionState,
+    },
+    /// What the sites in a tab's profile may use.
+    SitePermissionsLoaded {
+        tab_id: u64,
+        items: Vec<crate::permissions::SitePermission>,
+    },
+    SettingsSetPermission {
+        tab_id: u64,
+        origin: String,
+        kind: String,
+        state: crate::permissions::PermissionState,
+    },
+    SettingsLoadPermissions,
+    SettingsSetPermissionBlocked {
+        kind: String,
+        blocked: bool,
+    },
     SiteInfoCopyCertFingerprint,
     SiteInfoCopyCertPem,
     SiteInfoOpenSystemCertViewer,
@@ -410,6 +446,8 @@ pub enum AppEvent {
     OpenSettings,
     OpenHistory,
     OpenBookmarks,
+    /// Shows the read later page, with the saved copy of this address open if one is given.
+    OpenReadLater(Option<String>),
     OpenPasswords,
     OpenBrandMenu {
         x: f32,
@@ -434,6 +472,37 @@ pub enum AppEvent {
         folder: String,
     },
     BookmarksDeleteUrl(String),
+    SaveForLater,
+    SavedForLater {
+        tab_id: u64,
+        result: Result<Box<crate::read_later::Article>, String>,
+    },
+    ReadLaterList {
+        tab_id: u64,
+        query: String,
+    },
+    ReadLaterGet {
+        tab_id: u64,
+        url: String,
+    },
+    ReadLaterDelete(String),
+    ReadLaterSetRead {
+        url: String,
+        read: bool,
+    },
+    TogglePictureInPicture,
+    PictureInPictureDone {
+        tab_id: u64,
+        result: String,
+    },
+    PictureInPictureChanged {
+        tab_id: u64,
+        open: bool,
+    },
+    TranslatePage,
+    /// Translates this text, or the text selected on the page when there is none.
+    TranslateText(Option<String>),
+    SettingsSetTranslateLanguage(String),
     PasswordsReady,
     SidebarRevealDownload(String),
     // Settings actions
@@ -447,6 +516,12 @@ pub enum AppEvent {
     },
     /// Pick the folder for torrents, or for all other downloads.
     SettingsPickFolder { torrents: bool },
+    SettingsPickSyncFolder { tab_id: u64 },
+    SettingsSuggestPassphrase { tab_id: u64 },
+    SettingsTurnOnSync { folder: String, passphrase: String },
+    SettingsTurnOffSync,
+    SettingsSyncNow,
+    SyncFinished(Result<crate::sync::Outcome, String>),
     SettingsResetFolder { torrents: bool },
     SettingsSaveConfig {
         https_only: bool,
@@ -538,6 +613,9 @@ pub enum AppEvent {
         received_bytes: u64,
         total_bytes: u64,
         status: String,
+        error: &'static str,
+        /// A stopped download can carry on where it was.
+        resumable: bool,
     },
     DownloadPause(u64),
     DownloadResume(u64),
@@ -551,9 +629,8 @@ pub enum AppEvent {
         popup: Rc<crate::webview::PendingPopup>,
         activate: bool,
     },
-    TorrentAddFailed(String),
+    TorrentNotice(String),
     AddTorrentBytes {
-        filename: String,
         bytes: Vec<u8>,
     },
     TorrentPause(usize),
@@ -1061,6 +1138,8 @@ pub struct Tab {
     pub can_go_forward: bool,
     pub is_playing_audio: bool,
     pub is_muted: bool,
+    /// A video from this tab floats in its own window, so the tab has to stay awake.
+    pub in_pip: bool,
     pub blocked_count: u32,
     pub blocked_breakdown: crate::adblock::BlockedBreakdown,
     pub blocked_domains: std::collections::HashMap<String, u32>,
@@ -1175,6 +1254,7 @@ struct SettingsStateSnapshot {
     is_recording: bool,
     download_dir: PathBuf,
     torrent_dir: PathBuf,
+    sync: crate::sync::Status,
 }
 
 #[derive(Serialize)]
@@ -1286,7 +1366,6 @@ struct RawContentMessage {
     path: Option<String>,
     #[serde(rename = "dataBase64")]
     data_base64: Option<String>,
-    filename: Option<String>,
     #[serde(rename = "deleteFiles")]
     delete_files: Option<bool>,
     #[serde(rename = "newTab")]
@@ -1312,6 +1391,8 @@ struct RawContentMessage {
     torrent_seeding: Option<crate::config::TorrentSeeding>,
     #[serde(rename = "torrentPeers")]
     torrent_peers: Option<u32>,
+    permission: Option<String>,
+    state: Option<crate::permissions::PermissionState>,
     #[serde(rename = "backupJson")]
     backup_json: Option<String>,
     domain: Option<String>,
@@ -1372,7 +1453,11 @@ pub struct AppState {
     pub pending_settings_css_host: Option<String>,
     pub pending_settings_section: Option<String>,
     pub site_info_anchor_left_dip: f32,
-    pub site_info_show_cert: bool,
+    pub site_info_page: SiteInfoPage,
+    /// What the site in the site info panel may use, once loaded.
+    pub site_info_permissions: Option<Vec<crate::permissions::SitePermission>>,
+    /// Saved article to show once the read later page asks for its list.
+    pub read_later_open: Option<String>,
     pub site_info_cert_status: crate::cert::SiteCertStatus,
     pub omnibox_rect_dip: Option<(f32, f32, f32)>,
     pub tabs: Vec<Tab>,
@@ -1386,7 +1471,23 @@ pub struct AppState {
     pub fx_rates: std::collections::HashMap<String, f64>,
     pub downloads: Vec<DownloadItem>,
     pub download_ops: std::collections::HashMap<u64, ICoreWebView2DownloadOperation>,
+    /// Earlier handles of downloads that picked up after a lost connection. Letting go of one
+    /// makes WebView2 stop reporting on the rest of the download, so they stay until it ends.
+    pub earlier_download_ops: Vec<(u64, ICoreWebView2DownloadOperation)>,
     pub torrents: Vec<crate::torrent::TorrentSnapshot>,
+    /// The toolbar has a downloads button from the first download on.
+    pub downloads_button_shown: bool,
+    /// How the last download ended, while the toolbar button still shows it. True is success.
+    pub download_outcome: Option<(bool, Instant)>,
+    /// When the downloads list closes by itself. Only set when it opened by itself.
+    pub downloads_menu_close_at: Option<Instant>,
+    /// A torrent was just added here and is not in `torrents` yet.
+    pub torrent_requested: bool,
+    /// The panel that closed because something else was clicked, so that a click on its own
+    /// button does not open it again.
+    pub panel_just_closed: Option<(OverlayMode, Instant)>,
+    pub toast_hwnd: HWND,
+    pub toast_shown: bool,
     pub recorded_torrent_history: std::collections::HashMap<usize, i64>,
     pub initial_url: String,
     pub open_initial_url_after_restore: bool,
@@ -1447,7 +1548,8 @@ pub struct AppState {
 }
 
 pub enum BgEvent {
-    TorrentAddFailed(String),
+    SyncFinished(Result<crate::sync::Outcome, String>),
+    TorrentNotice(String),
     VaultAuthCompleted {
         ok: bool,
         pending_action: PendingVaultAction,
@@ -1794,6 +1896,18 @@ pub fn check_site_disable_js(uri: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether the user turned this permission off for every site.
+pub fn is_permission_blocked(kind: &str) -> bool {
+    with_app_state(|state_rc| {
+        state_rc
+            .try_borrow()
+            .ok()
+            .map(|st| st.config.blocked_permissions.iter().any(|k| k == kind))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
 pub fn check_site_auto_dark(uri: &str) -> bool {
     let host = extract_host(uri);
     if host.is_empty() {
@@ -1944,7 +2058,8 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                     rates_json,
                     fetched_at,
                 },
-                BgEvent::TorrentAddFailed(error) => AppEvent::TorrentAddFailed(error),
+                BgEvent::SyncFinished(result) => AppEvent::SyncFinished(result),
+                BgEvent::TorrentNotice(message) => AppEvent::TorrentNotice(message),
                 BgEvent::TorrentsSnapshot(list) => AppEvent::TorrentsSnapshot(list),
                 BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
                 BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
@@ -2085,6 +2200,7 @@ fn hide_overlay_inner(state_rc: &Rc<RefCell<AppState>>, restore_focus: bool) {
             (prev, st.hwnd, HWND(std::ptr::null_mut()))
         } else {
             st.overlay_mode = OverlayMode::Hidden;
+            st.downloads_menu_close_at = None;
             st.active_menu_kind = ActiveMenuKind::None;
             st.overlay_items.clear();
             st.overlay_selected = 0;
@@ -2414,7 +2530,6 @@ pub fn push_chrome_state(state_rc: &Rc<RefCell<AppState>>) {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
-        st.chrome_ui.expire_toast();
         let active_title = st
             .tabs
             .iter()
@@ -2489,6 +2604,30 @@ fn push_bookmarks_state(state_rc: &Rc<RefCell<AppState>>) {
     for wv in targets {
         post_json_to_webview(&wv, &payload);
     }
+}
+
+/// Tells open read later pages to ask for their list again.
+fn push_read_later_changed(state_rc: &Rc<RefCell<AppState>>) {
+    let targets: Vec<ICoreWebView2> = state_rc
+        .borrow()
+        .tabs
+        .iter()
+        .filter(|t| t.url == READ_LATER_URL)
+        .filter_map(|t| t.webview.clone())
+        .collect();
+    for wv in targets {
+        post_json_to_webview(&wv, r#"{"type":"read_later_changed"}"#);
+    }
+}
+
+/// Address of the page in the active tab, if it is a website.
+fn active_site_url(state_rc: &Rc<RefCell<AppState>>) -> Option<String> {
+    let st = state_rc.borrow();
+    st.tabs
+        .iter()
+        .find(|t| t.id == st.active_tab_id)
+        .filter(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+        .map(|t| t.url.clone())
 }
 
 fn push_passwords_state(state_rc: &Rc<RefCell<AppState>>) {
@@ -2604,7 +2743,129 @@ fn shell_open_path(path: &str) {
     }
 }
 
+/// The unfinished download that `op` is the rest of: same address and size, starting exactly
+/// where that one stopped. Returns its id and path.
+pub fn continued_download(
+    source_url: &str,
+    op: &ICoreWebView2DownloadOperation,
+) -> Option<(u64, String)> {
+    let bytes = crate::webview::download_op_bytes(op);
+    if bytes.0 <= 0 {
+        return None;
+    }
+    with_app_state(|st| {
+        let st = st.try_borrow().ok()?;
+        st.downloads
+            .iter()
+            .filter(|d| d.source_url == source_url)
+            .filter(|d| matches!(d.status.as_str(), "Downloading" | "Paused" | "Interrupted"))
+            .find(|d| {
+                st.download_ops
+                    .get(&d.id)
+                    .is_some_and(|old| crate::webview::download_op_bytes(old) == bytes)
+            })
+            .map(|d| (d.id, d.path.clone()))
+    })
+    .flatten()
+}
+
+/// This session's downloads and torrents, followed by older ones from the history.
+fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
+    let mut items: Vec<DownloadItem> = Vec::new();
+    let mut seen_history_ids = std::collections::HashSet::new();
+
+    for d in &st.downloads {
+        if let Some(hid) = d.history_id {
+            seen_history_ids.insert(hid);
+        }
+        items.push(d.clone());
+    }
+
+    let now_ts = unix_timestamp_now();
+    let mut seen_live_torrents = std::collections::HashSet::new();
+    for t in &st.torrents {
+        let hid = st.recorded_torrent_history.get(&t.torrent_id).copied();
+        if let Some(h) = hid {
+            seen_history_ids.insert(h);
+        }
+        seen_live_torrents.insert((
+            t.name.to_ascii_lowercase(),
+            t.output_dir.to_ascii_lowercase(),
+        ));
+        items.push(DownloadItem {
+            id: 1_000_000_000 + t.torrent_id as u64,
+            history_id: hid,
+            filename: t.name.clone(),
+            path: t.output_dir.clone(),
+            source_url: String::new(),
+            received_bytes: t.received_bytes,
+            total_bytes: t.total_bytes,
+            speed_bps: t.speed_bps,
+            status: t.status.clone(),
+            error: "",
+            is_torrent: true,
+            torrent_id: Some(t.torrent_id),
+            peers: t.peers,
+            can_pause: t.can_pause,
+            can_resume: t.can_resume,
+            is_live: true,
+            started_at: now_ts,
+            finished_at: 0,
+            last_speed_bytes: 0,
+            last_speed_at: None,
+        });
+    }
+
+    if !st.is_private {
+        let mut seen_torrent_history_keys = std::collections::HashSet::new();
+        for rec in st.storage.list_download_history(200) {
+            if seen_history_ids.contains(&rec.id) {
+                if let Some(item) = items
+                    .iter_mut()
+                    .find(|i| i.is_torrent && i.history_id == Some(rec.id))
+                {
+                    item.finished_at = rec.completed_at;
+                }
+                continue;
+            }
+            if rec.is_torrent {
+                let key = (
+                    rec.filename.to_ascii_lowercase(),
+                    rec.path.to_ascii_lowercase(),
+                );
+                if seen_live_torrents.contains(&key) || !seen_torrent_history_keys.insert(key) {
+                    continue;
+                }
+            }
+            items.push(DownloadItem {
+                id: 0,
+                history_id: Some(rec.id),
+                filename: rec.filename,
+                path: rec.path,
+                source_url: rec.source_url,
+                received_bytes: rec.received_bytes,
+                total_bytes: rec.total_bytes,
+                speed_bps: 0,
+                status: rec.status,
+                error: "",
+                is_torrent: rec.is_torrent,
+                torrent_id: None,
+                peers: 0,
+                can_pause: false,
+                can_resume: false,
+                is_live: false,
+                started_at: rec.started_at,
+                finished_at: rec.completed_at,
+                last_speed_bytes: 0,
+                last_speed_at: None,
+            });
+        }
+    }
+    items
+}
+
 fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
+    refresh_downloads_menu_if_open(state_rc);
     let (targets, payload) = {
         let st = state_rc.borrow();
         let targets: Vec<ICoreWebView2> = st
@@ -2616,87 +2877,7 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
         if targets.is_empty() {
             return;
         }
-        let mut items: Vec<DownloadItem> = Vec::new();
-        let mut seen_history_ids = std::collections::HashSet::new();
-
-        for d in &st.downloads {
-            if let Some(hid) = d.history_id {
-                seen_history_ids.insert(hid);
-            }
-            items.push(d.clone());
-        }
-
-        let now_ts = unix_timestamp_now();
-        let mut seen_live_torrents = std::collections::HashSet::new();
-        for t in &st.torrents {
-            let hid = st.recorded_torrent_history.get(&t.torrent_id).copied();
-            if let Some(h) = hid {
-                seen_history_ids.insert(h);
-            }
-            seen_live_torrents.insert((
-                t.name.to_ascii_lowercase(),
-                t.output_dir.to_ascii_lowercase(),
-            ));
-            items.push(DownloadItem {
-                id: 1_000_000_000 + t.torrent_id as u64,
-                history_id: hid,
-                filename: t.name.clone(),
-                path: t.output_dir.clone(),
-                source_url: String::new(),
-                received_bytes: t.received_bytes,
-                total_bytes: t.total_bytes,
-                speed_bps: t.speed_bps,
-                status: t.status.clone(),
-                is_torrent: true,
-                torrent_id: Some(t.torrent_id),
-                peers: t.peers,
-                can_pause: t.can_pause,
-                can_resume: t.can_resume,
-                is_live: true,
-                started_at: now_ts,
-                last_speed_bytes: 0,
-                last_speed_at: None,
-            });
-        }
-
-        if !st.is_private {
-            let mut seen_torrent_history_keys = std::collections::HashSet::new();
-            for rec in st.storage.list_download_history(200) {
-                if seen_history_ids.contains(&rec.id) {
-                    continue;
-                }
-                if rec.is_torrent {
-                    let key = (
-                        rec.filename.to_ascii_lowercase(),
-                        rec.path.to_ascii_lowercase(),
-                    );
-                    if seen_live_torrents.contains(&key) || !seen_torrent_history_keys.insert(key) {
-                        continue;
-                    }
-                }
-                items.push(DownloadItem {
-                    id: 0,
-                    history_id: Some(rec.id),
-                    filename: rec.filename,
-                    path: rec.path,
-                    source_url: rec.source_url,
-                    received_bytes: rec.received_bytes,
-                    total_bytes: rec.total_bytes,
-                    speed_bps: 0,
-                    status: rec.status,
-                    is_torrent: rec.is_torrent,
-                    torrent_id: None,
-                    peers: 0,
-                    can_pause: false,
-                    can_resume: false,
-                    is_live: false,
-                    started_at: rec.started_at,
-                    last_speed_bytes: 0,
-                    last_speed_at: None,
-                });
-            }
-        }
-
+        let items = list_downloads(&st);
         let json = serde_json::to_string(&DownloadsStatePayload {
             msg_type: "downloads_state",
             items,
@@ -2774,6 +2955,101 @@ fn sync_settings_across_windows(state_rc: &Rc<RefCell<AppState>>) {
     }
 }
 
+fn post_to_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, message: &serde_json::Value) {
+    let webview = {
+        let st = state_rc.borrow();
+        st.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.webview.clone())
+    };
+    if let Some(wv) = webview {
+        post_json_to_webview(&wv, &message.to_string());
+    }
+}
+
+fn sync_paths() -> crate::sync::Paths {
+    crate::sync::Paths::in_dir(&crate::gestures::default_config_dir())
+}
+
+fn start_sync(state_rc: &Rc<RefCell<AppState>>) {
+    crate::sync::start(&state_rc.borrow().storage, sync_paths());
+}
+
+/// Makes the changes that a sync brought from other PCs, and shows them in every window.
+fn finish_sync(state_rc: &Rc<RefCell<AppState>>, result: Result<crate::sync::Outcome, String>) {
+    let result = result.and_then(|outcome| {
+        if let Some(pending) = outcome.pending {
+            let mut guard = state_rc.borrow_mut();
+            let st = &mut *guard;
+            let applied = crate::sync::apply(
+                pending,
+                &st.storage,
+                &sync_paths(),
+                &mut st.config,
+                &mut st.gestures,
+                &mut st.macros,
+            )?;
+            drop(guard);
+            show_synced_changes(state_rc, &applied);
+        }
+        Ok(outcome.warning)
+    });
+    crate::sync::finished(result);
+    for w in all_window_states() {
+        broadcast_settings_state(&w);
+    }
+}
+
+fn show_synced_changes(state_rc: &Rc<RefCell<AppState>>, applied: &crate::sync::Applied) {
+    let (config, adblock) = {
+        let st = state_rc.borrow();
+        (st.config.clone(), st.adblock.clone())
+    };
+    if applied.has("pause") {
+        adblock.set_paused_hosts(&config.adblock_paused_hosts);
+    }
+    if applied.has("hide") || applied.has("allow") {
+        adblock.reload_async();
+    }
+    if applied.has("setting") {
+        // These two do more than change a value.
+        if config.adblock_block_cookie_banners != adblock.cookie_banners_enabled() {
+            enqueue_event(AppEvent::SettingsSetCookieBanners(
+                config.adblock_block_cookie_banners,
+            ));
+        }
+        for w in all_window_states() {
+            let webviews: Vec<ICoreWebView2> = w
+                .borrow()
+                .tabs
+                .iter()
+                .filter_map(|t| t.webview.clone())
+                .collect();
+            for wv in webviews {
+                crate::webview::set_gestures_enabled(&wv, config.gestures_enabled);
+            }
+        }
+    }
+    sync_settings_across_windows(state_rc);
+    for w in all_window_states() {
+        if applied.has("keyword") {
+            let mut st = w.borrow_mut();
+            st.search_keywords = st.storage.list_search_keywords();
+        }
+        if applied.has("site") {
+            sync_auto_dark_preload_all_tabs(&w);
+        }
+        if applied.has("bookmark") {
+            push_bookmarks_state(&w);
+        }
+        push_chrome_state(&w);
+    }
+    if applied.has("dial") {
+        broadcast_speed_dial(state_rc);
+    }
+}
+
 fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
     let (targets, payload) = {
         let st = state_rc.borrow();
@@ -2829,11 +3105,30 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             is_recording: st.recording.is_some(),
             download_dir: downloads.dir,
             torrent_dir: downloads.torrent_dir,
+            sync: crate::sync::status(&st.storage),
         };
         (targets, serde_json::to_string(&snap).unwrap_or_default())
     };
     for wv in targets {
         post_json_to_webview(&wv, &payload);
+    }
+}
+
+/// Sends Settings the sites that have an answer to a permission question, from its own profile.
+fn push_site_permissions(state_rc: &Rc<RefCell<AppState>>) {
+    let targets: Vec<ICoreWebView2> = state_rc
+        .borrow()
+        .tabs
+        .iter()
+        .filter(|t| t.url == SETTINGS_URL)
+        .filter_map(|t| t.webview.clone())
+        .collect();
+    for wv in targets {
+        let target = wv.clone();
+        crate::permissions::list(&wv, move |items| {
+            let json = serde_json::json!({ "type": "site_permissions", "items": items });
+            post_json_to_webview(&target, &json.to_string());
+        });
     }
 }
 
@@ -2909,6 +3204,7 @@ fn push_toast_with_action(
         st.chrome_ui.show_toast(text, action_label, action_id);
         st.hwnd
     };
+    crate::toast::sync_toast(state_rc);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
@@ -3756,6 +4052,7 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         can_go_forward: false,
         is_playing_audio: false,
         is_muted: false,
+        in_pip: false,
         blocked_count: 0,
         blocked_breakdown: crate::adblock::BlockedBreakdown::default(),
         blocked_domains: std::collections::HashMap::new(),
@@ -3823,6 +4120,8 @@ pub fn default_title_for_url(url: &str) -> String {
         "History".to_string()
     } else if url == BOOKMARKS_URL {
         "Bookmarks".to_string()
+    } else if url == READ_LATER_URL {
+        "Read Later".to_string()
     } else if url == PASSWORDS_URL {
         "Passwords".to_string()
     } else if url == EXTENSIONS_URL {
@@ -4419,6 +4718,13 @@ fn execute_gesture_action(
                 );
             }
         }
+        GestureAction::PictureInPicture => handle_event(state_rc, AppEvent::TogglePictureInPicture),
+        GestureAction::TranslatePage => handle_event(state_rc, AppEvent::TranslatePage),
+        GestureAction::TranslateText => {
+            let text = Some(context.text).filter(|t| !t.trim().is_empty());
+            handle_event(state_rc, AppEvent::TranslateText(text));
+        }
+        GestureAction::SaveForLater => handle_event(state_rc, AppEvent::SaveForLater),
         GestureAction::ReopenClosedTab => handle_event(state_rc, AppEvent::ReopenClosedTab),
         GestureAction::PrevTab => handle_event(state_rc, AppEvent::CycleTab(-1)),
         GestureAction::NextTab => handle_event(state_rc, AppEvent::CycleTab(1)),

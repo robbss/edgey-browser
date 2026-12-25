@@ -388,7 +388,7 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -397,7 +397,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     if !s.is_ascii() || !s.len().is_multiple_of(2) {
         return Err("Invalid hex string".to_string());
     }

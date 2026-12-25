@@ -1,7 +1,7 @@
 use crate::adblock::AdblockService;
 use crate::app::{enqueue_event, enqueue_event_for, enter_window_scope, parse_content_message, AppEvent};
 use crate::omnibox::{
-    extract_host, BOOKMARKS_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL, NEWTAB_URL,
+    extract_host, BOOKMARKS_URL, READ_LATER_URL, DOWNLOADS_URL, EXTENSIONS_URL, HISTORY_URL, NEWTAB_URL,
     PASSWORDS_URL, SETTINGS_URL, VIEWER_URL,
 };
 use std::path::Path;
@@ -18,7 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND,
-    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT, ICoreWebView2ContextMenuItemCollection,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
     COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
@@ -38,8 +38,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2PermissionRequestedEventArgs3, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_STATE_DENY,
+};
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    PermissionRequestedEventHandler, AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
     BrowserProcessExitedEventHandler, BytesReceivedChangedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
@@ -62,7 +66,7 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_0, VK_ADD, VK_CONTROL, VK_D, VK_ESCAPE, VK_F, VK_F11, VK_F2, VK_F5, VK_H, VK_J,
     VK_K, VK_L,
-    VK_LEFT, VK_LMENU, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_LEFT, VK_LMENU, VK_M, VK_MBUTTON, VK_MENU, VK_N, VK_NUMPAD0, VK_O, VK_OEM_5, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_P,
     VK_R, VK_RIGHT, VK_RMENU, VK_S, VK_SHIFT, VK_SUBTRACT, VK_T, VK_TAB, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -74,6 +78,7 @@ const SETTINGS_HTML: &str = include_str!("../assets/settings.html");
 const DOWNLOADS_HTML: &str = include_str!("../assets/downloads.html");
 const HISTORY_HTML: &str = include_str!("../assets/history.html");
 const BOOKMARKS_HTML: &str = include_str!("../assets/bookmarks.html");
+const READ_LATER_HTML: &str = include_str!("../assets/readlater.html");
 const PASSWORDS_HTML: &str = include_str!("../assets/passwords.html");
 const EXTENSIONS_HTML: &str = include_str!("../assets/extensions.html");
 const VIEWER_HTML: &str = r#"<!DOCTYPE html>
@@ -109,7 +114,16 @@ const VIEWER_HTML: &str = r#"<!DOCTYPE html>
 const GESTURE_JS: &str = include_str!("../assets/gesture_inject.js");
 const AUTOFILL_JS: &str = include_str!("../assets/autofill_inject.js");
 const ZAPPER_JS: &str = include_str!("../assets/zapper_inject.js");
-const READER_JS: &str = include_str!("../assets/reader_inject.js");
+const READER_JS: &str = concat!(
+    "(() => {\n",
+    include_str!("../assets/article.js"),
+    include_str!("../assets/reader_inject.js"),
+    "\n})();"
+);
+const PIP_JS: &str = include_str!("../assets/pip.js");
+/// Tells Edgey while a video floats, also when it was started from the video's own menu.
+const PIP_WATCH_JS: &str = r#"if (window === top) for (const [name, enabled] of [["enterpictureinpicture", true], ["leavepictureinpicture", false]])
+  addEventListener(name, () => { try { chrome.webview.postMessage(JSON.stringify({ type: "pip_state", enabled })); } catch (_) {} }, true);"#;
 const FORMAT_JS: &str = include_str!("../assets/format_inject.js");
 const RECORDER_JS: &str = include_str!("../assets/recorder_inject.js");
 const POPUP_SHIELD_JS: &str = include_str!("../assets/popup_shield_inject.js");
@@ -624,6 +638,7 @@ fn attach_webview_handlers(
     unsafe {
         let g_script = HSTRING::from(GESTURE_JS);
         let _ = webview.AddScriptToExecuteOnDocumentCreated(&g_script, None);
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(PIP_WATCH_JS), None);
         let p_script = HSTRING::from(POPUP_SHIELD_JS);
         let _ = webview.AddScriptToExecuteOnDocumentCreated(&p_script, None);
         if !is_private {
@@ -1146,81 +1161,71 @@ fn attach_webview_handlers(
         let _ = webview.add_ProcessFailed(&pf_handler, &mut token);
         let _ = webview.add_WindowCloseRequested(&wcr_handler, &mut token);
 
+        // WebView2 asks the user itself. This only answers for what the user turned off for all
+        // sites, without storing that answer for the site.
+        let own_perm = owner_hwnd_cell.clone();
+        let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            guard_com_callback("PermissionRequestedEventHandler", || {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let _scope = enter_window_scope(HWND(own_perm.load(Ordering::Acquire) as *mut _));
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                args.PermissionKind(&mut kind)?;
+                if crate::permissions::key_of(kind).is_some_and(crate::app::is_permission_blocked) {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    if let Ok(args) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        args.SetSavesInProfile(false)?;
+                    }
+                }
+                Ok(())
+            })
+        }));
+        let _ = webview.add_PermissionRequested(&perm_handler, &mut token);
+
         if let (Ok(wv11), Ok(env9)) = (
             webview.cast::<ICoreWebView2_11>(),
             env_for_block.cast::<ICoreWebView2Environment9>(),
         ) {
             let own_cm = owner_hwnd_cell.clone();
-            let cm_handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let cm_handler = ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
                 guard_com_callback("ContextMenuRequestedEventHandler", || {
-                    let Some(args) = args else {
+                    let (Some(sender), Some(args)) = (sender, args) else {
                         return Ok(());
                     };
-                    let Ok(target) = args.ContextMenuTarget() else {
-                        return Ok(());
-                    };
+                    let target = args.ContextMenuTarget()?;
+                    let items = args.MenuItems()?;
                     let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND(0);
-                    if target.Kind(&mut kind).is_err()
-                        || kind != COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE
-                    {
-                        return Ok(());
-                    }
-                    // HasSourceUri reports false even for images that have one, so read the URI itself.
-                    let mut pw = windows_core::PWSTR::null();
-                    if target.SourceUri(&mut pw).is_err() {
-                        return Ok(());
-                    }
-                    let source_uri = take_pwstr(pw);
-                    let lower = source_uri.trim().to_ascii_lowercase();
-                    if source_uri.trim().is_empty()
-                        || !(lower.starts_with("http://")
-                            || lower.starts_with("https://")
-                            || lower.starts_with("data:image/"))
-                    {
-                        return Ok(());
-                    }
-                    let Ok(items) = args.MenuItems() else {
-                        return Ok(());
-                    };
-                    let label_text = "Open image in new tab";
-                    let mut count = 0u32;
-                    let _ = items.Count(&mut count);
-                    for i in 0..count {
-                        if let Ok(existing) = items.GetValueAtIndex(i) {
-                            let mut lpw = windows_core::PWSTR::null();
-                            if existing.Label(&mut lpw).is_ok()
-                                && take_pwstr(lpw).eq_ignore_ascii_case(label_text)
-                            {
-                                return Ok(());
-                            }
+                    target.Kind(&mut kind)?;
+
+                    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE {
+                        // HasSourceUri reports false even for images that have one, so read the URI itself.
+                        let mut pw = windows_core::PWSTR::null();
+                        target.SourceUri(&mut pw)?;
+                        let url = take_pwstr(pw).trim().to_string();
+                        let lower = url.to_ascii_lowercase();
+                        if ["http://", "https://", "data:image/"].iter().any(|p| lower.starts_with(p)) {
+                            let event = AppEvent::NewTab { url, activate: true };
+                            add_menu_item(&env9, &items, 0, "Open image in new tab", &own_cm, event)?;
                         }
-                    }
-                    let label_h = HSTRING::from(label_text);
-                    let Ok(item) = env9.CreateContextMenuItem(
-                        &label_h,
-                        None,
-                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-                    ) else {
                         return Ok(());
-                    };
-                    let own_sel = own_cm.clone();
-                    let img_url = source_uri.trim().to_string();
-                    let sel_handler = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                        guard_com_callback("CustomItemSelectedEventHandler", || {
-                            let owner = HWND(own_sel.load(Ordering::Acquire) as *mut _);
-                            enqueue_event_for(
-                                owner,
-                                AppEvent::NewTab {
-                                    url: img_url.clone(),
-                                    activate: true,
-                                },
-                            );
-                            Ok(())
-                        })
-                    }));
-                    let mut item_token = 0i64;
-                    let _ = item.add_CustomItemSelected(&sel_handler, &mut item_token);
-                    let _ = items.InsertValueAtIndex(0, &item);
+                    }
+
+                    let page = live_source(&sender);
+                    if !page.starts_with("http://") && !page.starts_with("https://") {
+                        return Ok(());
+                    }
+                    let mut end = 0u32;
+                    items.Count(&mut end)?;
+                    if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_SELECTED_TEXT {
+                        let mut pw = windows_core::PWSTR::null();
+                        target.SelectionText(&mut pw)?;
+                        let event = AppEvent::TranslateText(Some(take_pwstr(pw)));
+                        add_menu_item(&env9, &items, end, "Translate selected text", &own_cm, event)?;
+                    } else if kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_PAGE {
+                        add_menu_item(&env9, &items, end, "Translate page", &own_cm, AppEvent::TranslatePage)?;
+                        add_menu_item(&env9, &items, end + 1, "Save for later", &own_cm, AppEvent::SaveForLater)?;
+                    }
                     Ok(())
                 })
             }));
@@ -1375,6 +1380,13 @@ fn attach_webview_handlers(
                     return Ok(());
                 }
                 let _ = args.SetHandled(true);
+                // WebView2 announces a download again each time it picks up after a lost connection,
+                // under a new name. It is still the same download.
+                if let Some((id, path)) = crate::app::continued_download(&source_url, &op) {
+                    let _ = args.SetResultFilePath(&HSTRING::from(&path));
+                    track_download(owner, op, path, source_url, Some(id));
+                    return Ok(());
+                }
                 // A file that isn't headed for the usual folder was already placed by "Save as".
                 let ask = crate::downloads::options().ask
                     && sender
@@ -1389,7 +1401,7 @@ fn attach_webview_handlers(
                         return Ok(());
                     }
                 }
-                track_download(owner, op, path, source_url);
+                track_download(owner, op, path, source_url, None);
                 Ok(())
                             })
             }));
@@ -1407,12 +1419,51 @@ pub struct CreateTabWebViewSpec {
     pub auto_dark_hosts: Vec<String>,
 }
 
-/// Shows a download in the app and keeps its progress up to date.
+/// Why a download stopped, in a few words.
+fn interrupt_text(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> &'static str {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH => "Connection lost",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => "Couldn't reach the server",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT => "File not found on the server",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN => "The server refused access",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "Not enough disk space",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => "Can't write to the folder",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => "File name is too long",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => "Too large for this disk",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+        | COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => "Blocked by Windows security",
+        _ => "Download failed",
+    }
+}
+
+fn can_resume_download(op: &ICoreWebView2DownloadOperation) -> bool {
+    let mut can = windows_core::BOOL::default();
+    unsafe { op.CanResume(&mut can) }.is_ok() && can.as_bool()
+}
+
+pub fn download_op_bytes(op: &ICoreWebView2DownloadOperation) -> (i64, i64) {
+    let (mut received, mut total) = (0i64, 0i64);
+    unsafe {
+        let _ = op.BytesReceived(&mut received);
+        let _ = op.TotalBytesToReceive(&mut total);
+    }
+    (received, total)
+}
+
+/// Shows a download in the app and keeps its progress up to date. `continues` is the id of the
+/// download that this is the rest of, if any.
 pub fn track_download(
     owner: HWND,
     op: ICoreWebView2DownloadOperation,
     path: String,
     source_url: String,
+    continues: Option<u64>,
 ) {
     unsafe {
         let mut total_bytes = 0i64;
@@ -1423,7 +1474,7 @@ pub fn track_download(
         } else {
             String::new()
         };
-        let dl_id = crate::app::next_download_id_sync();
+        let dl_id = continues.unwrap_or_else(crate::app::next_download_id_sync);
         enqueue_event_for(
             owner,
             AppEvent::DownloadStarted {
@@ -1451,6 +1502,8 @@ pub fn track_download(
                                 received_bytes: bytes.max(0) as u64,
                                 total_bytes: tot.max(0) as u64,
                                 status: "Downloading".to_string(),
+                                error: "",
+                                resumable: true,
                             },
                         );
                     }
@@ -1471,6 +1524,7 @@ pub fn track_download(
                     let _ = sender.BytesReceived(&mut bytes);
                     let _ = sender.TotalBytesToReceive(&mut tot);
                     if sender.State(&mut st).is_ok() {
+                        let mut error = "";
                         let label = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                             let lower_p = path_for_state.to_ascii_lowercase();
                             if lower_p.ends_with(".torrent")
@@ -1489,6 +1543,7 @@ pub fn track_download(
                             if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
                                 "Paused"
                             } else {
+                                error = interrupt_text(reason);
                                 "Interrupted"
                             }
                         } else {
@@ -1501,6 +1556,8 @@ pub fn track_download(
                                 received_bytes: bytes.max(0) as u64,
                                 total_bytes: tot.max(0) as u64,
                                 status: label.to_string(),
+                                error,
+                                resumable: can_resume_download(&sender),
                             },
                         );
                     }
@@ -2021,6 +2078,18 @@ pub fn handle_accelerator_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> bo
             enqueue_event(AppEvent::ToggleSplitView);
             true
         }
+        (true, false, true, v) if v == VK_P.0 => {
+            enqueue_event(AppEvent::TogglePictureInPicture);
+            true
+        }
+        (true, false, true, v) if v == VK_T.0 => {
+            enqueue_event(AppEvent::TranslatePage);
+            true
+        }
+        (true, false, true, v) if v == VK_L.0 => {
+            enqueue_event(AppEvent::SaveForLater);
+            true
+        }
         (true, false, true, v) if v == VK_V.0 => {
             enqueue_event(AppEvent::OpenClipboardViewer);
             true
@@ -2157,6 +2226,9 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
         } else if url.eq_ignore_ascii_case(BOOKMARKS_URL) {
             let html = internal_page_html(BOOKMARKS_HTML);
             webview.NavigateToString(&html)
+        } else if url.eq_ignore_ascii_case(READ_LATER_URL) {
+            let html = internal_page_html(READ_LATER_HTML);
+            webview.NavigateToString(&html)
         } else if url.eq_ignore_ascii_case(PASSWORDS_URL) {
             let html = internal_page_html(PASSWORDS_HTML);
             webview.NavigateToString(&html)
@@ -2176,6 +2248,45 @@ pub fn navigate_tab(webview: &ICoreWebView2, url: &str) -> bool {
         return !is_webview_dead_hr(err.code().0);
     }
     true
+}
+
+/// Adds a command to a right-click menu, unless WebView2 already put one with this name there.
+fn add_menu_item(
+    env: &ICoreWebView2Environment9,
+    items: &ICoreWebView2ContextMenuItemCollection,
+    index: u32,
+    label: &str,
+    owner: &Arc<AtomicIsize>,
+    event: AppEvent,
+) -> windows_core::Result<()> {
+    unsafe {
+        let mut count = 0u32;
+        items.Count(&mut count)?;
+        for i in 0..count {
+            let mut pw = windows_core::PWSTR::null();
+            if items.GetValueAtIndex(i)?.Label(&mut pw).is_ok()
+                && take_pwstr(pw).eq_ignore_ascii_case(label)
+            {
+                return Ok(());
+            }
+        }
+        let item = env.CreateContextMenuItem(
+            &HSTRING::from(label),
+            None,
+            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        )?;
+        let owner = owner.clone();
+        let handler = CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+            guard_com_callback("CustomItemSelectedEventHandler", || {
+                let owner = HWND(owner.load(Ordering::Acquire) as *mut _);
+                enqueue_event_for(owner, event.clone());
+                Ok(())
+            })
+        }));
+        let mut token = 0i64;
+        item.add_CustomItemSelected(&handler, &mut token)?;
+        items.InsertValueAtIndex(index, &item)
+    }
 }
 
 fn build_https_interstitial_html(original_http: &str) -> String {
@@ -2411,6 +2522,49 @@ pub fn toggle_reader_mode(webview: &ICoreWebView2) {
         let h = HSTRING::from(READER_JS);
         let _ = webview.ExecuteScript(&h, None);
     }
+}
+
+/// Floats the page's main video in its own window, or closes it. Calls back with `open`, `closed`,
+/// `none`, `refused`, or `frame` when a video may sit in a frame from another site.
+pub fn toggle_picture_in_picture(webview: &ICoreWebView2, done: impl FnOnce(String) + 'static) {
+    // Browsers only open the window right after a click, so this counts as one.
+    evaluate_text(webview, PIP_JS, true, done);
+}
+
+pub fn read_selected_text(webview: &ICoreWebView2, done: impl FnOnce(String) + 'static) {
+    const JS: &str = r#"(() => {
+        const read = (w) => {
+            const text = String(w.getSelection() || "");
+            if (text.trim()) return text;
+            for (const f of w.document.querySelectorAll("iframe")) {
+                try { const t = read(f.contentWindow); if (t) return t; } catch (_) {}
+            }
+            return "";
+        };
+        return read(window).slice(0, 20000);
+    })()"#;
+    evaluate_text(webview, JS, false, done);
+}
+
+/// Runs `script` and returns its text, or an empty string if it failed.
+fn evaluate_text(
+    webview: &ICoreWebView2,
+    script: &str,
+    user_gesture: bool,
+    done: impl FnOnce(String) + 'static,
+) {
+    let params = serde_json::json!({
+        "expression": script,
+        "awaitPromise": true,
+        "returnByValue": true,
+        "userGesture": user_gesture,
+    });
+    call_cdp_method(webview, "Runtime.evaluate", &params.to_string(), move |res| {
+        let text = res
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(str::to_string));
+        done(text.unwrap_or_default());
+    });
 }
 
 pub fn clear_origin_site_data(webview: &ICoreWebView2, origin: String) {

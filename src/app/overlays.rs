@@ -82,7 +82,7 @@ pub(super) fn show_brand_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_di
         let client_h = (rc.bottom - rc.top).max(300);
         let scale = (st.dpi.max(96) as f32) / 96.0;
         let w_px = (296.0 * scale).round() as i32;
-        let h_px = (400.0 * scale).round() as i32;
+        let h_px = (436.0 * scale).round() as i32;
         let x_local = (x_dip * scale)
             .round()
             .clamp(6.0, (client_w - w_px - 6).max(6) as f32) as i32;
@@ -266,6 +266,229 @@ pub(super) fn refresh_shield_menu_if_open(state_rc: &Rc<RefCell<AppState>>) {
     }
 }
 
+/// True when `mode` closed a moment ago because its own toolbar button was clicked. Clicking
+/// the button takes the focus from the panel, which closes it before the click is handled.
+pub(super) fn just_closed(state_rc: &Rc<RefCell<AppState>>, mode: OverlayMode) -> bool {
+    state_rc
+        .borrow_mut()
+        .panel_just_closed
+        .take()
+        .is_some_and(|(m, at)| m == mode && at.elapsed() < std::time::Duration::from_millis(250))
+}
+
+const DOWNLOADS_MENU_FIRST_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+const DOWNLOADS_MENU_AFTER_POINTER: std::time::Duration = std::time::Duration::from_secs(2);
+const DOWNLOAD_STALLED: std::time::Duration = std::time::Duration::from_secs(3);
+const DOWNLOAD_DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(4);
+
+fn show_downloads_menu(state_rc: &Rc<RefCell<AppState>>, by_itself: bool) {
+    let (ov_hwnd, rect) = {
+        let mut st = state_rc.borrow_mut();
+        let rows = crate::download_menu::rows(&list_downloads(&st), unix_timestamp_now());
+        let mut rc = RECT::default();
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetClientRect(st.hwnd, &mut rc);
+            let _ = ClientToScreen(st.hwnd, &mut pt);
+        }
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let w_px = (crate::download_menu::WIDTH * scale).round() as i32;
+        let h_px = (crate::download_menu::height(&rows) * scale).round() as i32;
+        let left = pt.x + (rc.right - w_px - (8.0 * scale).round() as i32).max(6);
+        let top = pt.y + (68.0 * scale).round() as i32;
+        st.overlay_mode = OverlayMode::DownloadsMenu;
+        st.overlay_opened_at = Instant::now();
+        st.overlay_items.clear();
+        st.overlay_selected = 0;
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::DownloadsMenu { rows, scroll_y: 0.0 };
+        st.overlay_ui.hover = None;
+        st.downloads_menu_close_at = by_itself.then(|| Instant::now() + DOWNLOADS_MENU_FIRST_LOOK);
+        if !by_itself {
+            st.chrome_ui.blur_all_inputs();
+            // The user is looking at the list, so the button need not point to a failure any more.
+            if st.download_outcome.is_some_and(|(ok, _)| !ok) {
+                st.download_outcome = None;
+            }
+        }
+        let rect = RECT { left, top, right: left + w_px, bottom: top + h_px };
+        (st.overlay_hwnd, rect)
+    };
+    if by_itself {
+        // Leaves the focus where it is, in the page or in the address bar.
+        crate::overlay::show_omnibox_dropdown(ov_hwnd, rect);
+    } else {
+        show_command_palette(ov_hwnd, rect);
+    }
+    push_chrome_state(state_rc);
+}
+
+pub(super) fn toggle_downloads_menu(state_rc: &Rc<RefCell<AppState>>) {
+    if state_rc.borrow().overlay_mode == OverlayMode::DownloadsMenu {
+        hide_overlay_if_open(state_rc);
+        push_chrome_state(state_rc);
+        return;
+    }
+    hide_extension_popup(state_rc);
+    show_downloads_menu(state_rc, false);
+}
+
+/// Shows the list for a few seconds when a download starts, unless something else is open or the
+/// window is not the one in use.
+pub(super) fn open_downloads_menu_briefly(state_rc: &Rc<RefCell<AppState>>) {
+    let show = {
+        let mut st = state_rc.borrow_mut();
+        if st.overlay_mode == OverlayMode::DownloadsMenu {
+            if st.downloads_menu_close_at.is_some() {
+                st.downloads_menu_close_at = Some(Instant::now() + DOWNLOADS_MENU_FIRST_LOOK);
+            }
+            return;
+        }
+        let on_downloads_page = st
+            .tabs
+            .iter()
+            .any(|t| t.id == st.active_tab_id && t.url == DOWNLOADS_URL);
+        st.overlay_mode == OverlayMode::Hidden
+            && !st.ext_popup_visible
+            && !on_downloads_page
+            && effective_chrome_height_dip(&st) > 0.0
+            && unsafe { GetForegroundWindow() } == st.hwnd
+    };
+    if show {
+        show_downloads_menu(state_rc, true);
+    }
+}
+
+pub(super) fn refresh_downloads_menu_if_open(state_rc: &Rc<RefCell<AppState>>) {
+    let (ov_hwnd, w_px, h_px) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        if st.overlay_mode != OverlayMode::DownloadsMenu {
+            return;
+        }
+        let rows = crate::download_menu::rows(&list_downloads(&st), unix_timestamp_now());
+        let scale = (st.dpi.max(96) as f32) / 96.0;
+        let h = crate::download_menu::height(&rows);
+        let old_scroll = match &st.overlay_ui.view {
+            crate::overlay_ui::OverlayViewData::DownloadsMenu { scroll_y, .. } => *scroll_y,
+            _ => 0.0,
+        };
+        let scroll_y = old_scroll.min(crate::download_menu::max_scroll(&rows, h));
+        st.overlay_ui.view = crate::overlay_ui::OverlayViewData::DownloadsMenu { rows, scroll_y };
+        let w_px = (crate::download_menu::WIDTH * scale).round() as i32;
+        (st.overlay_hwnd, w_px, (h * scale).round() as i32)
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    };
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(ov_hwnd, &mut wr).is_ok() && wr.bottom - wr.top != h_px {
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(ov_hwnd, None, 0, 0, w_px, h_px, flags);
+        }
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(ov_hwnd), None, false);
+    }
+}
+
+/// Runs a few times a second. Returns true when the toolbar needs repainting.
+pub fn tick_downloads(st: &mut AppState) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    if let Some(close_at) = st.downloads_menu_close_at {
+        let (mut pt, mut wr) = (POINT::default(), RECT::default());
+        let known = unsafe {
+            GetCursorPos(&mut pt).is_ok() && GetWindowRect(st.overlay_hwnd, &mut wr).is_ok()
+        };
+        let pointed_at = known
+            && (wr.left..wr.right).contains(&pt.x)
+            && (wr.top..wr.bottom).contains(&pt.y);
+        if pointed_at {
+            st.downloads_menu_close_at =
+                Some(close_at.max(Instant::now() + DOWNLOADS_MENU_AFTER_POINTER));
+        } else if Instant::now() >= close_at {
+            st.downloads_menu_close_at = None;
+            enqueue_event(AppEvent::HideOverlay);
+        }
+    }
+    // No news for a while means that nothing is arriving, so the last speed no longer holds.
+    let mut stalled = false;
+    for dl in &mut st.downloads {
+        if dl.speed_bps > 0 && dl.last_speed_at.is_some_and(|at| at.elapsed() >= DOWNLOAD_STALLED) {
+            dl.speed_bps = 0;
+            stalled = true;
+        }
+    }
+    if stalled {
+        enqueue_event(AppEvent::DownloadsReady);
+    }
+    let done = st
+        .download_outcome
+        .is_some_and(|(ok, at)| ok && at.elapsed() >= DOWNLOAD_DONE_SHOWN);
+    if done {
+        st.download_outcome = None;
+    }
+    done
+}
+
+pub(super) fn run_download_action(
+    state_rc: &Rc<RefCell<AppState>>,
+    action: crate::download_menu::DownloadAction,
+) {
+    use crate::download_menu::{DownloadAction, DownloadRef};
+    // The click gave the list the focus, so from now on it closes when it loses that.
+    state_rc.borrow_mut().downloads_menu_close_at = None;
+    match action {
+        DownloadAction::OpenFolder => {
+            handle_event(state_rc, AppEvent::SidebarRevealDownload(String::new()));
+        }
+        DownloadAction::ShowAll => {
+            hide_overlay_if_open(state_rc);
+            handle_event(state_rc, AppEvent::OpenDownloads);
+        }
+        DownloadAction::Open(path) => {
+            hide_overlay_if_open(state_rc);
+            handle_event(state_rc, AppEvent::DownloadOpenFile(path));
+        }
+        DownloadAction::Reveal(path) => {
+            handle_event(state_rc, AppEvent::SidebarRevealDownload(path));
+        }
+        DownloadAction::Pause(DownloadRef::Live(id)) => {
+            handle_event(state_rc, AppEvent::DownloadPause(id));
+        }
+        DownloadAction::Pause(DownloadRef::Torrent(id)) => {
+            handle_event(state_rc, AppEvent::TorrentPause(id));
+        }
+        DownloadAction::Resume(DownloadRef::Live(id)) => {
+            handle_event(state_rc, AppEvent::DownloadResume(id));
+        }
+        DownloadAction::Resume(DownloadRef::Torrent(id)) => {
+            handle_event(state_rc, AppEvent::TorrentResume(id));
+        }
+        DownloadAction::Remove(DownloadRef::Live(id)) => {
+            handle_event(state_rc, AppEvent::DownloadCancel(id));
+        }
+        DownloadAction::Remove(DownloadRef::Torrent(id)) => {
+            handle_event(state_rc, AppEvent::TorrentRemove { id, delete_files: false });
+        }
+        DownloadAction::Remove(DownloadRef::History(id)) => {
+            handle_event(state_rc, AppEvent::DownloadsRemoveHistory(id));
+        }
+        DownloadAction::Retry { target, url } => {
+            let resumable = match target {
+                DownloadRef::Live(id) if state_rc.borrow().download_ops.contains_key(&id) => Some(id),
+                _ => None,
+            };
+            if let Some(id) = resumable {
+                handle_event(state_rc, AppEvent::DownloadResume(id));
+            } else if url.starts_with("http://") || url.starts_with("https://") {
+                handle_event(state_rc, AppEvent::NewTab { url, activate: true });
+            }
+        }
+        DownloadAction::Pause(DownloadRef::History(_))
+        | DownloadAction::Resume(DownloadRef::History(_)) => {}
+    }
+}
+
 pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::OverlayViewData, bool, bool) {
     let tab_opt = st
         .tabs
@@ -318,7 +541,8 @@ pub(super) fn build_site_info_view(st: &AppState) -> (crate::overlay_ui::Overlay
             mobile_ua,
             zoom_pct,
             has_custom_css,
-            show_certificate: st.site_info_show_cert,
+            page: st.site_info_page,
+            permissions: st.site_info_permissions.clone(),
             cert_status: st.site_info_cert_status.clone(),
         },
         has_host,
@@ -332,7 +556,7 @@ fn compute_site_info_rect(
     anchor_left_dip: f32,
     has_host: bool,
     is_https: bool,
-    show_cert: bool,
+    page: SiteInfoPage,
     cert_status: &crate::cert::SiteCertStatus,
 ) -> RECT {
     let mut rc = RECT::default();
@@ -342,8 +566,11 @@ fn compute_site_info_rect(
     let client_w = (rc.right - rc.left).max(400);
     let client_h = (rc.bottom - rc.top).max(300);
     let scale = (dpi.max(96) as f32) / 96.0;
+    let show_cert = page == SiteInfoPage::Certificate;
     let w_dip = if show_cert { 360.0_f32 } else { 304.0_f32 };
-    let h_dip = if show_cert {
+    let h_dip = if page == SiteInfoPage::Permissions {
+        94.0 + 34.0 * crate::permissions::PANEL_KINDS as f32
+    } else if show_cert {
         match cert_status {
             crate::cert::SiteCertStatus::Loaded(_) => 420.0,
             _ => 176.0,
@@ -351,9 +578,9 @@ fn compute_site_info_rect(
     } else if !has_host {
         102.0
     } else if is_https {
-        308.0
+        344.0
     } else {
-        256.0
+        292.0
     };
     let w_px = (w_dip * scale).round() as i32;
     let h_px = (h_dip * scale).round() as i32;
@@ -389,7 +616,8 @@ pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_
         st.overlay_items.clear();
         st.overlay_selected = 0;
         st.site_info_anchor_left_dip = anchor_left_dip;
-        st.site_info_show_cert = false;
+        st.site_info_page = SiteInfoPage::Main;
+        st.site_info_permissions = None;
 
         let active_id = st.active_tab_id;
         let owner_hwnd = st.hwnd;
@@ -437,7 +665,7 @@ pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_
             anchor_left_dip,
             has_host,
             is_https,
-            false,
+            SiteInfoPage::Main,
             &st.site_info_cert_status,
         );
         st.chrome_ui.blur_all_inputs();
@@ -449,15 +677,31 @@ pub(super) fn show_site_info_menu(state_rc: &Rc<RefCell<AppState>>, anchor_left_
     if let Some((wv, owner_hwnd, tab_id, origin)) = fetch_job {
         crate::webview::fetch_tab_certificate(&wv, owner_hwnd, tab_id, origin);
     }
+    load_site_permissions(state_rc);
 }
 
-pub(super) fn set_site_info_show_certificate(state_rc: &Rc<RefCell<AppState>>, show: bool) {
+/// Loads what the active tab's site may use, for the site info panel.
+pub(super) fn load_site_permissions(state_rc: &Rc<RefCell<AppState>>) {
+    let (owner, tab_id, wv) = {
+        let st = state_rc.borrow();
+        let tab = st.tabs.iter().find(|t| t.id == st.active_tab_id);
+        let Some((id, wv)) = tab.and_then(|t| Some((t.id, t.webview.clone()?))) else {
+            return;
+        };
+        (st.hwnd, id, wv)
+    };
+    crate::permissions::list(&wv, move |items| {
+        enqueue_event_for(owner, AppEvent::SitePermissionsLoaded { tab_id, items });
+    });
+}
+
+pub(super) fn set_site_info_page(state_rc: &Rc<RefCell<AppState>>, page: SiteInfoPage) {
     let (ov_hwnd, rect) = {
         let mut st = state_rc.borrow_mut();
         if st.overlay_mode != OverlayMode::SiteInfoMenu {
             return;
         }
-        st.site_info_show_cert = show;
+        st.site_info_page = page;
         let (view, has_host, is_https) = build_site_info_view(&st);
         let rect = compute_site_info_rect(
             st.hwnd,
@@ -465,7 +709,7 @@ pub(super) fn set_site_info_show_certificate(state_rc: &Rc<RefCell<AppState>>, s
             st.site_info_anchor_left_dip,
             has_host,
             is_https,
-            show,
+            page,
             &st.site_info_cert_status,
         );
         st.overlay_ui.view = view;
@@ -490,7 +734,7 @@ pub(super) fn refresh_site_info_if_open(state_rc: &Rc<RefCell<AppState>>) {
             st.site_info_anchor_left_dip,
             has_host,
             is_https,
-            st.site_info_show_cert,
+            st.site_info_page,
             &st.site_info_cert_status,
         );
         st.overlay_ui.view = view;
@@ -683,14 +927,14 @@ const SETTINGS_CATEGORIES: &[SettingsLink] = &[
     ("General", "Default browser, animations, updates", "general"),
     ("Tabs and workspaces", "Tab sleep and unloading, separate logins", "tabs"),
     ("Search", "Search keywords for the address bar", "search"),
-    ("Sites", "Zoom, dark mode, JavaScript and custom CSS per site", "sites"),
+    ("Sites", "Permissions, zoom, dark mode, JavaScript and custom CSS per site", "sites"),
     ("Downloads", "Save location, torrent sharing and speed limits", "downloads"),
     ("Privacy and security", "HTTPS, secure DNS, tracking in links", "privacy"),
     ("Ad blocking", "Filter lists, cookie banners, exceptions, hidden elements", "adblock"),
     ("Passwords", "Windows Hello, automatic lock, CSV import", "passwords"),
     ("Gestures and macros", "Mouse gestures, macros, recorded flows", "gestures"),
     ("AI agents", "MCP access, permissions, shared tabs", "agents"),
-    ("Import and backup", "Bookmarks, passwords, export and restore your setup", "import"),
+    ("Import, backup and sync", "Bookmarks, passwords, your setup, other PCs", "import"),
 ];
 
 const SETTINGS_ITEMS: &[SettingsLink] = &[
@@ -703,6 +947,9 @@ const SETTINGS_ITEMS: &[SettingsLink] = &[
     ("Search keywords", "Address bar shortcuts for searching a site", "search/keywords"),
     ("Saved site settings", "Zoom, dark mode, JavaScript off", "sites/saved"),
     ("Custom CSS", "Change how a site looks", "sites/css"),
+    ("Site permissions", "Sites allowed or blocked: camera, microphone, location", "sites/permissions"),
+    ("What sites may ask for", "Block camera, microphone, location or notification questions", "sites/ask"),
+    ("Translate into", "Language for page and text translation", "sites/translate"),
     ("Format JSON, CSV and Markdown", "Viewer for raw files", "sites/format-files"),
     ("Save location for downloads", "Folder", "downloads/folder"),
     ("Ask where to save each file", "Save as window for downloads", "downloads/ask"),
@@ -736,6 +983,7 @@ const SETTINGS_ITEMS: &[SettingsLink] = &[
     ("Import bookmarks", "From Chrome, Edge or Opera", "import/bookmarks"),
     ("Export your setup", "Back up settings, gestures, macros and bookmarks", "import/export"),
     ("Restore a setup", "Load an exported backup file", "import/restore"),
+    ("Sync between your PCs", "Encrypted, through a folder such as OneDrive", "import/sync"),
 ];
 
 fn settings_commands(
@@ -925,6 +1173,11 @@ pub(super) fn build_palette_entries_ex(
         ("Find in Page".to_string(), "Search text on current page (Ctrl+F)".to_string(), OverlayAction::OpenFind),
         ("Open History".to_string(), "Full browsing history page (Ctrl+H)".to_string(), OverlayAction::OpenHistory),
         ("Open Bookmarks".to_string(), "Full bookmarks manager (Ctrl+Shift+O)".to_string(), OverlayAction::OpenBookmarks),
+        ("Save Page for Later".to_string(), "Keep a copy to read offline (Ctrl+Alt+L)".to_string(), OverlayAction::SaveForLater),
+        ("Open Read Later".to_string(), "Articles you saved to read offline".to_string(), OverlayAction::OpenReadLater(None)),
+        ("Picture-in-Picture".to_string(), "Float the video on top of other windows, or close it (Ctrl+Alt+P)".to_string(), OverlayAction::TogglePictureInPicture),
+        ("Translate Page".to_string(), "Sends this address to Google Translate (Ctrl+Alt+T)".to_string(), OverlayAction::TranslatePage),
+        ("Translate Selected Text".to_string(), "Sends the selected text to Google Translate".to_string(), OverlayAction::TranslateSelection),
         ("Open Passwords".to_string(), "Local password vault (Windows Hello)".to_string(), OverlayAction::OpenPasswords),
         ("Manage Extensions".to_string(), "Install & manage Chrome extensions".to_string(), OverlayAction::OpenExtensions),
         ("Toggle Reader Mode".to_string(), "Distraction-free reading view (Ctrl+Alt+R)".to_string(), OverlayAction::ToggleReaderMode),
@@ -1268,6 +1521,15 @@ pub(super) fn build_palette_entries_ex(
     }
 
     if !trimmed.is_empty() {
+        for article in st.storage.list_articles(trimmed, 4) {
+            dtos.push(OverlayItemDto {
+                kind: "Saved",
+                title: article.title,
+                sub: article.url.clone(),
+            });
+            actions.push(OverlayAction::OpenReadLater(Some(article.url)));
+        }
+
         let mut seen_hist = std::collections::HashSet::new();
         for hist in st.storage.search_history(trimmed, 4) {
             seen_hist.insert(hist.url.clone());
@@ -1708,6 +1970,15 @@ pub(super) fn execute_overlay_action(
         OverlayAction::ToggleShield => handle_event(state_rc, AppEvent::ToggleShield),
         OverlayAction::OpenHistory => handle_event(state_rc, AppEvent::OpenHistory),
         OverlayAction::OpenBookmarks => handle_event(state_rc, AppEvent::OpenBookmarks),
+        OverlayAction::OpenReadLater(url) => handle_event(state_rc, AppEvent::OpenReadLater(url)),
+        OverlayAction::SaveForLater => handle_event(state_rc, AppEvent::SaveForLater),
+        OverlayAction::TogglePictureInPicture => {
+            handle_event(state_rc, AppEvent::TogglePictureInPicture)
+        }
+        OverlayAction::TranslatePage => handle_event(state_rc, AppEvent::TranslatePage),
+        OverlayAction::TranslateSelection => {
+            handle_event(state_rc, AppEvent::TranslateText(None))
+        }
         OverlayAction::OpenPasswords => handle_event(state_rc, AppEvent::OpenPasswords),
         OverlayAction::OpenExtensions => handle_event(state_rc, AppEvent::OpenExtensions),
         OverlayAction::TogglePinActive => {

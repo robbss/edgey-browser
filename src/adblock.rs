@@ -284,6 +284,10 @@ impl AdblockService {
         self.block_cookie_banners.store(enabled, Ordering::Release);
     }
 
+    pub fn cookie_banners_enabled(&self) -> bool {
+        self.block_cookie_banners.load(Ordering::Acquire)
+    }
+
     pub fn reload_async(&self) {
         let fdir = self.filters_dir.clone();
         let handle = self.reload_handle();
@@ -438,6 +442,14 @@ impl AdblockService {
 
     pub fn is_enabled_for(&self, tab_id: u64, host: &str) -> bool {
         !self.is_tab_paused(tab_id) && self.is_host_enabled(host)
+    }
+
+    /// Replaces the sites where ad blocking is off.
+    pub fn set_paused_hosts(&self, hosts: &[String]) {
+        if let Ok(mut set) = self.paused_hosts.write() {
+            *set = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+            self.has_paused_hosts.store(!set.is_empty(), Ordering::Relaxed);
+        }
     }
 
     /// Toggles ad-blocking for `tab_id` and returns the new enabled state (`true` = active).

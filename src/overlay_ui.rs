@@ -3,6 +3,7 @@ use crate::d2d::{
     parse_hex_color, pt_in_rect, rgb_f, rgba, shared_d2d, BitmapCache, D2dTargetPool, DrawCtx,
     NativeTextInput, TextInputColors,
 };
+use crate::permissions::{PermissionState, SitePermission};
 use std::cell::RefCell;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
@@ -146,6 +147,10 @@ pub enum OverlayViewData {
         site_enabled: bool,
         tab_paused: bool,
     },
+    DownloadsMenu {
+        rows: Vec<crate::download_menu::DownloadRow>,
+        scroll_y: f32,
+    },
     SiteInfoMenu {
         host: String,
         scheme: String,
@@ -156,9 +161,28 @@ pub enum OverlayViewData {
         mobile_ua: bool,
         zoom_pct: u32,
         has_custom_css: bool,
-        show_certificate: bool,
+        page: SiteInfoPage,
+        permissions: Option<Vec<SitePermission>>,
         cert_status: crate::cert::SiteCertStatus,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiteInfoPage {
+    #[default]
+    Main,
+    Certificate,
+    Permissions,
+}
+
+fn permission_summary(permissions: Option<&[SitePermission]>) -> String {
+    let count = |state| permissions.iter().copied().flatten().filter(|p| p.state == state).count();
+    match (count(PermissionState::Allow), count(PermissionState::Block)) {
+        (0, 0) => "Asks first".to_string(),
+        (allowed, 0) => format!("{allowed} allowed"),
+        (0, blocked) => format!("{blocked} blocked"),
+        (allowed, blocked) => format!("{allowed} allowed, {blocked} blocked"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,10 +221,12 @@ pub enum OverlayHitAction {
     SiteInfoZoomIn,
     SiteInfoEditCss,
     SiteInfoClearData,
-    SiteInfoShowCert(bool),
+    SiteInfoShowPage(SiteInfoPage),
+    SiteInfoSetPermission(&'static str, PermissionState),
     SiteInfoCopyCertFingerprint,
     SiteInfoCopyCertPem,
     SiteInfoOpenSystemCertViewer,
+    Download(crate::download_menu::DownloadAction),
     PaletteFilterChip(PaletteFilter),
     PalettePreviewSwitch,
     PalettePreviewMute,
@@ -306,6 +332,14 @@ impl OverlayUiState {
                 let list_h = (view_h_dip - 53.0).max(40.0);
                 let total = items.len() as f32 * row_h;
                 let max_s = (total - list_h).max(0.0);
+                let next = (*scroll_y - delta_px).clamp(0.0, max_s);
+                if (next - *scroll_y).abs() > 0.1 {
+                    *scroll_y = next;
+                    return true;
+                }
+            }
+            OverlayViewData::DownloadsMenu { rows, scroll_y } => {
+                let max_s = crate::download_menu::max_scroll(rows, view_h_dip);
                 let next = (*scroll_y - delta_px).clamp(0.0, max_s);
                 if (next - *scroll_y).abs() > 0.1 {
                     *scroll_y = next;
@@ -896,11 +930,12 @@ pub fn paint_overlay_d2d(
                         qx += 31.0;
                     }
 
-                    // Body: 4 Library rows (36px)
+                    // Body: 6 Library rows (36px)
                     let mut y = 61.0;
                     let lib_rows: &[(&'static str, &str, &str, u8, bool)] = &[
                         ("history", "History", "Ctrl+H", 0, false),
                         ("bookmarks", "Bookmarks", "Ctrl+⇧+O", 1, false),
+                        ("read_later", "Read Later", "", 5, false),
                         ("downloads", "Downloads", "Ctrl+J", 2, true),
                         ("passwords", "Passwords", "Vault", 3, false),
                         ("extensions", "Extensions", "", 4, false),
@@ -927,6 +962,7 @@ pub fn paint_overlay_d2d(
                             1 => ctx.draw_icon_bookmark(icx, icy, icol),
                             2 => ctx.draw_icon_download(icx, icy, icol),
                             3 => ctx.draw_icon_lock(icx, icy, icol),
+                            5 => ctx.draw_icon_article(icx, icy, icol),
                             _ => ctx.draw_icon_puzzle(icx, icy, icol),
                         }
                         ctx.draw_text(
@@ -938,7 +974,9 @@ pub fn paint_overlay_d2d(
                             rr.3,
                             if hov { rgb_f(248, 250, 252) } else { rgb_f(226, 232, 240) },
                         );
-                        draw_kbd(kbd, rr.2 - 9.0, y + 18.0);
+                        if !kbd.is_empty() {
+                            draw_kbd(kbd, rr.2 - 9.0, y + 18.0);
+                        }
                         if push1 {
                             ui.hit_boxes.push(OverlayHitBox {
                                 rect: rr,
@@ -1548,6 +1586,18 @@ pub fn paint_overlay_d2d(
                     }
                 }
             }
+            OverlayViewData::DownloadsMenu { rows, scroll_y } => {
+                crate::download_menu::paint(
+                    &ctx,
+                    rt,
+                    &shared.formats,
+                    rows,
+                    *scroll_y,
+                    (w, h),
+                    hover.as_ref(),
+                    &mut ui.hit_boxes,
+                );
+            }
             OverlayViewData::ShieldMenu {
                 host,
                 total_blocked,
@@ -1952,12 +2002,66 @@ pub fn paint_overlay_d2d(
                 mobile_ua,
                 zoom_pct,
                 has_custom_css,
-                show_certificate,
+                page,
+                permissions,
                 cert_status,
             } => {
-                if *show_certificate {
+                if *page == SiteInfoPage::Permissions {
                     let back_r = (8.0, 9.0, 128.0, 39.0);
-                    let bh = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowCert(false));
+                    let back = OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Main);
+                    if hover.as_ref() == Some(&back) {
+                        ctx.fill_rounded(back_r.0, back_r.1, back_r.2, back_r.3, 6.0, rgba(255, 255, 255, 0.08));
+                    }
+                    ctx.draw_icon_chevron_left(back_r.0 + 12.0, 24.0, rgb_f(226, 232, 240));
+                    ctx.draw_text("Permissions", &shared.formats.ui_13_semi, back_r.0 + 22.0, back_r.1, back_r.2 - 4.0, back_r.3, rgb_f(248, 250, 252));
+                    ui.hit_boxes.push(OverlayHitBox { rect: back_r, action: back });
+                    ctx.draw_line(10.0, 46.5, w - 10.0, 46.5, rgba(255, 255, 255, 0.08), 1.0);
+                    let mut y = 52.0;
+                    for &(kind, label, _) in &crate::permissions::KINDS[..crate::permissions::PANEL_KINDS] {
+                        let now = permissions
+                            .iter()
+                            .flatten()
+                            .find(|p| p.kind == kind)
+                            .map_or(PermissionState::Ask, |p| p.state);
+                        ctx.draw_text(label, &shared.formats.ui_12, 16.0, y, w - 160.0, y + 32.0, rgb_f(226, 232, 240));
+                        let mut x = w - 156.0;
+                        for (state, text) in [
+                            (PermissionState::Ask, "Ask"),
+                            (PermissionState::Allow, "Allow"),
+                            (PermissionState::Block, "Block"),
+                        ] {
+                            let r = (x, y + 4.0, x + 46.0, y + 28.0);
+                            let action = OverlayHitAction::SiteInfoSetPermission(kind, state);
+                            let hov = hover.as_ref() == Some(&action);
+                            let on = permissions.is_some() && now == state;
+                            let (bg, fg) = match state {
+                                PermissionState::Allow if on => (rgba(16, 185, 129, 0.24), rgb_f(110, 231, 183)),
+                                PermissionState::Block if on => (rgba(244, 63, 94, 0.24), rgb_f(253, 164, 175)),
+                                _ if on => (rgba(255, 255, 255, 0.18), rgb_f(248, 250, 252)),
+                                _ if hov => (rgba(255, 255, 255, 0.12), rgb_f(226, 232, 240)),
+                                _ => (rgba(255, 255, 255, 0.05), rgb_f(148, 163, 184)),
+                            };
+                            ctx.fill_rounded(r.0, r.1, r.2, r.3, 5.0, bg);
+                            ctx.draw_text_center(text, &shared.formats.ui_11_semi, r.0, r.1, r.2, r.3, fg);
+                            ui.hit_boxes.push(OverlayHitBox { rect: r, action });
+                            x += 48.0;
+                        }
+                        y += 34.0;
+                    }
+                    ctx.draw_text(
+                        "Reload the page if it doesn't notice a change.",
+                        &shared.formats.ui_11,
+                        16.0,
+                        y + 4.0,
+                        w - 14.0,
+                        y + 30.0,
+                        rgb_f(148, 163, 184),
+                    );
+                    return unsafe { rt.EndDraw(None, None).is_ok() };
+                }
+                if *page == SiteInfoPage::Certificate {
+                    let back_r = (8.0, 9.0, 128.0, 39.0);
+                    let bh = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Main));
                     if bh {
                         ctx.fill_rounded(back_r.0, back_r.1, back_r.2, back_r.3, 6.0, rgba(255, 255, 255, 0.08));
                     }
@@ -1965,7 +2069,7 @@ pub fn paint_overlay_d2d(
                     ctx.draw_text("Certificate", &shared.formats.ui_13_semi, back_r.0 + 22.0, back_r.1, back_r.2 - 4.0, back_r.3, rgb_f(248, 250, 252));
                     ui.hit_boxes.push(OverlayHitBox {
                         rect: back_r,
-                        action: OverlayHitAction::SiteInfoShowCert(false),
+                        action: OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Main),
                     });
 
                     let (pill_txt, pill_fg, pill_bg, pill_bd) = match cert_status {
@@ -2249,7 +2353,7 @@ pub fn paint_overlay_d2d(
                     let mut y = 62.0;
                     if is_https {
                         let cr = (8.0, y, w - 8.0, y + 44.0);
-                        let chov = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowCert(true));
+                        let chov = hover.as_ref() == Some(&OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Certificate));
                         if chov {
                             ctx.fill_rounded(cr.0, cr.1, cr.2, cr.3, 6.0, rgba(255, 255, 255, 0.07));
                         }
@@ -2291,12 +2395,24 @@ pub fn paint_overlay_d2d(
                         ctx.draw_icon_chevron_right(w - 20.0, y + 22.0, rgb_f(148, 163, 184));
                         ui.hit_boxes.push(OverlayHitBox {
                             rect: cr,
-                            action: OverlayHitAction::SiteInfoShowCert(true),
+                            action: OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Certificate),
                         });
                         y += 48.0;
                         ctx.draw_line(10.0, y + 0.5, w - 10.0, y + 0.5, rgba(255, 255, 255, 0.08), 1.0);
                         y += 6.0;
                     }
+                    let perm_r = (8.0, y, w - 8.0, y + 32.0);
+                    let perm_act = OverlayHitAction::SiteInfoShowPage(SiteInfoPage::Permissions);
+                    if hover.as_ref() == Some(&perm_act) {
+                        ctx.fill_rounded(perm_r.0, perm_r.1, perm_r.2, perm_r.3, 6.0, rgba(255, 255, 255, 0.06));
+                    }
+                    ctx.draw_text("Permissions", &shared.formats.ui_12, 16.0, y, w - 150.0, y + 32.0, rgb_f(226, 232, 240));
+                    let summary = permission_summary(permissions.as_deref());
+                    let sw = ctx.measure_text_width(&summary, &shared.formats.ui_11);
+                    ctx.draw_text(&summary, &shared.formats.ui_11, w - 34.0 - sw, y, w - 30.0, y + 32.0, rgb_f(148, 163, 184));
+                    ctx.draw_icon_chevron_right(w - 20.0, y + 16.0, rgb_f(148, 163, 184));
+                    ui.hit_boxes.push(OverlayHitBox { rect: perm_r, action: perm_act });
+                    y += 36.0;
                     let toggles = [
                         ("Auto-Dark Mode", *auto_dark, OverlayHitAction::SiteInfoToggleAutoDark),
                         ("JavaScript", !*disable_js, OverlayHitAction::SiteInfoToggleJs),
@@ -2503,6 +2619,9 @@ pub fn handle_overlay_click(ui: &mut OverlayUiState, action: OverlayHitAction, n
         OverlayHitAction::ExtOpenManager => {
             enqueue_event(AppEvent::OpenExtensions);
         }
+        OverlayHitAction::Download(action) => {
+            enqueue_event(AppEvent::DownloadMenu(action));
+        }
         OverlayHitAction::ShieldToggleSite => {
             enqueue_event(AppEvent::ToggleShield);
         }
@@ -2548,8 +2667,11 @@ pub fn handle_overlay_click(ui: &mut OverlayUiState, action: OverlayHitAction, n
             enqueue_event(AppEvent::HideOverlay);
             enqueue_event(AppEvent::ClearSiteDataActive);
         }
-        OverlayHitAction::SiteInfoShowCert(show) => {
-            enqueue_event(AppEvent::SiteInfoShowCertificate(show));
+        OverlayHitAction::SiteInfoShowPage(page) => {
+            enqueue_event(AppEvent::SiteInfoShowPage(page));
+        }
+        OverlayHitAction::SiteInfoSetPermission(kind, state) => {
+            enqueue_event(AppEvent::SiteInfoSetPermission { kind, state });
         }
         OverlayHitAction::SiteInfoCopyCertFingerprint => {
             enqueue_event(AppEvent::SiteInfoCopyCertFingerprint);

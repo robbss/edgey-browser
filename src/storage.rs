@@ -4,7 +4,27 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CLOSED_TABS: usize = 100;
-const SCHEMA_VERSION: i32 = 10;
+
+/// Speed Dial tiles (title, address, badge) in a new profile.
+pub const DEFAULT_SPEED_DIAL: [(&str, &str, &str); 8] = [
+    ("Google", "https://www.google.com", "G"),
+    ("YouTube", "https://www.youtube.com", "YT"),
+    ("GitHub", "https://github.com", "GH"),
+    ("Reddit", "https://www.reddit.com", "R"),
+    ("Hacker News", "https://news.ycombinator.com", "HN"),
+    ("Wikipedia", "https://en.wikipedia.org", "W"),
+    ("crates.io", "https://crates.io", "CR"),
+    ("Rust Docs", "https://doc.rust-lang.org/std/", "RS"),
+];
+
+/// Search keywords (keyword, name, address) in a new profile.
+pub const DEFAULT_KEYWORDS: [(&str, &str, &str); 4] = [
+    ("g", "Google", "https://www.google.com/search?q={query}"),
+    ("yt", "YouTube", "https://www.youtube.com/results?search_query={query}"),
+    ("w", "Wikipedia", "https://en.wikipedia.org/wiki/Special:Search?search={query}"),
+    ("gh", "GitHub", "https://github.com/search?q={query}"),
+];
+const SCHEMA_VERSION: i32 = 11;
 
 enum BgDbOp {
     RecordVisit {
@@ -36,6 +56,19 @@ pub struct HistoryEntry {
     pub title: String,
     pub visit_count: i64,
     pub last_visited: i64,
+}
+
+/// A page saved for later, without its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleEntry {
+    pub url: String,
+    pub title: String,
+    pub site: String,
+    /// Estimated reading time.
+    pub minutes: i64,
+    pub saved_at: i64,
+    pub read: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +341,21 @@ impl Storage {
         })
     }
 
+    /// A second connection to a database that `open` has already prepared.
+    pub fn open_existing(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;")?;
+        Ok(Self { conn, bg_tx: None })
+    }
+
+    /// For `sync`, which has to tell a read error from an empty table.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -368,6 +416,32 @@ impl Storage {
             CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
                 INSERT INTO history_fts(history_fts, rowid, url, title) VALUES('delete', old.id, old.url, old.title);
                 INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
+            END;
+
+            CREATE TABLE IF NOT EXISTS articles (
+                id INTEGER PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                site TEXT NOT NULL,
+                minutes INTEGER NOT NULL,
+                saved_at INTEGER NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                body_text TEXT NOT NULL,
+                html TEXT NOT NULL,
+                images TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+                url,
+                title,
+                body_text,
+                content='articles',
+                content_rowid='id'
+            );
+            CREATE TRIGGER IF NOT EXISTS articles_ai AFTER INSERT ON articles BEGIN
+                INSERT INTO articles_fts(rowid, url, title, body_text) VALUES (new.id, new.url, new.title, new.body_text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS articles_ad AFTER DELETE ON articles BEGIN
+                INSERT INTO articles_fts(articles_fts, rowid, url, title, body_text) VALUES('delete', old.id, old.url, old.title, old.body_text);
             END;
 
             CREATE TABLE IF NOT EXISTS history_pages (
@@ -646,17 +720,7 @@ impl Storage {
 
     fn seed_defaults(&self) -> rusqlite::Result<()> {
         if !self.has_meta("speed_dial_seeded") {
-            let defaults = [
-                ("Google", "https://www.google.com", "G"),
-                ("YouTube", "https://www.youtube.com", "YT"),
-                ("GitHub", "https://github.com", "GH"),
-                ("Reddit", "https://www.reddit.com", "R"),
-                ("Hacker News", "https://news.ycombinator.com", "HN"),
-                ("Wikipedia", "https://en.wikipedia.org", "W"),
-                ("crates.io", "https://crates.io", "CR"),
-                ("Rust Docs", "https://doc.rust-lang.org/std/", "RS"),
-            ];
-            for (pos, (title, url, badge)) in defaults.iter().enumerate() {
+            for (pos, (title, url, badge)) in DEFAULT_SPEED_DIAL.iter().enumerate() {
                 self.conn.execute(
                     "INSERT INTO speed_dial (title, url, badge, position) VALUES (?1, ?2, ?3, ?4)",
                     params![title, url, badge, pos as i64],
@@ -666,21 +730,7 @@ impl Storage {
         }
 
         if !self.has_meta("keywords_seeded") {
-            let defaults = [
-                ("g", "Google", "https://www.google.com/search?q={query}"),
-                (
-                    "yt",
-                    "YouTube",
-                    "https://www.youtube.com/results?search_query={query}",
-                ),
-                (
-                    "w",
-                    "Wikipedia",
-                    "https://en.wikipedia.org/wiki/Special:Search?search={query}",
-                ),
-                ("gh", "GitHub", "https://github.com/search?q={query}"),
-            ];
-            for (kw, name, tpl) in defaults {
+            for (kw, name, tpl) in DEFAULT_KEYWORDS {
                 self.conn.execute(
                     "INSERT OR IGNORE INTO search_keywords (keyword, name, url_template) VALUES (?1, ?2, ?3)",
                     params![kw, name, tpl],
@@ -730,6 +780,12 @@ impl Storage {
     pub fn has_vault_credentials(&self) -> rusqlite::Result<bool> {
         self.conn
             .query_row("SELECT EXISTS(SELECT 1 FROM vault_credentials)", [], |r| r.get(0))
+    }
+
+    pub fn delete_meta(&self, key: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key]);
     }
 
     pub fn set_meta_value(&self, key: &str, value: &str) {
@@ -1191,6 +1247,91 @@ impl Storage {
         .unwrap_or_default()
     }
 
+    /// Saves an article for later, replacing an older copy of the same page.
+    pub fn save_article(&self, a: &crate::read_later::Article) -> Result<(), String> {
+        let words = a.text.split_whitespace().count();
+        let title = if a.title.trim().is_empty() { &a.url } else { a.title.trim() };
+        let images = serde_json::to_string(&a.images).map_err(|e| e.to_string())?;
+        let save = || -> rusqlite::Result<()> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM articles WHERE url = ?1", params![article_key(&a.url)])?;
+            tx.execute(
+                "INSERT INTO articles (url, title, site, minutes, saved_at, body_text, html, images)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    article_key(&a.url),
+                    title,
+                    a.site,
+                    words.div_ceil(220).max(1) as i64,
+                    unix_now(),
+                    a.text,
+                    a.html,
+                    images
+                ],
+            )?;
+            tx.commit()
+        };
+        save().map_err(|e| e.to_string())
+    }
+
+    /// Saved articles that match `query`, or all of them, newest first.
+    pub fn list_articles(&self, query: &str, limit: usize) -> Vec<ArticleEntry> {
+        const COLUMNS: &str = "a.url, a.title, a.site, a.minutes, a.saved_at, a.is_read";
+        let fts = build_fts_query(query);
+        if fts.is_none() && !query.trim().is_empty() {
+            return Vec::new();
+        }
+        let sql = if fts.is_some() {
+            format!(
+                "SELECT {COLUMNS} FROM articles_fts f JOIN articles a ON a.id = f.rowid
+                 WHERE articles_fts MATCH ?1 ORDER BY bm25(articles_fts), a.saved_at DESC LIMIT ?2"
+            )
+        } else {
+            format!("SELECT {COLUMNS} FROM articles a WHERE ?1 IS NULL ORDER BY a.saved_at DESC, a.id DESC LIMIT ?2")
+        };
+        let Ok(mut stmt) = self.conn.prepare_cached(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![fts, limit as i64], |r| {
+            Ok(ArticleEntry {
+                url: r.get(0)?,
+                title: r.get(1)?,
+                site: r.get(2)?,
+                minutes: r.get(3)?,
+                saved_at: r.get(4)?,
+                read: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// The saved HTML of an article and its images.
+    pub fn article_content(&self, url: &str) -> Option<(String, Vec<String>)> {
+        let (html, images): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT html, images FROM articles WHERE url = ?1",
+                params![url],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        Some((html, serde_json::from_str(&images).unwrap_or_default()))
+    }
+
+    pub fn delete_article(&self, url: &str) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM articles WHERE url = ?1", params![url]);
+    }
+
+    pub fn set_article_read(&self, url: &str, read: bool) {
+        let _ = self.conn.execute(
+            "UPDATE articles SET is_read = ?2 WHERE url = ?1",
+            params![url, read],
+        );
+    }
+
     pub fn list_speed_dial(&self) -> Vec<SpeedDialTile> {
         let fav_map: std::collections::HashMap<String, String> = self
             .conn
@@ -1204,7 +1345,7 @@ impl Storage {
             .unwrap_or_default();
 
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, title, url, badge, position, favicon_data, folder_name FROM speed_dial ORDER BY position ASC, id ASC",
+            "SELECT id, title, url, badge, position, favicon_data, folder_name FROM speed_dial ORDER BY position ASC, url ASC, id ASC",
         ) else {
             return Vec::new();
         };
@@ -2638,6 +2779,15 @@ fn is_trackable_url(url: &str) -> bool {
 }
 
 /// Converts user search text into a safe FTS5 prefix query, stripping punctuation that could break MATCH syntax.
+/// Address that identifies a saved article. Links into the same page share one copy, but `#/` and
+/// `#!` name separate pages on some sites.
+fn article_key(url: &str) -> &str {
+    match url.split_once('#') {
+        Some((page, part)) if !part.starts_with(['/', '!']) => page,
+        _ => url,
+    }
+}
+
 fn build_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
         .split_whitespace()
@@ -3604,6 +3754,41 @@ mod tests {
         assert_eq!(db.search_page_text("indexed", 10).len(), 1);
         db.clear_history();
         assert!(db.search_page_text("indexed", 10).is_empty());
+    }
+
+    #[test]
+    fn saved_articles_are_found_replaced_and_removed() {
+        let store = Storage::open_in_memory().unwrap();
+        let article = |url: &str, title: &str, text: &str| crate::read_later::Article {
+            url: url.into(),
+            title: title.into(),
+            site: "example.com".into(),
+            html: format!("<p>{text}</p>"),
+            text: text.into(),
+            images: vec!["data:image/png;base64,AA==".into(), String::new()],
+        };
+        let long = "word ".repeat(500);
+        store.save_article(&article("https://example.com/a#part", "Old title", "rhubarb")).unwrap();
+        store.save_article(&article("https://example.com/b", "Other", &long)).unwrap();
+        store.set_article_read("https://example.com/a", true);
+        assert!(store.list_articles("rhub", 9)[0].read);
+
+        // Saving the page again replaces the copy and puts it back in the reading list.
+        store.save_article(&article("https://example.com/a", "New title", "celery")).unwrap();
+        assert!(store.list_articles("rhubarb", 9).is_empty());
+        let all = store.list_articles("", 9);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].title.as_str(), all[0].read, all[0].minutes), ("New title", false, 1));
+        assert_eq!(all[1].minutes, 3);
+        assert!(store.list_articles("?!", 9).is_empty());
+        let (html, images) = store.article_content("https://example.com/a").unwrap();
+        assert_eq!((html.as_str(), images.len()), ("<p>celery</p>", 2));
+
+        // Clearing history leaves saved articles alone.
+        store.clear_history();
+        store.delete_article("https://example.com/a");
+        assert!(store.list_articles("celery", 9).is_empty());
+        assert_eq!(store.list_articles("", 9).len(), 1);
     }
 
     #[test]

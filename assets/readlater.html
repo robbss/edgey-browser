@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Read Later</title>
+  <style>
+    :root { --dur: 120ms; }
+    html.motion-off { --dur: 0ms; }
+    @media (prefers-reduced-motion: reduce) { :root { --dur: 0ms; } }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      color-scheme: dark; background: #0c0e13; color: #e6e9ef;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; font-size: 12.5px;
+    }
+    [hidden] { display: none !important; }
+    button { font-family: inherit; cursor: pointer; }
+    :focus-visible { outline: 2px solid #cbd5e1; outline-offset: 1px; }
+    .layout { display: flex; width: 100%; height: 100%; }
+    .rail {
+      width: 224px; flex-shrink: 0; background: #101217; padding: 18px 12px 12px;
+      border-right: 1px solid rgba(255, 255, 255, 0.08); display: flex; flex-direction: column; gap: 2px;
+    }
+    .rail h1 {
+      font-size: 14px; font-weight: 600; color: #f8fafc; padding: 0 10px 12px; margin-bottom: 8px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav {
+      height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: 5px; background: transparent;
+      color: #9aa3b2; font-size: 12.5px; display: flex; align-items: center; justify-content: space-between;
+      transition: background-color var(--dur), color var(--dur);
+    }
+    .nav:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.03); }
+    .nav[aria-pressed="true"] { color: #f8fafc; font-weight: 500; background: #161922; border-color: rgba(255, 255, 255, 0.08); }
+    .nav span { font-size: 11px; color: #8f98a8; font-variant-numeric: tabular-nums; }
+
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .bar {
+      display: flex; align-items: center; gap: 8px; padding: 10px 16px; min-height: 51px;
+      background: #0f1116; border-bottom: 1px solid rgba(255, 255, 255, 0.08); flex-shrink: 0;
+    }
+    .bar input {
+      width: 420px; max-width: 100%; height: 30px; padding: 0 10px; border-radius: 4px;
+      border: 1px solid rgba(255, 255, 255, 0.11); background: #101217; color: #f8fafc; font-family: inherit; font-size: 12.5px;
+    }
+    .bar input::placeholder { color: #8f98a8; }
+    .btn {
+      height: 30px; padding: 0 12px; border-radius: 4px; font-size: 12px; font-weight: 500; white-space: nowrap;
+      border: 1px solid rgba(255, 255, 255, 0.13); background: transparent; color: #cbd5e1;
+      transition: background-color var(--dur), color var(--dur);
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.06); color: #f8fafc; }
+    .space { flex: 1; }
+
+    .list { flex: 1; min-height: 0; overflow-y: auto; }
+    .item { display: flex; align-items: center; gap: 12px; padding: 0 16px 0 0; border-bottom: 1px solid rgba(255, 255, 255, 0.055); }
+    .item:hover { background: rgba(255, 255, 255, 0.035); }
+    .open { flex: 1; min-width: 0; padding: 11px 0 11px 16px; border: 0; background: transparent; text-align: left; color: inherit; }
+    .open:focus-visible { outline-offset: -2px; }
+    .open b, .open small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .open b { font-size: 13px; font-weight: 500; color: #f1f5f9; }
+    .open small { margin-top: 3px; font-size: 11.5px; color: #8f98a8; }
+    .item.read .open b { color: #9aa3b2; }
+    .item .btn { height: 26px; padding: 0 9px; font-size: 11.5px; border-color: transparent; color: #9aa3b2; }
+    .item .btn:hover { color: #f8fafc; }
+    .btn.danger:hover { background: rgba(244, 63, 94, 0.14); color: #fda4af; }
+    .empty { padding: 64px 20px; text-align: center; color: #8f98a8; line-height: 1.6; }
+    .empty b { display: block; font-size: 13.5px; font-weight: 500; color: #cbd5e1; }
+
+    iframe { flex: 1; width: 100%; border: 0; background: #0c0e13; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <nav class="rail" aria-label="Saved pages">
+      <h1>Read Later</h1>
+      <button type="button" class="nav" data-filter="unread">To read<span></span></button>
+      <button type="button" class="nav" data-filter="read">Read<span></span></button>
+      <button type="button" class="nav" data-filter="all">All<span></span></button>
+    </nav>
+
+    <main class="main" id="listView">
+      <div class="bar"><input type="search" id="search" placeholder="Search titles and text" aria-label="Search saved pages" /></div>
+      <div class="list" id="list"></div>
+    </main>
+
+    <main class="main" id="articleView" hidden>
+      <div class="bar">
+        <button type="button" class="btn" id="back">Back to list</button>
+        <span class="space"></span>
+        <button type="button" class="btn" id="smaller" aria-label="Smaller text">A−</button>
+        <button type="button" class="btn" id="larger" aria-label="Larger text">A+</button>
+        <button type="button" class="btn" id="original">Open original</button>
+        <button type="button" class="btn" id="finish"></button>
+      </div>
+      <!-- Saved pages come from websites. This frame can't run scripts, reach this page or load
+           anything: links open in a new tab and images are part of the saved copy. -->
+      <iframe id="frame" title="Saved article" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const send = (msg) => window.chrome?.webview?.postMessage("__EDGEY_TOKEN__" + JSON.stringify(msg));
+      const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+      let items = [];
+      let filter = "unread";
+      let current = null; // address of the open article
+      let content = null; // its HTML and images
+      let fontSize = 18;
+      let wanted = null; // article to open once the list has it
+
+      const request = () => send({ type: "read_later_list", query: $("search").value });
+      const shown = (which) => items.filter((a) => which === "all" || a.read === (which === "read"));
+      const find = (url) => items.find((a) => a.url === url);
+
+      function button(label, title, onClick, extra = "") {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `btn ${extra}`;
+        b.textContent = label;
+        b.setAttribute("aria-label", `${label}: ${title}`);
+        b.addEventListener("click", onClick);
+        return b;
+      }
+
+      function render() {
+        document.querySelectorAll(".nav").forEach((b) => {
+          b.setAttribute("aria-pressed", String(b.dataset.filter === filter));
+          b.querySelector("span").textContent = shown(b.dataset.filter).length || "";
+        });
+        const rows = shown(filter).map((a) => {
+          const row = document.createElement("div");
+          row.className = a.read ? "item read" : "item";
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "open";
+          const title = document.createElement("b");
+          title.textContent = a.title;
+          const info = document.createElement("small");
+          const day = new Date(a.savedAt * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+          info.textContent = `${a.site} · ${a.minutes} min · saved ${day}`;
+          open.append(title, info);
+          open.addEventListener("click", () => openArticle(a.url));
+          row.append(
+            open,
+            button(a.read ? "Mark as unread" : "Mark as read", a.title, () => setRead(a, !a.read)),
+            button("Delete", a.title, () => send({ type: "read_later_delete", url: a.url }), "danger")
+          );
+          return row;
+        });
+        if (!rows.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          const head = document.createElement("b");
+          const searching = $("search").value.trim();
+          head.textContent = searching ? "No saved pages match" : filter === "read" ? "Nothing read yet" : "Nothing to read";
+          empty.append(head);
+          if (!searching && filter !== "read") empty.append("Press Ctrl+Alt+L on a page to save it here. You can read it without a connection.");
+          rows.push(empty);
+        }
+        $("list").replaceChildren(...rows);
+        const open = current && find(current);
+        if (open) $("finish").textContent = open.read ? "Mark as unread" : "Mark as read";
+      }
+
+      function setRead(article, read) {
+        send({ type: "read_later_set_read", url: article.url, enabled: read });
+      }
+
+      function openArticle(url) {
+        current = url;
+        content = null;
+        $("frame").srcdoc = "";
+        $("listView").hidden = true;
+        $("articleView").hidden = false;
+        send({ type: "read_later_get", url });
+        render();
+      }
+
+      function closeArticle() {
+        current = null;
+        content = null;
+        $("frame").srcdoc = "";
+        document.title = "Read Later";
+        $("articleView").hidden = true;
+        $("listView").hidden = false;
+        $("search").focus();
+      }
+
+      function showContent() {
+        const article = find(current);
+        if (!content || !article) return;
+        // Parsing here is safe: a parsed document doesn't run scripts or load images.
+        const doc = new DOMParser().parseFromString(content.html, "text/html");
+        doc.querySelectorAll("script, style, link, meta, base, iframe, object, embed, form").forEach((n) => n.remove());
+        doc.querySelectorAll("a, area").forEach((a) => {
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+        });
+        doc.querySelectorAll("img").forEach((img) => {
+          const data = content.images[Number(img.dataset.image)];
+          if (data) img.src = data;
+          else img.remove();
+        });
+        doc.querySelector("h1")?.textContent.trim() === article.title && doc.querySelector("h1").remove();
+        document.title = article.title;
+        $("frame").srcdoc = `<!DOCTYPE html><meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+          <style>
+            html { color-scheme: dark; background: #0c0e13; }
+            body { max-width: 720px; margin: 0 auto; padding: 48px 24px 96px; font: ${fontSize}px/1.7 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; color: #dfe4ed; overflow-wrap: break-word; }
+            header { margin-bottom: 28px; padding-bottom: 18px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); }
+            header p { margin: 0 0 8px; font-size: 13px; color: #8f98a8; }
+            header h1 { margin: 0; font-size: 1.8em; line-height: 1.22; letter-spacing: -0.02em; color: #f8fafc; }
+            h1, h2, h3, h4 { line-height: 1.3; margin: 1.4em 0 0.5em; color: #f8fafc; }
+            p, li { margin: 0 0 1em; }
+            a { color: #cbd5e1; }
+            img { max-width: 100%; height: auto; border-radius: 6px; }
+            figure { margin: 24px 0; } figcaption { font-size: 0.8em; color: #9aa3b2; }
+            pre, code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.88em; background: #161922; border-radius: 4px; }
+            pre { padding: 14px; overflow-x: auto; } code { padding: 1px 4px; }
+            blockquote { margin: 20px 0; padding: 2px 0 2px 16px; border-left: 2px solid #475569; color: #aab3c2; }
+            table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+            td, th { padding: 6px 10px; border: 1px solid rgba(255, 255, 255, 0.12); text-align: left; }
+          </style>
+          <header><p>${escapeHtml(article.site)} · ${article.minutes} min</p><h1>${escapeHtml(article.title)}</h1></header>
+          ${doc.body.innerHTML}`;
+      }
+
+      window.chrome?.webview?.addEventListener("message", ({ data }) => {
+        if (data?.type === "read_later_changed") request();
+        if (data?.type === "read_later_list" && data.query === $("search").value) {
+          document.documentElement.classList.toggle("motion-off", data.motionMode === "off");
+          items = data.items;
+          if (current && !data.query && !find(current)) closeArticle();
+          render();
+          wanted = data.open || wanted;
+          if (wanted && find(wanted)) {
+            openArticle(wanted);
+            wanted = null;
+          } else if (wanted && data.query) {
+            // The search hides it.
+            $("search").value = "";
+            request();
+          } else {
+            wanted = null;
+          }
+        }
+        if (data?.type === "read_later_article" && data.url === current) {
+          content = data;
+          showContent();
+        }
+      });
+
+      document.querySelectorAll(".nav").forEach((b) => b.addEventListener("click", () => {
+        filter = b.dataset.filter;
+        if (current) closeArticle();
+        render();
+      }));
+      let typing = 0;
+      $("search").addEventListener("input", () => {
+        clearTimeout(typing);
+        typing = setTimeout(request, 120);
+      });
+      $("back").addEventListener("click", closeArticle);
+      $("original").addEventListener("click", () => send({ type: "bookmarks_open", url: current, newTab: true }));
+      $("finish").addEventListener("click", () => {
+        const article = find(current);
+        if (article) setRead(article, !article.read);
+      });
+      const resize = (by) => {
+        fontSize = Math.min(28, Math.max(14, fontSize + by));
+        showContent();
+      };
+      $("smaller").addEventListener("click", () => resize(-2));
+      $("larger").addEventListener("click", () => resize(2));
+      addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && current) closeArticle();
+      });
+      request();
+    })();
+  </script>
+</body>
+</html>

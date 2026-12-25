@@ -34,9 +34,9 @@ pub enum ChromeHitAction {
     NavReload,
     SiteInfo,
     Omnibox,
-    ToastAction(String),
+    Bookmark,
     RecPill,
-    DownloadPill,
+    Downloads,
     AgentPill,
     DevHudPill,
     SplitSyncPill,
@@ -88,6 +88,24 @@ pub struct TabDragState {
 }
 
 pub const OMNIBOX_TEXT_INSET_X: f32 = 26.0;
+const TOOL_W: f32 = 28.0;
+/// Room kept for the address bar and status pills before pinned extensions move to the menu.
+const ADDRESS_ROOM: f32 = 420.0;
+
+/// How many pinned extensions fit beside the puzzle button. The menu lists all of them.
+fn pinned_extension_room(width_dip: f32) -> usize {
+    // Back, forward and reload on the left; the menu and downloads buttons on the right.
+    let free = width_dip - 104.0 - ADDRESS_ROOM - 2.0 * TOOL_W - 10.0;
+    (free / TOOL_W).max(0.0) as usize
+}
+
+pub fn toast_action_event(id: &str) -> Option<AppEvent> {
+    match id {
+        "allow_last_popup" => Some(AppEvent::AllowLastBlockedPopup),
+        "read_later" => Some(AppEvent::OpenReadLater(None)),
+        _ => None,
+    }
+}
 
 pub struct ChromeUiState {
     pub omnibox: NativeTextInput,
@@ -406,40 +424,20 @@ pub fn paint_window_d2d(
             crate::updater::UpdateStatus::ReadyToRestart { version, .. } => version.clone(),
             _ => String::new(),
         };
-        let active_dl = st
+        let running: Vec<(u64, u64)> = st
             .downloads
             .iter()
-            .find(|d| d.status == "Downloading")
-            .map(|d| {
-                let pct = if d.total_bytes > 0 {
-                    ((d.received_bytes as f64 / d.total_bytes as f64) * 100.0).round() as i32
-                } else {
-                    -1
-                };
-                if pct >= 0 {
-                    format!("↓ {} {}%", d.filename, pct.clamp(0, 100))
-                } else {
-                    format!("↓ {}", d.filename)
-                }
-            })
-            .or_else(|| {
-                st.torrents
-                    .iter()
-                    .find(|t| t.status == "Downloading" || t.status == "Initializing")
-                    .map(|t| {
-                        let pct = if t.total_bytes > 0 {
-                            ((t.received_bytes as f64 / t.total_bytes as f64) * 100.0).round()
-                                as i32
-                        } else {
-                            -1
-                        };
-                        if pct >= 0 {
-                            format!("↓ {} {}%", t.name, pct.clamp(0, 100))
-                        } else {
-                            format!("↓ {}", t.name)
-                        }
-                    })
-            });
+            .map(|d| (&d.status, d.received_bytes, d.total_bytes))
+            .chain(st.torrents.iter().map(|t| (&t.status, t.received_bytes, t.total_bytes)))
+            .filter(|(status, _, _)| crate::download_menu::is_running(status))
+            .map(|(_, received, total)| (received, total))
+            .collect();
+        // Stays for the rest of the session, also when the list is emptied.
+        st.downloads_button_shown |= !st.downloads.is_empty() || !st.torrents.is_empty();
+        let downloads_button = st.downloads_button_shown.then(|| {
+            crate::download_menu::button_state(&running, st.download_outcome.map(|o| o.0))
+        });
+        let downloads_menu_open = st.overlay_mode == crate::app::OverlayMode::DownloadsMenu;
         let agent_conn = st.agent_connected_count;
         let agent_tabs = st.tabs.iter().filter(|t| t.agent_accessible).count();
         let agent_paused = st.agent_paused;
@@ -463,6 +461,9 @@ pub fn paint_window_d2d(
         let show_dev_hud =
             dev_hud_badge.is_some() || crate::devtools::is_localhost_url(&active_url);
         let is_private_win = st.is_private;
+        let can_bookmark = active_url.starts_with("http://") || active_url.starts_with("https://");
+        let is_bookmarked = can_bookmark && st.storage.is_bookmarked(&active_url);
+        let extensions_menu_open = st.overlay_mode == crate::app::OverlayMode::ExtensionsMenu;
         let shield_menu_open = st.overlay_mode == crate::app::OverlayMode::ShieldMenu;
         let site_info_open = st.overlay_mode == crate::app::OverlayMode::SiteInfoMenu;
         let active_ext_popup_id = if st.ext_popup_visible {
@@ -476,7 +477,7 @@ pub fn paint_window_d2d(
             st.extensions
                 .iter()
                 .filter(|e| e.enabled && e.pinned)
-                .take(6)
+                .take(pinned_extension_room(width_dip))
                 .map(|e| (e.id.clone(), e.name.clone(), e.icon_data_uri.clone()))
                 .collect()
         };
@@ -502,7 +503,6 @@ pub fn paint_window_d2d(
         });
 
         let ui = &mut st.chrome_ui;
-        ui.expire_toast();
         ui.hit_boxes.clear();
 
         if !is_fs {
@@ -1016,28 +1016,27 @@ pub fn paint_window_d2d(
             ui.hit_boxes.push(ChromeHitBox { rect: rf, action: ChromeHitAction::NavFwd });
             ui.hit_boxes.push(ChromeHitBox { rect: rr, action: ChromeHitAction::NavReload });
 
-            // Right-side toolbar pills + Shield
-            let mut rx = width_dip - 10.0;
-            let cnt_str = blocked_cnt.to_string();
-            let sh_w = (ctx.measure_text_width(&cnt_str, &shared.formats.mono_12) + 32.0).max(46.0);
-            let sh_r = (rx - sh_w, 39.0, rx, 65.0);
-            if shield_menu_open {
-                ctx.fill_rounded(sh_r.0, sh_r.1, sh_r.2, sh_r.3, 4.0, rgba(255, 255, 255, 0.14));
-            } else if hover.as_ref() == Some(&ChromeHitAction::Shield) {
-                ctx.fill_rounded(sh_r.0, sh_r.1, sh_r.2, sh_r.3, 4.0, rgba(255, 255, 255, 0.08));
+            // Right side: downloads, extensions, then the status pills
+            let mut rx = width_dip - 8.0;
+            let tool_bg = |rect: (f32, f32, f32, f32), open: bool, act: &ChromeHitAction| {
+                if open {
+                    ctx.fill_rounded(rect.0, rect.1, rect.2, rect.3, 4.0, rgba(255, 255, 255, 0.14));
+                } else if hover.as_ref() == Some(act) {
+                    ctx.fill_rounded(rect.0, rect.1, rect.2, rect.3, 4.0, rgba(255, 255, 255, 0.08));
+                }
+            };
+            if let Some(state) = downloads_button {
+                let dr = (rx - TOOL_W, 38.0, rx, 66.0);
+                tool_bg(dr, downloads_menu_open, &ChromeHitAction::Downloads);
+                crate::download_menu::paint_button(&ctx, &shared.formats, state, (dr.0 + dr.2) * 0.5, 52.0);
+                ui.hit_boxes.push(ChromeHitBox { rect: dr, action: ChromeHitAction::Downloads });
+                rx = dr.0 - 2.0;
             }
-            let sh_col = if shield_on { rgb_f(226, 232, 240) } else { rgb_f(100, 116, 139) };
-            ctx.draw_icon_shield(sh_r.0 + 13.0, 52.0, sh_col);
-            ctx.draw_text(&cnt_str, &shared.formats.mono_12, sh_r.0 + 24.0, 39.0, sh_r.2 - 6.0, 65.0, sh_col);
-            ui.hit_boxes.push(ChromeHitBox { rect: sh_r, action: ChromeHitAction::Shield });
-            rx = sh_r.0 - 4.0;
 
             if !is_private_win {
                 // Extensions Puzzle button
                 let pz_r = (rx - 26.0, 39.0, rx, 65.0);
-                if hover.as_ref() == Some(&ChromeHitAction::ExtensionsMenu) {
-                    ctx.fill_rounded(pz_r.0, pz_r.1, pz_r.2, pz_r.3, 4.0, rgba(255, 255, 255, 0.08));
-                }
+                tool_bg(pz_r, extensions_menu_open, &ChromeHitAction::ExtensionsMenu);
                 let pz_col = if !pinned_exts.is_empty() {
                     rgb_f(226, 232, 240)
                 } else {
@@ -1055,11 +1054,7 @@ pub fn paint_window_d2d(
                     let er = (rx - 26.0, 39.0, rx, 65.0);
                     let act = ChromeHitAction::ExtensionButton(eid.clone());
                     let is_open = active_ext_popup_id.as_deref() == Some(eid.as_str());
-                    if is_open {
-                        ctx.fill_rounded(er.0, er.1, er.2, er.3, 4.0, rgba(255, 255, 255, 0.14));
-                    } else if hover.as_ref() == Some(&act) {
-                        ctx.fill_rounded(er.0, er.1, er.2, er.3, 4.0, rgba(255, 255, 255, 0.08));
-                    }
+                    tool_bg(er, is_open, &act);
                     let ix = (er.0 + er.2) * 0.5 - 8.0;
                     let iy = 44.0;
                     if let Some(bmp) = ui.bitmaps.get_or_decode(rt, &shared, icon_uri) {
@@ -1141,17 +1136,6 @@ pub fn paint_window_d2d(
                     &mut ui.hit_boxes,
                 );
             }
-            if let Some(dl_lbl) = active_dl {
-                draw_pill(
-                    &mut rx,
-                    &dl_lbl,
-                    ChromeHitAction::DownloadPill,
-                    rgba(16, 185, 129, 0.14),
-                    rgba(16, 185, 129, 0.4),
-                    rgb_f(110, 231, 183),
-                    &mut ui.hit_boxes,
-                );
-            }
             if let Some(steps) = rec_steps {
                 draw_pill(
                     &mut rx,
@@ -1164,47 +1148,15 @@ pub fn paint_window_d2d(
                 );
             }
 
-            // Inline Toast (right next to pills)
-            if let Some(ref toast) = ui.toast {
-                let mut tw = ctx.measure_text_width(&toast.text, &shared.formats.ui_11) + 16.0;
-                let btn_w = toast
-                    .action_label
-                    .as_ref()
-                    .map(|l| ctx.measure_text_width(l, &shared.formats.ui_11_semi) + 14.0)
-                    .unwrap_or(0.0);
-                if btn_w > 0.0 {
-                    tw += btn_w + 6.0;
-                }
-                tw = tw.min(340.0);
-                if rx - tw > 260.0 {
-                    let tr = (rx - tw, 41.0, rx, 63.0);
-                    ctx.fill_rounded(tr.0, tr.1, tr.2, tr.3, 4.0, rgb_f(16, 19, 27));
-                    ctx.stroke_rounded(tr.0, tr.1, tr.2, tr.3, 4.0, rgba(255, 255, 255, 0.14), 1.0);
-                    let txt_r = if btn_w > 0.0 { tr.2 - btn_w - 8.0 } else { tr.2 - 8.0 };
-                    ctx.draw_text(&toast.text, &shared.formats.ui_11, tr.0 + 8.0, tr.1, txt_r, tr.3, rgb_f(226, 232, 240));
-                    if let (Some(ref albl), Some(ref aid)) = (&toast.action_label, &toast.action_id) {
-                        let br = (tr.2 - btn_w - 4.0, tr.1 + 3.0, tr.2 - 4.0, tr.3 - 3.0);
-                        ctx.fill_rounded(br.0, br.1, br.2, br.3, 3.0, rgba(16, 185, 129, 0.2));
-                        ctx.stroke_rounded(br.0, br.1, br.2, br.3, 3.0, rgba(16, 185, 129, 0.55), 1.0);
-                        ctx.draw_text(albl, &shared.formats.ui_11_semi, br.0 + 7.0, br.1, br.2 - 7.0, br.3, rgb_f(110, 231, 183));
-                        ui.hit_boxes.push(ChromeHitBox {
-                            rect: br,
-                            action: ChromeHitAction::ToastAction(aid.clone()),
-                        });
-                    }
-                    rx = tr.0 - 6.0;
-                }
-            }
-
-            // Full-width Omnibox
+            // Address bar, with the site's own controls inside
             let omni_r = (104.0, 39.0, (rx - 2.0).max(200.0), 65.0);
             ui.omnibox_rect_dip = omni_r;
             let omni_focused = ui.active_input == ChromeFocusedInput::Omnibox && ui.omnibox.focused;
+            ctx.fill_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 6.0, rgb_f(14, 17, 24));
             if omni_focused {
-                ctx.fill_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 4.0, rgb_f(14, 17, 24));
-                ctx.stroke_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 4.0, rgba(226, 232, 240, 0.36), 1.0);
+                ctx.stroke_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 6.0, rgba(226, 232, 240, 0.36), 1.0);
             } else if hover.as_ref() == Some(&ChromeHitAction::Omnibox) {
-                ctx.fill_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 4.0, rgba(255, 255, 255, 0.05));
+                ctx.stroke_rounded(omni_r.0, omni_r.1, omni_r.2, omni_r.3, 6.0, rgba(255, 255, 255, 0.12), 1.0);
             }
             let lock_r = (omni_r.0 + 1.0, omni_r.1 + 1.0, omni_r.0 + 25.0, omni_r.3 - 1.0);
             let lock_hov = hover.as_ref() == Some(&ChromeHitAction::SiteInfo);
@@ -1222,7 +1174,30 @@ pub fn paint_window_d2d(
             };
             ctx.draw_icon_lock(omni_r.0 + 13.0, 52.0, lock_col);
             let text_l = omni_r.0 + OMNIBOX_TEXT_INSET_X;
-            let text_r = omni_r.2 - 10.0;
+
+            let mut ix = omni_r.2 - 2.0;
+            let star_r = can_bookmark.then(|| {
+                let r = (ix - 24.0, omni_r.1 + 2.0, ix, omni_r.3 - 2.0);
+                tool_bg(r, false, &ChromeHitAction::Bookmark);
+                let color = if is_bookmarked { rgb_f(251, 191, 36) } else { rgb_f(148, 163, 184) };
+                ctx.draw_icon_star((r.0 + r.2) * 0.5, 52.0, color, is_bookmarked);
+                ix = r.0 - 1.0;
+                r
+            });
+            let shield_count = if shield_on && blocked_cnt > 0 { blocked_cnt.to_string() } else { String::new() };
+            let count_w = ctx.measure_text_width(&shield_count, &shared.formats.ui_11);
+            let shield_w = if shield_count.is_empty() { 24.0 } else { 29.0 + count_w };
+            let shield_r = (ix - shield_w, omni_r.1 + 2.0, ix, omni_r.3 - 2.0);
+            tool_bg(shield_r, shield_menu_open, &ChromeHitAction::Shield);
+            let shield_col = if shield_on { rgb_f(148, 163, 184) } else { rgb_f(100, 116, 139) };
+            let shield_cx = shield_r.0 + 12.0;
+            ctx.draw_icon_shield(shield_cx, 52.0, shield_col);
+            if !shield_on {
+                ctx.draw_line_round(shield_cx - 5.4, 57.0, shield_cx + 5.4, 47.0, shield_col, 1.4);
+            }
+            ctx.draw_text(&shield_count, &shared.formats.ui_11, shield_r.0 + 22.0, 39.0, shield_r.2 + 2.0, 65.0, shield_col);
+
+            let text_r = shield_r.0 - 6.0;
             if omni_focused {
                 ui.omnibox.draw(
                     &ctx,
@@ -1259,6 +1234,10 @@ pub fn paint_window_d2d(
             }
             ui.hit_boxes.push(ChromeHitBox { rect: omni_r, action: ChromeHitAction::Omnibox });
             ui.hit_boxes.push(ChromeHitBox { rect: lock_r, action: ChromeHitAction::SiteInfo });
+            ui.hit_boxes.push(ChromeHitBox { rect: shield_r, action: ChromeHitAction::Shield });
+            if let Some(rect) = star_r {
+                ui.hit_boxes.push(ChromeHitBox { rect, action: ChromeHitAction::Bookmark });
+            }
 
             if is_loading {
                 ctx.fill_rect(0.0, 68.0, width_dip * 0.62, 70.0, rgb_f(148, 163, 184));
@@ -1680,13 +1659,9 @@ pub fn handle_chrome_click(action: ChromeHitAction, x_dip: f32, y_dip: f32, rect
         ChromeHitAction::NavBack => enqueue_event(AppEvent::GoBack),
         ChromeHitAction::NavFwd => enqueue_event(AppEvent::GoForward),
         ChromeHitAction::NavReload => enqueue_event(AppEvent::ReloadOrStop),
-        ChromeHitAction::ToastAction(id) => {
-            if id == "allow_last_popup" {
-                enqueue_event(AppEvent::AllowLastBlockedPopup);
-            }
-        }
+        ChromeHitAction::Bookmark => enqueue_event(AppEvent::ToggleBookmark),
         ChromeHitAction::RecPill => enqueue_event(AppEvent::StopRecordingAndPrompt),
-        ChromeHitAction::DownloadPill => enqueue_event(AppEvent::OpenDownloads),
+        ChromeHitAction::Downloads => enqueue_event(AppEvent::ToggleDownloadsMenu),
         ChromeHitAction::AgentPill => enqueue_event(AppEvent::AgentPillMenu {
             x: rect.0,
             y: rect.3 + 4.0,
@@ -1743,6 +1718,13 @@ pub fn handle_chrome_click(action: ChromeHitAction, x_dip: f32, y_dip: f32, rect
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_extensions_give_way_to_the_address_bar() {
+        assert_eq!(pinned_extension_room(500.0), 0);
+        assert_eq!(pinned_extension_room(800.0), 7);
+        assert!(pinned_extension_room(1600.0) > 20);
+    }
 
     #[test]
     fn drag_swap_works_in_both_directions_for_two_tabs() {

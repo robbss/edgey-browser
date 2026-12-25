@@ -143,6 +143,11 @@ pub struct Config {
     pub torrent_up_kbps: u32,
     pub torrent_seeding: TorrentSeeding,
     pub torrent_peers: u32,
+    /// Permissions that no site may ask for (keys from `permissions::KINDS`). A site the user
+    /// allowed keeps its own answer.
+    pub blocked_permissions: Vec<String>,
+    /// Google Translate code to translate into. Empty means the Windows display language.
+    pub translate_language: String,
 }
 
 impl Default for Config {
@@ -174,6 +179,8 @@ impl Default for Config {
             torrent_up_kbps: 0,
             torrent_seeding: TorrentSeeding::Stop,
             torrent_peers: 128,
+            blocked_permissions: Vec::new(),
+            translate_language: String::new(),
         }
     }
 }

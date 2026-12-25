@@ -32,6 +32,10 @@ pub enum GestureAction {
     DuplicateTab,
     CopyLink,
     CopyText,
+    PictureInPicture,
+    TranslatePage,
+    TranslateText,
+    SaveForLater,
 }
 
 /// Complete configurable gesture map persisted in %LOCALAPPDATA%\Edgey\gestures.toml.
@@ -87,7 +91,8 @@ pub const DEFAULT_GESTURES_TOML: &str = r#"# Edgey Mouse Gesture Configuration
 # Gestures are completely invisible (no trails or popups drawn over pages).
 #
 # Optional actions you can bind anywhere below:
-#   reopen_closed_tab, prev_tab, next_tab, duplicate_tab, copy_link, copy_text
+#   reopen_closed_tab, prev_tab, next_tab, duplicate_tab, copy_link, copy_text,
+#   picture_in_picture, translate_page, translate_text, save_for_later
 
 [page]
 L = "go_back"

@@ -676,6 +676,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
     }
     apply_dark_dwm_frame(hwnd);
     let overlay_hwnd = create_overlay_window(hwnd)?;
+    let toast_hwnd = crate::toast::create_toast_window(hwnd)?;
     let ext_popup_hwnd = if launch.is_private {
         HWND(std::ptr::null_mut())
     } else {
@@ -758,7 +759,9 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         pending_settings_css_host: None,
         pending_settings_section: None,
         site_info_anchor_left_dip: 0.0,
-        site_info_show_cert: false,
+        site_info_page: Default::default(),
+        site_info_permissions: None,
+        read_later_open: None,
         site_info_cert_status: crate::cert::SiteCertStatus::NotApplicable,
         omnibox_rect_dip: None,
         tabs: Vec::new(),
@@ -772,6 +775,14 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         fx_rates,
         downloads: Vec::new(),
         download_ops: std::collections::HashMap::new(),
+        earlier_download_ops: Vec::new(),
+        downloads_button_shown: false,
+        download_outcome: None,
+        downloads_menu_close_at: None,
+        torrent_requested: false,
+        panel_just_closed: None,
+        toast_hwnd,
+        toast_shown: false,
         torrents: Vec::new(),
         recorded_torrent_history: std::collections::HashMap::new(),
         initial_url: launch.initial_url,
@@ -919,7 +930,12 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
     let (_, _, _, _, _, extra_restore_ids) =
         resolve_launch_params(&storage, &workspaces, default_ws_id, &launch, other_normal_running);
 
+    let start_private = launch.is_private;
     let first_hwnd = open_in_process_window(launch)?;
+
+    if !start_private {
+        crate::torrent::resume_saved();
+    }
 
     // Start WebView2 environment creation early so Chromium boots in parallel
     // with restoring any secondary session windows.
@@ -950,6 +966,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
         }
         close_spare_webview();
         sync_pdf_mouse_hook(false);
+        crate::sync::send_before_exit();
         CoUninitialize();
     }
 
@@ -1384,6 +1401,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             with_app_state(|st| {
                 hide_overlay_without_focus(st);
                 crate::app::hide_extension_popup(st);
+                crate::toast::sync_toast(st);
             });
             LRESULT(0)
         }
@@ -3147,6 +3165,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                 hide_overlay_without_focus(st);
                 crate::app::hide_extension_popup(st);
                 layout_webviews(st);
+                crate::toast::sync_toast(st);
                 push_chrome_state(st);
                 let sz = wparam.0 as u32;
                 if (sz == SIZE_MAXIMIZED || sz == SIZE_RESTORED)
@@ -3380,7 +3399,8 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     let Ok(mut s) = st.try_borrow_mut() else {
                         return false;
                     };
-                    let mut d = s.chrome_ui.expire_toast();
+                    s.chrome_ui.expire_toast();
+                    let mut d = crate::app::tick_downloads(&mut s);
                     if !s.speed_dial_ui.hit_boxes.is_empty() {
                         let cur_min = crate::speed_dial_ui::current_local_minute_key();
                         if s.speed_dial_ui.last_clock_minute != Some(cur_min) {
@@ -3400,6 +3420,14 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     d
                 })
                 .unwrap_or(false);
+                with_app_state(|st| {
+                    let hide = st
+                        .try_borrow()
+                        .is_ok_and(|s| s.toast_shown && s.chrome_ui.toast.is_none());
+                    if hide {
+                        crate::toast::sync_toast(st);
+                    }
+                });
                 if dirty {
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);

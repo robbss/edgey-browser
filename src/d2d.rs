@@ -161,6 +161,46 @@ pub struct D2dShared {
     text_width_count: Cell<usize>,
 }
 
+impl D2dShared {
+    pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let fmt_key = fmt.as_raw() as usize;
+        if let Some(&cached) = self
+            .text_width_cache
+            .borrow()
+            .get(&fmt_key)
+            .and_then(|m| m.get(text))
+        {
+            return cached;
+        }
+        let measured = with_utf16_slice(text, |wide| unsafe {
+            if let Ok(layout) = self.dw.CreateTextLayout(wide, fmt, 4096.0, 128.0) {
+                let mut m = Default::default();
+                if layout.GetMetrics(&mut m).is_ok() {
+                    m.widthIncludingTrailingWhitespace
+                } else {
+                    text.chars().count() as f32 * 6.5
+                }
+            } else {
+                text.chars().count() as f32 * 6.5
+            }
+        });
+        let mut cache = self.text_width_cache.borrow_mut();
+        if self.text_width_count.get() >= 512 {
+            cache.clear();
+            self.text_width_count.set(0);
+        }
+        let entry = cache.entry(fmt_key).or_default();
+        if entry.insert(text.to_string(), measured).is_none() {
+            self.text_width_count
+                .set(self.text_width_count.get() + 1);
+        }
+        measured
+    }
+}
+
 thread_local! {
     static D2D_SHARED: std::cell::RefCell<Option<Rc<D2dShared>>> = const { std::cell::RefCell::new(None) };
 }
@@ -596,43 +636,7 @@ impl<'a> DrawCtx<'a> {
     }
 
     pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let fmt_key = fmt.as_raw() as usize;
-        if let Some(&cached) = self
-            .shared
-            .text_width_cache
-            .borrow()
-            .get(&fmt_key)
-            .and_then(|m| m.get(text))
-        {
-            return cached;
-        }
-        let measured = with_utf16_slice(text, |wide| unsafe {
-            if let Ok(layout) = self.shared.dw.CreateTextLayout(wide, fmt, 4096.0, 128.0) {
-                let mut m = Default::default();
-                if layout.GetMetrics(&mut m).is_ok() {
-                    m.widthIncludingTrailingWhitespace
-                } else {
-                    text.chars().count() as f32 * 6.5
-                }
-            } else {
-                text.chars().count() as f32 * 6.5
-            }
-        });
-        let mut cache = self.shared.text_width_cache.borrow_mut();
-        if self.shared.text_width_count.get() >= 512 {
-            cache.clear();
-            self.shared.text_width_count.set(0);
-        }
-        let entry = cache.entry(fmt_key).or_default();
-        if entry.insert(text.to_string(), measured).is_none() {
-            self.shared
-                .text_width_count
-                .set(self.shared.text_width_count.get() + 1);
-        }
-        measured
+        self.shared.measure_text_width(text, fmt)
     }
 
     pub fn create_layout(
@@ -831,6 +835,133 @@ impl<'a> DrawCtx<'a> {
         );
     }
 
+    /// Part of a circle, clockwise. 0 degrees points right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc(&self, cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, color: D2D1_COLOR_F, width: f32) {
+        if sweep_deg <= 0.5 {
+            return;
+        }
+        let steps = (sweep_deg / 8.0).ceil().max(2.0) as usize;
+        let pts: Vec<(f32, f32)> = (0..=steps)
+            .map(|i| {
+                let rad = (start_deg + sweep_deg * i as f32 / steps as f32).to_radians();
+                (cx + r * rad.cos(), cy + r * rad.sin())
+            })
+            .collect();
+        self.draw_polyline_round(&pts, color, width);
+    }
+
+    pub fn draw_icon_star(&self, cx: f32, cy: f32, color: D2D1_COLOR_F, filled: bool) {
+        let star = |scale: f32, width: f32| {
+            let pts: Vec<(f32, f32)> = (0..=10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { 6.2 } else { 2.9 } * scale;
+                    let rad = (i as f32 * 36.0 - 90.0).to_radians();
+                    (cx + r * rad.cos(), cy + 0.5 + r * rad.sin())
+                })
+                .collect();
+            self.draw_polyline_round(&pts, color, width);
+        };
+        star(1.0, 1.25);
+        if filled {
+            star(0.7, 2.0);
+            star(0.35, 2.0);
+        }
+    }
+
+    pub fn draw_icon_folder(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_polyline_round(
+            &[
+                (cx - 5.6, cy - 4.2),
+                (cx - 1.8, cy - 4.2),
+                (cx - 0.2, cy - 2.4),
+                (cx + 5.6, cy - 2.4),
+                (cx + 5.6, cy + 4.4),
+                (cx - 5.6, cy + 4.4),
+                (cx - 5.6, cy - 4.2),
+            ],
+            color,
+            1.25,
+        );
+    }
+
+    /// A box with an arrow leaving it.
+    pub fn draw_icon_open_page(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_polyline_round(
+            &[
+                (cx - 0.4, cy - 3.4),
+                (cx - 5.0, cy - 3.4),
+                (cx - 5.0, cy + 5.0),
+                (cx + 3.4, cy + 5.0),
+                (cx + 3.4, cy + 0.6),
+            ],
+            color,
+            1.25,
+        );
+        self.draw_line_round(cx - 1.0, cy + 1.0, cx + 5.0, cy - 5.0, color, 1.25);
+        self.draw_polyline_round(&[(cx + 1.8, cy - 5.0), (cx + 5.0, cy - 5.0), (cx + 5.0, cy - 1.8)], color, 1.25);
+    }
+
+    pub fn draw_icon_pause(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_line_round(cx - 2.3, cy - 4.0, cx - 2.3, cy + 4.0, color, 1.8);
+        self.draw_line_round(cx + 2.3, cy - 4.0, cx + 2.3, cy + 4.0, color, 1.8);
+    }
+
+    pub fn draw_icon_play(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_polyline_round(
+            &[(cx - 2.8, cy - 4.4), (cx + 4.4, cy), (cx - 2.8, cy + 4.4), (cx - 2.8, cy - 4.4)],
+            color,
+            1.3,
+        );
+    }
+
+    /// An empty page with a folded corner.
+    pub fn draw_icon_file(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_polyline_round(
+            &[
+                (cx + 1.2, cy - 5.4),
+                (cx - 4.2, cy - 5.4),
+                (cx - 4.2, cy + 5.4),
+                (cx + 4.2, cy + 5.4),
+                (cx + 4.2, cy - 2.4),
+                (cx + 1.2, cy - 5.4),
+                (cx + 1.2, cy - 2.4),
+                (cx + 4.2, cy - 2.4),
+            ],
+            color,
+            1.2,
+        );
+    }
+
+    pub fn draw_icon_image(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.stroke_rounded(cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0, 1.6, color, 1.2);
+        self.fill_circle(cx - 2.6, cy - 1.8, 1.1, color);
+        self.draw_polyline_round(
+            &[(cx - 5.4, cy + 3.6), (cx - 1.6, cy + 0.4), (cx + 0.6, cy + 2.2), (cx + 2.8, cy - 0.4), (cx + 5.6, cy + 2.4)],
+            color,
+            1.2,
+        );
+    }
+
+    /// A box with a lid.
+    pub fn draw_icon_archive(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.stroke_rounded(cx - 6.0, cy - 5.0, cx + 6.0, cy - 1.8, 0.8, color, 1.2);
+        self.draw_polyline_round(
+            &[(cx - 5.0, cy - 1.8), (cx - 5.0, cy + 5.2), (cx + 5.0, cy + 5.2), (cx + 5.0, cy - 1.8)],
+            color,
+            1.2,
+        );
+        self.draw_line_round(cx - 1.6, cy + 0.8, cx + 1.6, cy + 0.8, color, 1.2);
+    }
+
+    pub fn draw_icon_magnet(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_arc(cx, cy + 0.4, 4.6, 0.0, 180.0, color, 2.4);
+        self.draw_line(cx - 4.6, cy + 0.6, cx - 4.6, cy - 2.4, color, 2.4);
+        self.draw_line(cx + 4.6, cy + 0.6, cx + 4.6, cy - 2.4, color, 2.4);
+        self.draw_line(cx - 4.6, cy - 3.6, cx - 4.6, cy - 5.4, color, 2.4);
+        self.draw_line(cx + 4.6, cy - 3.6, cx + 4.6, cy - 5.4, color, 2.4);
+    }
+
     pub fn draw_icon_download(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         self.draw_line_round(cx, cy - 4.8, cx, cy + 2.0, color, 1.35);
         self.draw_polyline_round(
@@ -922,6 +1053,24 @@ impl<'a> DrawCtx<'a> {
         );
         self.draw_line_round(cx - 1.0, cy - 0.8, cx - 0.8, cy + 2.6, color, 1.05);
         self.draw_line_round(cx + 1.0, cy - 0.8, cx + 0.8, cy + 2.6, color, 1.05);
+    }
+
+    /// A page with lines of text.
+    pub fn draw_icon_article(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {
+        self.draw_polyline_round(
+            &[
+                (cx - 4.0, cy - 5.0),
+                (cx + 4.0, cy - 5.0),
+                (cx + 4.0, cy + 5.0),
+                (cx - 4.0, cy + 5.0),
+                (cx - 4.0, cy - 5.0),
+            ],
+            color,
+            1.15,
+        );
+        self.draw_line_round(cx - 1.9, cy - 2.2, cx + 1.9, cy - 2.2, color, 1.05);
+        self.draw_line_round(cx - 1.9, cy + 0.1, cx + 1.9, cy + 0.1, color, 1.05);
+        self.draw_line_round(cx - 1.9, cy + 2.4, cx + 0.6, cy + 2.4, color, 1.05);
     }
 
     pub fn draw_icon_puzzle(&self, cx: f32, cy: f32, color: D2D1_COLOR_F) {

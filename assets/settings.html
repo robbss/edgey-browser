@@ -116,7 +116,7 @@
     @keyframes flash { 0%, 60% { background: rgba(203, 213, 225, 0.14); } 100% { background: transparent; } }
     html.motion-off .flash { outline: 1px solid #cbd5e1; }
 
-    input[type="text"], input[type="search"], input[type="number"], select, textarea {
+    input[type="text"], input[type="password"], input[type="search"], input[type="number"], select, textarea {
       height: 32px;
       padding: 0 10px;
       border-radius: 4px;
@@ -260,7 +260,7 @@
       <p class="nav-group">Tools</p>
       <button class="nav-item" data-sec="gestures"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 14h6l-1 7l8-11h-6z" /></svg>Gestures and macros</button>
       <button class="nav-item" data-sec="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2" /><path d="M12 8V4M9.5 13v1M14.5 13v1" /></svg>AI agents</button>
-      <button class="nav-item" data-sec="import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14M4 15l3 3l3-3M17 20V6M14 9l3-3l3 3" /></svg>Import and backup</button>
+      <button class="nav-item" data-sec="import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14M4 15l3 3l3-3M17 20V6M14 9l3-3l3 3" /></svg>Import, backup and sync</button>
     </nav>
 
     <main>
@@ -353,6 +353,23 @@
         <section class="section" id="sec-sites" aria-labelledby="title-sites">
           <h2 id="title-sites">Sites</h2>
           <div class="group">
+            <h3>Permissions</h3>
+            <div class="card">
+            <details class="setting" data-setting="permissions" data-kw="camera microphone location notifications clipboard allow block revoke">
+              <summary><div class="text"><span class="label">Allowed and blocked sites</span><span class="hint">Your answers when a site asked for something. For the site you're on, click the lock in the address bar.</span></div><span class="count" id="sitePermissionsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="sitePermissionsList"></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="ask" data-kw="camera microphone webcam mic location gps notifications popups prompts default block all">
+              <summary><div class="text"><span class="label">What sites may ask for</span><span class="hint">Turn one off to say no for you. Sites you already allowed keep working.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="permissionAsksList"></div>
+              </div>
+            </details>
+            </div>
+          </div>
+          <div class="group">
             <h3>For individual sites</h3>
             <div class="card">
             <details class="setting" data-setting="saved" data-kw="auto-dark javascript zoom per-site">
@@ -369,6 +386,15 @@
                 <div class="form-end"><span class="status-msg" id="siteCssStatus" role="status"></span><button class="btn btn-primary btn-sm" id="saveSiteCssBtn">Save CSS</button></div>
               </div>
             </details>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Translation</h3>
+            <div class="card">
+            <div class="setting row" data-setting="translate" data-kw="translation language google">
+              <label class="text" for="translateLanguage"><span class="label">Translate into</span><span class="hint">Only when you ask, Edgey opens Google Translate. Google then gets the page's address or the text you selected.</span></label>
+              <select id="translateLanguage"></select>
+            </div>
             </div>
           </div>
           <div class="group">
@@ -657,7 +683,7 @@
         </section>
 
         <section class="section" id="sec-import" aria-labelledby="title-import">
-          <h2 id="title-import">Import and backup</h2>
+          <h2 id="title-import">Import, backup and sync</h2>
           <div class="group">
             <h3>From another browser</h3>
             <div class="card">
@@ -684,6 +710,27 @@
               <button class="btn btn-ghost btn-sm" id="importBackupBtn">Choose file</button><input type="file" id="backupFileInput" accept=".json,application/json" hidden />
             </div>
             <div class="status-msg" id="backupStatus" role="status"></div>
+            </div>
+          </div>
+          <div class="group">
+            <h3>Sync between your PCs</h3>
+            <div class="card">
+            <div class="setting row" data-setting="sync" data-kw="onedrive dropbox cloud share computers encrypted folder">
+              <div class="text"><span class="label">Sync folder</span><span class="hint" id="syncFolderText"></span></div>
+              <span class="btns"><button class="btn btn-ghost btn-sm" id="syncFolderPick">Choose folder</button><button class="btn btn-ghost btn-sm" id="syncNowBtn" hidden>Sync now</button><button class="btn btn-ghost btn-sm" id="syncOffBtn" hidden>Turn off</button></span>
+            </div>
+            <div class="setting" id="syncSetup" data-setting="sync-passphrase" data-kw="password encryption key">
+              <div class="row-text">
+                <label class="text" for="syncPassphrase"><span class="label">Passphrase</span><span class="hint">Locks the synced files, so the cloud service can't read them. Use the same one on every PC, with at least 12 characters. Keep a copy: Edgey can't recover it.</span></label>
+              </div>
+              <div class="inline-form">
+                <input type="password" class="grow" id="syncPassphrase" autocomplete="off" spellcheck="false" />
+                <button class="btn btn-ghost btn-sm" id="syncShowBtn">Show</button><button class="btn btn-ghost btn-sm" id="syncSuggestBtn">Suggest one</button><button class="btn btn-primary btn-sm" id="syncOnBtn">Turn on sync</button>
+              </div>
+            </div>
+            <div class="status-msg" id="syncStatus" role="status"></div>
+            <div class="notes hint">Synced: bookmarks, Speed Dial, gestures, macros, recorded flows, search keywords, site settings, ad blocker exceptions and most other settings.
+Not synced: passwords, history, open tabs, workspaces, saved articles, download settings and AI agent settings.</div>
             </div>
           </div>
         </section>
@@ -716,7 +763,29 @@
         ["duplicate_tab", "Duplicate Tab"],
         ["copy_link", "Copy Link Address"],
         ["copy_text", "Copy Selected Text"],
+        ["picture_in_picture", "Picture-in-Picture"],
+        ["translate_page", "Translate Page"],
+        ["translate_text", "Translate Selected Text"],
+        ["save_for_later", "Save Page for Later"],
         ["clip_to_scratchpad", "Clip Selection to Scratchpad"],
+      ];
+      // Keys from KINDS in permissions.rs.
+      const ASKS = [
+        ["camera", "Camera"],
+        ["microphone", "Microphone"],
+        ["location", "Location"],
+        ["notifications", "Notifications"],
+      ];
+      // Codes from Google Translate.
+      const LANGUAGES = [
+        ["", "Same as Windows"], ["ar", "Arabic"], ["bg", "Bulgarian"], ["zh-CN", "Chinese (Simplified)"],
+        ["zh-TW", "Chinese (Traditional)"], ["hr", "Croatian"], ["cs", "Czech"], ["da", "Danish"], ["nl", "Dutch"],
+        ["en", "English"], ["et", "Estonian"], ["fi", "Finnish"], ["fr", "French"], ["de", "German"], ["el", "Greek"],
+        ["he", "Hebrew"], ["hi", "Hindi"], ["hu", "Hungarian"], ["is", "Icelandic"], ["id", "Indonesian"], ["it", "Italian"],
+        ["ja", "Japanese"], ["ko", "Korean"], ["lv", "Latvian"], ["lt", "Lithuanian"], ["no", "Norwegian"], ["fa", "Persian"],
+        ["pl", "Polish"], ["pt", "Portuguese"], ["ro", "Romanian"], ["ru", "Russian"], ["sr", "Serbian"], ["sk", "Slovak"],
+        ["sl", "Slovenian"], ["es", "Spanish"], ["sv", "Swedish"], ["th", "Thai"], ["tr", "Turkish"], ["uk", "Ukrainian"],
+        ["vi", "Vietnamese"],
       ];
       const actionLabel = (id) => (ACTIONS.find((a) => a[0] === id) || [id, id])[1];
 
@@ -726,6 +795,7 @@
       let dnsPending = false;
 
       const $ = (id) => document.getElementById(id);
+      $("translateLanguage").append(...LANGUAGES.map(([code, name]) => new Option(name, code)));
 
       function send(msg) {
         try {
@@ -903,6 +973,34 @@
         $(name + "DirReset").hidden = !chosen;
       }
 
+      // The folder picked before sync is turned on.
+      let syncFolder = "";
+      let syncWaiting = false;
+      let syncText = "";
+      function renderSync(s) {
+        let text;
+        $("syncSetup").hidden = s.on;
+        $("syncFolderPick").hidden = s.on;
+        $("syncNowBtn").hidden = $("syncOffBtn").hidden = !s.on;
+        $("syncNowBtn").disabled = s.busy;
+        if (!s.busy) syncWaiting = false;
+        $("syncOnBtn").disabled = syncWaiting;
+        if (s.on) {
+          syncFolder = "";
+          $("syncPassphrase").value = "";
+          $("syncFolderText").textContent = s.folder;
+          const others = s.others.length ? `Syncing with ${s.others.join(", ")}.` : "No other PC uses this folder yet. Choose the same folder and passphrase there.";
+          const when = s.last ? ` Last checked at ${new Date(s.last).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.` : "";
+          text = s.problem || (s.last ? others + when : "Syncing…");
+        } else {
+          if (!syncFolder) $("syncFolderText").textContent = "Choose a folder that all your PCs share, for example in OneDrive.";
+          text = syncWaiting ? "Turning on…" : s.problem;
+        }
+        // Leaves a hint about the chosen folder in place until there is something new to say.
+        if (text !== syncText) setStatus("syncStatus", text);
+        syncText = text;
+      }
+
       function updateText(u) {
         switch (u.state) {
           case "checking": return "Checking for updates…";
@@ -957,6 +1055,18 @@
         }));
 
         // Sites
+        renderList("permissionAsks", ASKS, "", ([kind, label]) => {
+          const sw = make("input");
+          sw.type = "checkbox";
+          sw.setAttribute("role", "switch");
+          sw.setAttribute("aria-label", `Sites may ask for: ${label}`);
+          sw.checked = !(c.blocked_permissions || []).includes(kind);
+          sw.addEventListener("change", () => {
+            send({ type: "settings_block_permission", permission: kind, enabled: !sw.checked });
+            toast("Saved");
+          });
+          return item(label, sw.checked ? "Asks you first" : "Always blocked", sw);
+        });
         renderList("sitePrefs", s.sitePrefs, "No saved site settings.", (sp) =>
           item(
             sp.host,
@@ -977,8 +1087,10 @@
         // Downloads
         renderFolder("download", c.download_dir, s.downloadDir);
         renderFolder("torrent", c.torrent_dir, s.torrentDir);
+        renderSync(s.sync);
         $("downloadAsk").checked = !!c.download_ask;
         $("torrentSeeding").value = c.torrent_seeding || "stop";
+        $("translateLanguage").value = c.translate_language || "";
         setField("torrentDown", c.torrent_down_kbps);
         setField("torrentUp", c.torrent_up_kbps);
         setField("torrentPeers", c.torrent_peers);
@@ -1068,6 +1180,19 @@
         );
       }
 
+      function renderPermissions(items) {
+        renderList("sitePermissions", items, "No site has an answer yet.", (p) => {
+          const set = (state) => send({ type: "settings_set_permission", origin: p.origin, permission: p.kind, state });
+          const allowed = p.state === "allow";
+          return item(
+            p.origin.replace(/^https:\/\//, ""),
+            `${p.label}: ${allowed ? "allowed" : "blocked"}`,
+            button(allowed ? "Block" : "Allow", () => set(allowed ? "block" : "allow")),
+            button("Ask again", () => set("ask"))
+          );
+        });
+      }
+
       // --- Saving. Switches, menus and numbers save as soon as they change. ---
       function saveConfig(changes) {
         if (!data) return;
@@ -1127,6 +1252,7 @@
         toast("Saved");
       }
       onChange("downloadAsk", (el) => saveDownloads({ download_ask: el.checked }));
+      onChange("translateLanguage", (el) => send({ type: "settings_set_translate_language", text: el.value }));
       onChange("torrentSeeding", (el) => saveDownloads({ torrent_seeding: el.value }));
       // Matches MIN_LIMIT_KBPS in downloads.rs.
       onNumber("torrentDown", "torrent_down_kbps", saveDownloads, 32, 1000000, true);
@@ -1135,6 +1261,29 @@
       ["download", "torrent"].forEach((name) => {
         $(name + "DirPick").addEventListener("click", () => send({ type: "settings_pick_folder", folder: name + "s" }));
         $(name + "DirReset").addEventListener("click", () => send({ type: "settings_reset_folder", folder: name + "s" }));
+      });
+
+      $("syncFolderPick").addEventListener("click", () => send({ type: "settings_pick_sync_folder" }));
+      $("syncNowBtn").addEventListener("click", () => send({ type: "settings_sync_now" }));
+      $("syncOffBtn").addEventListener("click", () => {
+        send({ type: "settings_turn_off_sync" });
+        toast("Sync turned off. Everything stays on this PC.");
+      });
+      function showPassphrase(show) {
+        $("syncPassphrase").type = show ? "text" : "password";
+        $("syncShowBtn").textContent = show ? "Hide" : "Show";
+      }
+      $("syncShowBtn").addEventListener("click", () => showPassphrase($("syncPassphrase").type === "password"));
+      $("syncSuggestBtn").addEventListener("click", () => send({ type: "settings_suggest_passphrase" }));
+      $("syncOnBtn").addEventListener("click", () => {
+        const text = $("syncPassphrase").value.trim();
+        if (!syncFolder) return setStatus("syncStatus", "Choose a folder first.");
+        if ([...text].length < 12) return setStatus("syncStatus", "Use at least 12 characters.");
+        syncWaiting = true;
+        $("syncOnBtn").disabled = true;
+        showPassphrase(false);
+        setStatus("syncStatus", "Turning on…");
+        send({ type: "settings_turn_on_sync", folder: syncFolder, text });
       });
 
       function saveCustomDns() {
@@ -1361,9 +1510,20 @@
         try {
           const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
           if (msg.type === "settings_state") renderAll(msg);
+          else if (msg.type === "site_permissions") renderPermissions(msg.items);
           else if (msg.type === "open_settings_section") openTarget(msg.section);
           else if (msg.type === "open_site_css" && msg.host) editSiteCss(msg.host, msg.css);
-          else if (msg.type === "settings_status") setStatus(msg.target, msg.text);
+          else if (msg.type === "sync_folder") {
+            syncFolder = msg.folder;
+            $("syncFolderText").textContent = msg.folder;
+            setStatus("syncStatus", msg.used
+              ? "This folder already has synced data. Enter the passphrase from your other PC."
+              : "No synced data here yet, so this will be the first PC. If another PC already uses this folder, wait until its files have arrived.");
+          } else if (msg.type === "sync_passphrase") {
+            $("syncPassphrase").value = msg.text;
+            showPassphrase(true);
+            setStatus("syncStatus", "Write this passphrase down before you turn on sync.");
+          } else if (msg.type === "settings_status") setStatus(msg.target, msg.text);
         } catch (_) {}
       });
 

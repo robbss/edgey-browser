@@ -26,9 +26,13 @@ Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-b
 - Right-click mouse gestures configured via `gestures.toml`.
 - `Ctrl+K` command palette for searching tabs, bookmarks, history (including full-text page search via SQLite FTS5), workspaces, and browser actions, with an inline calculator and unit/currency/timezone converter.
 - Built-in ad blocker (`adblock-rust` with EasyList, EasyPrivacy, and uBlock Origin lists), element zapper, popunder blocking, tracking parameter stripping, HTTPS-Only mode, and DNS-over-HTTPS presets.
-- Download manager and BitTorrent/magnet client (`Ctrl+J`).
+- Download manager and BitTorrent/magnet client (`Ctrl+J`), with progress on the toolbar button and a list that drops down from it. Unfinished torrents continue after a restart.
+- Permissions per site (camera, microphone, location, notifications and more) behind the lock in the address bar, with an overview in Settings.
+- Read later (`Ctrl+Alt+L`): saves an article with its images for offline reading, searchable from `Ctrl+K`.
+- Picture-in-picture for the video on a page (`Ctrl+Alt+P`), and page or text translation through Google Translate (`Ctrl+Alt+T`). Google gets the address or the selected text, only when you ask.
 - Local password vault encrypted with AES-256-GCM and Windows DPAPI, unlocked via Windows Hello, with login autofill and a password generator.
 - Full setup export/import (JSON backup of settings, gestures, macros, bookmarks, Speed Dial, keywords, workspaces, site prefs, zapper rules, and recorded flows).
+- Encrypted sync between PCs through a folder you choose, such as OneDrive: bookmarks, Speed Dial, gestures, macros, search keywords, site settings and most other settings. No Edgey server or account, and passwords, history and tabs stay on each PC.
 - Device emulation toolbar (`Ctrl+Shift+M`) with responsive drag handles, device presets, DPR, touch, color-scheme, CPU and network throttling, JSON/Markdown auto-formatting, macros (`macros.toml`), action recorder, and an MCP server (`edgey.exe --mcp`).
 - Reader mode, per-site zoom and custom CSS, and screenshot capture.
 
@@ -52,6 +56,9 @@ Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-b
 | `Ctrl+\` | Autofill login |
 | `Ctrl+Alt+1..9` | Switch workspace |
 | `Ctrl+Alt+R` | Toggle reader mode |
+| `Ctrl+Alt+L` | Save page for later |
+| `Ctrl+Alt+P` | Picture-in-picture on or off |
+| `Ctrl+Alt+T` | Translate page |
 | `Ctrl+Shift+S` | Copy screenshot to clipboard |
 | `Ctrl+Shift+M` | Toggle device emulation |
 | `Ctrl+Alt+S` | Toggle Split View |

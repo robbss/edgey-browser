@@ -6,6 +6,7 @@ pub const SETTINGS_URL: &str = "edgey://settings";
 pub const DOWNLOADS_URL: &str = "edgey://downloads";
 pub const HISTORY_URL: &str = "edgey://history";
 pub const BOOKMARKS_URL: &str = "edgey://bookmarks";
+pub const READ_LATER_URL: &str = "edgey://readlater";
 pub const PASSWORDS_URL: &str = "edgey://passwords";
 pub const EXTENSIONS_URL: &str = "edgey://extensions";
 pub const VIEWER_URL: &str = "edgey://viewer";
@@ -16,6 +17,7 @@ const INTERNAL_URLS: &[&str] = &[
     DOWNLOADS_URL,
     HISTORY_URL,
     BOOKMARKS_URL,
+    READ_LATER_URL,
     PASSWORDS_URL,
     EXTENSIONS_URL,
     VIEWER_URL,

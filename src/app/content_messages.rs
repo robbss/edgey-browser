@@ -7,6 +7,7 @@ const PAGE_MESSAGES: &[&str] = &[
     "bg_open_hint",
     "gesture",
     "video_progress",
+    "pip_state",
     "session_cookies_dirty",
     "vault_capture",
     "vault_field_focus",
@@ -294,9 +295,30 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
         "settings_pick_folder" => enqueue_event(AppEvent::SettingsPickFolder {
             torrents: msg.folder.as_deref() == Some("torrents"),
         }),
+        "settings_pick_sync_folder" => enqueue_event(AppEvent::SettingsPickSyncFolder { tab_id }),
+        "settings_suggest_passphrase" => {
+            enqueue_event(AppEvent::SettingsSuggestPassphrase { tab_id })
+        }
+        "settings_turn_on_sync" => {
+            if let (Some(folder), Some(passphrase)) = (msg.folder, msg.text) {
+                enqueue_event(AppEvent::SettingsTurnOnSync { folder, passphrase });
+            }
+        }
+        "settings_turn_off_sync" => enqueue_event(AppEvent::SettingsTurnOffSync),
+        "settings_sync_now" => enqueue_event(AppEvent::SettingsSyncNow),
         "settings_reset_folder" => enqueue_event(AppEvent::SettingsResetFolder {
             torrents: msg.folder.as_deref() == Some("torrents"),
         }),
+        "settings_set_permission" => {
+            if let (Some(origin), Some(kind), Some(state)) = (msg.origin, msg.permission, msg.state) {
+                enqueue_event(AppEvent::SettingsSetPermission { tab_id, origin, kind, state });
+            }
+        }
+        "settings_block_permission" => {
+            if let (Some(kind), Some(blocked)) = (msg.permission, msg.enabled) {
+                enqueue_event(AppEvent::SettingsSetPermissionBlocked { kind, blocked });
+            }
+        }
         "settings_open_passwords" => enqueue_event(AppEvent::OpenPasswords),
         "settings_reset_gestures" => enqueue_event(AppEvent::SettingsResetGestures),
         "settings_set_gestures_enabled" => {
@@ -443,7 +465,6 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
             if let Some(b64) = msg.data_base64 {
                 if let Some(bytes) = crate::webview::decode_base64(&b64) {
                     enqueue_event(AppEvent::AddTorrentBytes {
-                        filename: msg.filename.unwrap_or_else(|| "file.torrent".to_string()),
                         bytes,
                     });
                 }
@@ -486,6 +507,34 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
             }
         }
         "history_clear_all" => enqueue_event(AppEvent::HistoryClearAll),
+        "pip_state" => enqueue_event(AppEvent::PictureInPictureChanged {
+            tab_id,
+            open: msg.enabled.unwrap_or(false),
+        }),
+        "read_later_list" => enqueue_event(AppEvent::ReadLaterList {
+            tab_id,
+            query: msg.query.unwrap_or_default(),
+        }),
+        "read_later_get" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::ReadLaterGet { tab_id, url });
+            }
+        }
+        "read_later_delete" => {
+            if let Some(url) = msg.url {
+                enqueue_event(AppEvent::ReadLaterDelete(url));
+            }
+        }
+        "read_later_set_read" => {
+            if let (Some(url), Some(read)) = (msg.url, msg.enabled) {
+                enqueue_event(AppEvent::ReadLaterSetRead { url, read });
+            }
+        }
+        "settings_set_translate_language" => {
+            enqueue_event(AppEvent::SettingsSetTranslateLanguage(
+                msg.text.unwrap_or_default(),
+            ));
+        }
         "bookmarks_ready" => enqueue_event(AppEvent::BookmarksReady),
         "bookmarks_upsert" => {
             if let Some(url) = msg.url {
@@ -638,6 +687,8 @@ mod tests {
             r#"{"type":"settings_save_downloads"}"#,
             r#"{"type":"settings_pick_folder"}"#,
             r#"{"type":"settings_reset_folder"}"#,
+            r#"{"type":"settings_turn_on_sync","folder":"C:\\","text":"x"}"#,
+            r#"{"type":"settings_turn_off_sync"}"#,
             r#"{"type":"history_search_text"}"#,
             r#"{"type":"extensions_install_cws","input":"x"}"#,
             r#"{"type":"gesture","type":"history_clear_all"}"#,
