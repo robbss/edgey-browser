@@ -2158,6 +2158,14 @@ impl Storage {
         out
     }
 
+    /// Forgets the downloads that ended and were saved as `path`.
+    pub fn delete_replaced_download_history(&self, path: &str) {
+        let _ = self.conn.execute(
+            "DELETE FROM download_history WHERE lower(path) = lower(?1) AND status IN ('Complete', 'Interrupted') AND is_torrent = 0",
+            params![path],
+        );
+    }
+
     pub fn delete_download_history(&self, id: i64) {
         let _ = self
             .conn
@@ -3584,6 +3592,19 @@ mod tests {
         assert_eq!(list[0].id, id3);
         assert!(list.iter().any(|r| r.id == id1 && r.status == "Complete" && r.completed_at > 0));
         assert!(list.iter().any(|r| r.id == id2 && r.is_torrent));
+
+        let replaced = db.insert_download_history(&NewDownloadHistory {
+            filename: "again.zip",
+            path: "C:\\Downloads\\Again.zip",
+            source_url: "https://example.com/again.zip",
+            total_bytes: 10,
+            received_bytes: 10,
+            status: "Complete",
+            is_torrent: false,
+        });
+        db.delete_replaced_download_history("c:\\downloads\\again.zip");
+        assert!(db.list_download_history(20).iter().all(|r| r.id != replaced));
+        assert_eq!(db.list_download_history(20).len(), 3);
 
         db.clear_completed_download_history();
         let after_clear = db.list_download_history(20);

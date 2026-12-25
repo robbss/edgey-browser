@@ -592,6 +592,19 @@ pub enum AppEvent {
     DownloadsClearCompleted,
     DownloadsRemoveHistory(i64),
     DownloadsCopyLink(String),
+    /// The downloads page wants to know which files are gone from their folder.
+    DownloadsCheckFiles,
+    /// The answer, for the window `hwnd`: "path|name" of each file that is gone.
+    DownloadFilesChecked {
+        hwnd: isize,
+        gone: Vec<String>,
+    },
+    /// Get a listed file from the same address again. `tab_id` shows the downloads page.
+    DownloadAgain {
+        tab_id: u64,
+        url: String,
+        name: String,
+    },
     /// A download waits for the user to pick where it goes.
     DownloadAskPath {
         args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadStartingEventArgs,
@@ -1558,6 +1571,10 @@ pub struct AppState {
 pub enum BgEvent {
     SyncFinished(Result<crate::sync::Outcome, String>),
     TorrentNotice(String),
+    DownloadFilesChecked {
+        hwnd: isize,
+        gone: Vec<String>,
+    },
     VaultAuthCompleted {
         ok: bool,
         pending_action: PendingVaultAction,
@@ -2039,6 +2056,7 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                     | BgEvent::UpdateStatusChanged { .. }
                     | BgEvent::FxRatesUpdated { .. }
                     | BgEvent::TorrentsSnapshot(_)
+                    | BgEvent::DownloadFilesChecked { .. }
             );
             let ev = match bg {
                 BgEvent::VaultAuthCompleted { ok, pending_action } => {
@@ -2069,6 +2087,9 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                 BgEvent::SyncFinished(result) => AppEvent::SyncFinished(result),
                 BgEvent::TorrentNotice(message) => AppEvent::TorrentNotice(message),
                 BgEvent::TorrentsSnapshot(list) => AppEvent::TorrentsSnapshot(list),
+                BgEvent::DownloadFilesChecked { hwnd, gone } => {
+                    AppEvent::DownloadFilesChecked { hwnd, gone }
+                }
                 BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
                 BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
                 BgEvent::ExtensionPackageReady {
@@ -3206,6 +3227,13 @@ fn broadcast_settings_status(state_rc: &Rc<RefCell<AppState>>, target: &'static 
 }
 
 static ALLOWED_POPUP_URL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The user asked for `url`, so the next time a page goes there is not a popup.
+pub fn allow_popup_url(url: &str) {
+    if let Ok(mut guard) = ALLOWED_POPUP_URL.lock() {
+        *guard = Some(url.trim().to_string());
+    }
+}
 
 pub fn consume_allowed_popup_url(url: &str) -> bool {
     let Ok(mut guard) = ALLOWED_POPUP_URL.lock() else {

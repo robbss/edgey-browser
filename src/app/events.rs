@@ -3692,6 +3692,60 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
         }
 
+        AppEvent::DownloadsCheckFiles => {
+            static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if CHECKING.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let (hwnd, files) = {
+                let st = state_rc.borrow();
+                let files: Vec<_> = list_downloads(&st)
+                    .into_iter()
+                    .filter(|d| crate::download_menu::is_finished(&d.status) && !d.path.is_empty())
+                    .map(|d| (d.path, d.filename, d.is_torrent))
+                    .collect();
+                (st.hwnd.0 as isize, files)
+            };
+            // A network folder can take long to answer.
+            std::thread::spawn(move || {
+                let gone = files
+                    .into_iter()
+                    .filter(|(path, name, is_torrent)| crate::downloads::is_gone(path, name, *is_torrent))
+                    .map(|(path, name, _)| format!("{path}|{name}"))
+                    .collect();
+                CHECKING.store(false, Ordering::Release);
+                enqueue_bg_event(BgEvent::DownloadFilesChecked { hwnd, gone });
+            });
+        }
+
+        AppEvent::DownloadFilesChecked { hwnd, gone } => {
+            let targets: Vec<ICoreWebView2> = {
+                let st = state_rc.borrow();
+                if st.hwnd.0 as isize != hwnd {
+                    return;
+                }
+                let pages = st.tabs.iter().filter(|t| t.url == DOWNLOADS_URL);
+                pages.filter_map(|t| t.webview.clone()).collect()
+            };
+            let json = serde_json::json!({ "type": "downloads_gone", "gone": gone }).to_string();
+            for wv in targets {
+                post_json_to_webview(&wv, &json);
+            }
+        }
+
+        AppEvent::DownloadAgain { tab_id, url, name } => {
+            let page = {
+                let st = state_rc.borrow();
+                let known = (url.starts_with("http://") || url.starts_with("https://"))
+                    && list_downloads(&st).iter().any(|d| d.source_url == url && d.filename == name);
+                let tab = st.tabs.iter().find(|t| t.id == tab_id && t.url == DOWNLOADS_URL);
+                tab.filter(|_| known).and_then(|t| t.webview.clone()).map(|wv| (wv, st.hwnd))
+            };
+            if let Some((webview, owner)) = page {
+                crate::webview::download_again(webview, owner, url, name);
+            }
+        }
+
         AppEvent::DownloadAskPath {
             args,
             deferral,
@@ -3730,6 +3784,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 .to_string();
             let _ = mime;
             let now_ts = unix_timestamp_now();
+            let new_path = path.clone();
             let continued = {
                 let mut st = state_rc.borrow_mut();
                 let item = st.downloads.iter_mut().find(|d| d.id == id);
@@ -3795,9 +3850,16 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         last_speed_at: Some(Instant::now()),
                     },
                 );
+                if !st.is_private {
+                    st.storage.delete_replaced_download_history(&new_path);
+                }
             }
-            push_chrome_state(state_rc);
-            push_downloads_state(state_rc);
+            // The file that had this name is gone or gets replaced, so it isn't listed twice.
+            drop_downloads(state_rc, |d| {
+                crate::download_menu::can_clear(d)
+                    && !d.is_torrent
+                    && d.path.eq_ignore_ascii_case(&new_path)
+            });
             open_downloads_menu_briefly(state_rc);
         }
 

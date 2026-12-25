@@ -1573,6 +1573,166 @@ pub fn track_download(
     }
 }
 
+struct DownloadAgain {
+    webview: ICoreWebView2,
+    owner: HWND,
+    url: String,
+    name: String,
+}
+
+#[derive(Default)]
+struct DownloadsAgain {
+    waiting: std::collections::VecDeque<DownloadAgain>,
+    /// The page that is busy with one. A page can only ask for one address at a time.
+    busy: Option<ICoreWebView2>,
+}
+
+thread_local! {
+    static DOWNLOADS_AGAIN: std::cell::RefCell<DownloadsAgain> = Default::default();
+}
+
+/// Gets the file at `url` once more, from the page in `webview`, which stays as it is. An address
+/// that doesn't give a file any more opens in a tab of its own.
+pub fn download_again(webview: ICoreWebView2, owner: HWND, url: String, name: String) {
+    let start = DOWNLOADS_AGAIN.with(|d| {
+        let mut d = d.borrow_mut();
+        d.waiting.push_back(DownloadAgain { webview, owner, url, name });
+        // A page that was closed meanwhile never reports back.
+        let mut pid = 0;
+        !d.busy.as_ref().is_some_and(|wv| unsafe { wv.BrowserProcessId(&mut pid) }.is_ok())
+    });
+    if start {
+        next_download_again();
+    }
+}
+
+fn next_download_again() {
+    let next = DOWNLOADS_AGAIN.with(|d| {
+        let mut d = d.borrow_mut();
+        let next = d.waiting.pop_front();
+        d.busy = next.as_ref().map(|n| n.webview.clone());
+        next
+    });
+    let Some(DownloadAgain { webview, owner, url, name }) = next else {
+        return;
+    };
+    // Changing the address later would show it as a new page in this tab.
+    let mut target = crate::app::check_strip_tracking(&url).unwrap_or_else(|| url.clone());
+    target = crate::app::check_https_upgrade(&target).unwrap_or(target);
+    let open_instead = {
+        let owner = owner.0 as isize;
+        move || {
+            let owner = HWND(owner as *mut _);
+            enqueue_event_for(owner, AppEvent::NewTab { url: url.clone(), activate: true });
+        }
+    };
+
+    let receiver = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(windows_core::w!("Fetch.requestPaused"))
+    };
+    let Ok(receiver) = receiver else {
+        open_instead();
+        next_download_again();
+        return;
+    };
+    let (wv_paused, instead) = (webview.clone(), open_instead.clone());
+    let paused = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        guard_com_callback("DevToolsProtocolEventReceivedEventHandler(Fetch)", || {
+            let mut pw = windows_core::PWSTR::null();
+            if !args.is_some_and(|a| unsafe { a.ParameterObjectAsJson(&mut pw) }.is_ok()) {
+                return Ok(());
+            }
+            let event: serde_json::Value = serde_json::from_str(&take_pwstr(pw)).unwrap_or_default();
+            let id = &event["requestId"];
+            let status = event["responseStatusCode"].as_u64().unwrap_or(0);
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let params = serde_json::json!({ "requestId": id }).to_string();
+                call_cdp_method(&wv_paused, "Fetch.continueRequest", &params, |_| {});
+            } else if let Some(headers) = headers_for_saving(status, &event["responseHeaders"], &name) {
+                let params =
+                    serde_json::json!({ "requestId": id, "responseCode": status, "responseHeaders": headers });
+                call_cdp_method(&wv_paused, "Fetch.continueResponse", &params.to_string(), |_| {});
+            } else {
+                let params = serde_json::json!({ "requestId": id, "errorReason": "Aborted" }).to_string();
+                call_cdp_method(&wv_paused, "Fetch.failRequest", &params, |_| {});
+                instead();
+            }
+            Ok(())
+        })
+    }));
+
+    let cleanup = Rc::new(std::cell::Cell::new(None::<(i64, i64)>));
+    let (cleanup_done, receiver_done) = (cleanup.clone(), receiver.clone());
+    let done = NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
+        guard_com_callback("NavigationCompletedEventHandler(download again)", || {
+            let Some((wv, (paused_token, done_token))) = sender.zip(cleanup_done.take()) else {
+                return Ok(());
+            };
+            unsafe {
+                let _ = receiver_done.remove_DevToolsProtocolEventReceived(paused_token);
+                let _ = wv.remove_NavigationCompleted(done_token);
+            }
+            call_cdp_method(&wv, "Fetch.disable", "{}", |_| next_download_again());
+            Ok(())
+        })
+    }));
+    let (mut paused_token, mut done_token) = (0i64, 0i64);
+    unsafe {
+        let _ = receiver.add_DevToolsProtocolEventReceived(&paused, &mut paused_token);
+        let _ = webview.add_NavigationCompleted(&done, &mut done_token);
+    }
+    cleanup.set(Some((paused_token, done_token)));
+
+    let params = r#"{"patterns":[{"resourceType":"Document","requestStage":"Response"}]}"#;
+    let wv = webview.clone();
+    call_cdp_method(&webview, "Fetch.enable", params, move |enabled| {
+        crate::app::allow_popup_url(&target);
+        if enabled.is_err() || unsafe { wv.Navigate(&HSTRING::from(&target)) }.is_err() {
+            unsafe {
+                let _ = receiver.remove_DevToolsProtocolEventReceived(paused_token);
+                let _ = wv.remove_NavigationCompleted(done_token);
+            }
+            open_instead();
+            next_download_again();
+        }
+    });
+}
+
+/// The response headers that make the browser save the file as `name`, also when it could show it.
+/// None when the address gives something else by now, such as an error or a page to sign in.
+fn headers_for_saving(
+    status: u64,
+    headers: &serde_json::Value,
+    name: &str,
+) -> Option<Vec<serde_json::Value>> {
+    let headers = headers.as_array().filter(|_| status == 200)?;
+    let is = |h: &serde_json::Value, wanted: &str| {
+        h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+    };
+    let is_page = |s: &str| s.trim_start().to_ascii_lowercase().starts_with("text/html");
+    let sends_page = headers
+        .iter()
+        .any(|h| is(h, "content-type") && h["value"].as_str().is_some_and(is_page));
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if sends_page && !matches!(ext.as_deref(), Some("html" | "htm")) {
+        return None;
+    }
+    let encoded: String = name
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let mut out: Vec<_> =
+        headers.iter().filter(|h| !is(h, "content-disposition")).cloned().collect();
+    out.push(serde_json::json!({
+        "name": "Content-Disposition",
+        "value": format!("attachment; filename*=UTF-8''{encoded}"),
+    }));
+    Some(out)
+}
+
 /// Sets where this webview's profile saves files. WebView2 remembers it between sessions.
 pub fn set_download_folder(webview: &ICoreWebView2, dir: &std::path::Path) {
     unsafe {
@@ -6002,6 +6162,23 @@ mod tests {
         let script = build_ext_active_tab_context_script(&ctx);
         assert!(script.contains("\"hasWebView\":true"));
         assert!(script.contains("https://example.com/page"));
+    }
+
+    #[test]
+    fn downloading_again_saves_files_but_not_a_page_that_took_their_place() {
+        let kind = |t: &str| {
+            serde_json::json!([
+                { "name": "Content-Type", "value": t },
+                { "name": "content-disposition", "value": "inline" },
+            ])
+        };
+        let pdf = headers_for_saving(200, &kind("application/pdf"), "Året (1).pdf").unwrap();
+        assert_eq!(pdf.len(), 2);
+        assert_eq!(pdf[1]["value"], "attachment; filename*=UTF-8''%C3%85ret%20%281%29.pdf");
+        assert!(headers_for_saving(404, &kind("application/pdf"), "a.pdf").is_none());
+        assert!(headers_for_saving(200, &kind("text/html; charset=utf-8"), "a.pdf").is_none());
+        assert!(headers_for_saving(200, &kind("text/html"), "page.html").is_some());
+        assert!(headers_for_saving(0, &serde_json::Value::Null, "a.pdf").is_none());
     }
 
     #[test]

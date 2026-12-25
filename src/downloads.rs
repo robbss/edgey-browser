@@ -209,6 +209,20 @@ pub fn file_to_drag(path: &str, name: &str) -> Option<PathBuf> {
     (plain && inside.exists()).then_some(inside)
 }
 
+/// Whether the file of a finished download is gone from its folder. On a drive that isn't there
+/// right now, that is not known.
+pub fn is_gone(path: &str, name: &str, is_torrent: bool) -> bool {
+    let mut file = PathBuf::from(path);
+    if is_torrent && file.file_name().is_none_or(|n| n != name) {
+        let mut parts = Path::new(name).components();
+        if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
+            return false;
+        }
+        file.push(name);
+    }
+    matches!(file.try_exists(), Ok(false)) && file.ancestors().last().is_some_and(Path::exists)
+}
+
 /// Whether the button that drags is still down. The drag would otherwise wait for a release that
 /// has already been.
 pub fn drag_button_held() -> bool {
@@ -267,6 +281,26 @@ mod tests {
         assert_eq!(file_to_drag(d, "gone"), None);
         assert_eq!(file_to_drag(d, ".."), None);
         assert_eq!(file_to_drag(d, ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_file_is_gone_but_one_on_a_missing_drive_is_not() {
+        let dir = std::env::temp_dir().join(format!("edgey-gone-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"x").unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let d = dir.to_str().unwrap();
+        assert!(!is_gone(&at("a.pdf"), "a.pdf", false));
+        assert!(is_gone(&at("b.pdf"), "b.pdf", false));
+        assert!(is_gone(&at("no-folder\\b.pdf"), "b.pdf", false));
+        assert!(!is_gone(d, "photos", true));
+        assert!(!is_gone(&at("photos"), "photos", true));
+        assert!(is_gone(d, "films", true));
+        assert!(!is_gone(d, "\\\\server\\share\\films", true));
+        if let Some(drive) = ('A'..='Z').rev().find(|l| !Path::new(&format!("{l}:\\")).exists()) {
+            assert!(!is_gone(&format!("{drive}:\\x\\b.pdf"), "b.pdf", false));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -413,6 +413,13 @@
     }
     .num-cell.dim { color: #64748b; }
     .num-cell.bright { color: #f1f5f9; }
+
+    /* The file is no longer in its folder */
+    .table-row.gone .name-cell, .table-row.gone .num-cell, .table-row.gone .status-text { opacity: 0.45; }
+    .table-row.gone .type-badge { filter: grayscale(1); }
+    .table-row.gone .status-text { color: #cbd5e1; }
+    .btn-again { height: 24px; padding: 0 8px; font-size: 11px; align-self: flex-start; }
+
     .actions-cell {
       display: flex;
       align-items: center;
@@ -586,6 +593,7 @@
         open: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`,
         folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
         copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        again: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7"/></svg>`,
         keep: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
         trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
       };
@@ -594,6 +602,8 @@
         filter: "all",
         search: "",
         items: [],
+        // Finished downloads whose file is no longer in its folder, by fileKey
+        gone: new Set(),
         speedSamples: Array(20).fill(0)
       };
 
@@ -653,6 +663,30 @@
 
       function isActiveItem(item) {
         return item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Unconfirmed" || item.status === "Seeding";
+      }
+
+      function isFinished(item) {
+        return item.status === "Complete" || item.status === "Seeding";
+      }
+
+      function fileKey(item) {
+        return `${item.path}|${item.filename}`;
+      }
+
+      function canGetAgain(item) {
+        return !item.isTorrent && /^https?:\/\//i.test(item.sourceUrl || "");
+      }
+
+      function getAgain(item, btn) {
+        btn.disabled = true;
+        send({ type: "downloads_again", url: item.sourceUrl, name: item.filename });
+        showToast(`Downloading ${item.filename} again`);
+      }
+
+      function checkFiles() {
+        if (document.visibilityState === "visible" && state.items.some(isFinished)) {
+          send({ type: "downloads_check_files" });
+        }
       }
 
       function matchesFilter(item, filter) {
@@ -854,9 +888,11 @@
             const eta = fmtEta(it);
             const spd = fmtSpeed(it.speedBps);
 
+            const gone = isFinished(it) && state.gone.has(fileKey(it));
+
             const row = document.createElement("div");
-            row.className = "table-row";
-            if ((isComplete || it.status === "Seeding") && it.path) {
+            row.className = "table-row" + (gone ? " gone" : "");
+            if (isFinished(it) && it.path && !gone) {
               row.draggable = true;
               row.addEventListener("dragstart", (e) => {
                 // Edgey drags the file itself, so that other apps can take it.
@@ -902,6 +938,17 @@
               </div>
               <div class="pbar"><div class="pbar-fill ${sc}" style="width:${pct}%"></div></div>
             `;
+            if (gone) {
+              prog.innerHTML = `<span class="status-text" title="It was moved, renamed or deleted">No longer in folder</span>`;
+              if (canGetAgain(it)) {
+                const again = document.createElement("button");
+                again.type = "button";
+                again.className = "btn btn-ghost btn-again";
+                again.innerHTML = `${ICONS.again}Download again`;
+                again.addEventListener("click", () => getAgain(it, again));
+                prog.appendChild(again);
+              }
+            }
             row.appendChild(prog);
 
             // Size
@@ -944,12 +991,15 @@
                 if (it.isTorrent) send({ type: "torrent_resume", torrentId: it.torrentId });
                 else send({ type: "downloads_resume", dlId: it.id });
               }));
-            } else if (!it.isTorrent && isComplete && it.path) {
+            } else if (it.status === "Interrupted" && !isLive && canGetAgain(it)) {
+              const again = makeActionBtn(ICONS.again, "Download again", "", () => getAgain(it, again));
+              actions.appendChild(again);
+            } else if (!it.isTorrent && isComplete && it.path && !gone) {
               actions.appendChild(makeActionBtn(ICONS.open, "Open file", "", () => {
                 send({ type: "downloads_open_file", path: it.path });
               }));
             }
-            if (it.path) {
+            if (it.path && !gone) {
               actions.appendChild(makeActionBtn(ICONS.folder, "Show in folder", "", () => {
                 send({ type: "downloads_reveal", path: it.path });
               }));
@@ -1089,9 +1139,18 @@
             try { msg = JSON.parse(msg); } catch (_) { return; }
           }
           if (!msg || typeof msg !== "object") return;
+          if (msg.type === "downloads_gone") {
+            const gone = new Set(msg.gone);
+            const same = gone.size === state.gone.size && [...gone].every(k => state.gone.has(k));
+            state.gone = gone;
+            if (!same) renderRows();
+          }
           if (msg.type === "downloads_state") {
             applyMotionMode(msg.motionMode);
+            const finished = () => state.items.filter(isFinished).map(fileKey).join("\n");
+            const before = finished();
             state.items = Array.isArray(msg.items) ? msg.items : [];
+            if (finished() !== before) checkFiles();
             if (msg.torrentDir) {
               const after = { stop: "stops sharing when finished", ratio: "shares back as much as it downloads", always: "keeps sharing when finished" };
               dropSub.textContent = `Saves to ${msg.torrentDir} · ${after[msg.torrentSeeding] || after.stop}`;
@@ -1119,6 +1178,11 @@
           }
         });
       }
+
+      // Files can go at any time, for example in an Explorer window beside this one.
+      setInterval(checkFiles, 3000);
+      document.addEventListener("visibilitychange", checkFiles);
+      window.addEventListener("focus", checkFiles);
 
       render();
       send({ type: "downloads_ready" });
