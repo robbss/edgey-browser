@@ -27,6 +27,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # aws-lc-sys remembers its files by their short names, such as AWS-LC~2.0. After a restore from
+      # the cache the number can differ, and then it is rebuilt every time, with all that uses it.
+      - name: Turn off short file names
+        shell: pwsh
+        run: |
+          foreach ($drive in 'C:', 'D:') { fsutil 8dot3name set $drive 1 }
+          exit 0
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -34,7 +42,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --locked -v
+        run: cargo test --locked
 
   build:
     runs-on: windows-latest
@@ -48,6 +56,14 @@ jobs:
         with:
           fetch-tags: true
 
+      # aws-lc-sys remembers its files by their short names, such as AWS-LC~2.0. After a restore from
+      # the cache the number can differ, and then it is rebuilt every time, with all that uses it.
+      - name: Turn off short file names
+        shell: pwsh
+        run: |
+          foreach ($drive in 'C:', 'D:') { fsutil 8dot3name set $drive 1 }
+          exit 0
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,8 +71,6 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: build-and-release
 
       - name: Sync Cargo.toml version (manual dispatch)
         if: github.event_name == 'workflow_dispatch' && inputs.version != ''
