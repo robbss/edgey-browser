@@ -119,12 +119,21 @@ jobs:
           "is_release=$isRelease" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Hand the program to the release job
+      # The build makes the icon too, so it isn't in the repository.
+      - name: Collect the program and its icon
+        if: steps.check.outputs.is_release == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "handover\publish_output", "handover\assets" | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\edgey.exe" -Destination "handover\publish_output"
+          Copy-Item "assets\edgey.ico" -Destination "handover\assets"
+
+      - name: Hand them to the release job
         if: steps.check.outputs.is_release == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: edgey
-          path: target/x86_64-pc-windows-msvc/release/edgey.exe
+          path: handover
           if-no-files-found: error
           retention-days: 1
 
@@ -138,14 +147,10 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Get the program
+      - name: Get the program and its icon
         uses: actions/download-artifact@v4
         with:
           name: edgey
-          path: publish_output
 
       - name: Setup .NET 8 SDK
         uses: actions/setup-dotnet@v4
