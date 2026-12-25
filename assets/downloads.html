@@ -780,7 +780,7 @@
       function renderToolbarAndBw() {
         const downloading = state.items.filter(i => i.status === "Downloading" || i.status === "Initializing");
         const paused = state.items.filter(i => i.status === "Paused");
-        const done = state.items.filter(i => i.status === "Complete" || i.status === "Interrupted");
+        const done = state.items.filter(i => i.status === "Complete" || i.status === "Interrupted" || !i.isLive);
         const totalSpeed = downloading.reduce((s, i) => s + (Number(i.speedBps) || 0), 0);
 
         bwActive.textContent = `${downloading.length} active`;

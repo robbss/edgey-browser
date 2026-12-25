@@ -475,6 +475,9 @@ pub(super) fn run_download_action(
             hide_overlay_if_open(state_rc);
             handle_event(state_rc, AppEvent::OpenDownloads);
         }
+        DownloadAction::Clear => {
+            handle_event(state_rc, AppEvent::DownloadsClearCompleted);
+        }
         DownloadAction::Open { path, .. } => {
             hide_overlay_if_open(state_rc);
             handle_event(state_rc, AppEvent::DownloadOpenFile(path));

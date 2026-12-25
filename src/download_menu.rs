@@ -28,6 +28,8 @@ pub enum DownloadRef {
 pub enum DownloadAction {
     OpenFolder,
     ShowAll,
+    /// Take everything that has ended off the list.
+    Clear,
     Open { path: String, name: String },
     /// Keep a file whose safety could not be confirmed.
     Keep(u64),
@@ -68,6 +70,7 @@ pub struct DownloadRow {
     /// 0 to 1, or `None` when the size is not known.
     progress: Option<f32>,
     open: Option<DownloadAction>,
+    clearable: bool,
     /// Buttons at the right, left to right.
     buttons: Vec<DownloadAction>,
 }
@@ -107,6 +110,11 @@ pub fn is_failed(status: &str) -> bool {
 
 pub fn is_finished(status: &str) -> bool {
     matches!(status, "Complete" | "Seeding")
+}
+
+/// Whether "Clear" takes it off the list: it has ended, one way or another.
+pub fn can_clear(item: &DownloadItem) -> bool {
+    item.status == "Complete" || is_failed(&item.status) || !item.is_live
 }
 
 /// `running` holds the received and total bytes of each running download. `unconfirmed` is whether
@@ -283,6 +291,7 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
             if !item.path.is_empty() {
                 buttons.push(DownloadAction::Reveal(item.path.clone()));
             }
+            buttons.push(DownloadAction::Remove(target));
             let size = size_text(item.total_bytes.max(item.received_bytes));
             if item.status == "Seeding" {
                 format!("{size} · Seeding")
@@ -321,6 +330,7 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
                 path: item.path.clone(),
                 name: item.filename.clone(),
             }),
+        clearable: can_clear(item),
         buttons,
     }
 }
@@ -376,7 +386,7 @@ fn icon_button(
         DownloadAction::Resume(_) => ctx.draw_icon_play(cx, cy, color),
         DownloadAction::Retry { .. } => ctx.draw_icon_reload(cx, cy, color),
         DownloadAction::Remove(_) => ctx.draw_icon_close(cx, cy, 4.0, color),
-        DownloadAction::Open { .. } | DownloadAction::Keep(_) => {}
+        DownloadAction::Open { .. } | DownloadAction::Keep(_) | DownloadAction::Clear => {}
     }
     push_hit(rect, OverlayHitAction::Download(action), clip, hit_boxes);
 }
@@ -415,7 +425,16 @@ pub fn paint(
 ) {
     let line = rgba(255, 255, 255, 0.08);
     let everywhere = (0.0, h);
-    ctx.draw_text("Downloads", &formats.ui_13_semi, 14.0, 4.0, w - 80.0, HEADER_H - 2.0, rgb_f(241, 245, 249));
+    ctx.draw_text("Downloads", &formats.ui_13_semi, 14.0, 4.0, w - 130.0, HEADER_H - 2.0, rgb_f(241, 245, 249));
+    if rows.iter().any(|r| r.clearable) {
+        let clear = OverlayHitAction::Download(DownloadAction::Clear);
+        let rect = (w - 118.0, 9.0, w - 72.0, 33.0);
+        if hover == Some(&clear) {
+            ctx.fill_rounded(rect.0, rect.1, rect.2, rect.3, 5.0, rgba(255, 255, 255, 0.1));
+        }
+        ctx.draw_text_center("Clear", &formats.ui_12, rect.0, rect.1, rect.2, rect.3, rgb_f(182, 191, 205));
+        push_hit(rect, clear, everywhere, hit_boxes);
+    }
     icon_button(ctx, (w - 66.0, 8.0, w - 40.0, 34.0), DownloadAction::OpenFolder, hover, everywhere, hit_boxes);
     icon_button(ctx, (w - 36.0, 8.0, w - 10.0, 34.0), DownloadAction::ShowAll, hover, everywhere, hit_boxes);
 
@@ -671,7 +690,7 @@ mod tests {
         assert_eq!(paused.buttons, [DownloadAction::Resume(live), DownloadAction::Remove(live)]);
         let done = row(&item(1, "a.zip", "Complete", 0), 0);
         assert_eq!(done.open, Some(DownloadAction::Open { path: "C:\\d\\a.zip".into(), name: done.name.clone() }));
-        assert_eq!(done.buttons, [DownloadAction::Reveal("C:\\d\\a.zip".into())]);
+        assert_eq!(done.buttons, [DownloadAction::Reveal("C:\\d\\a.zip".into()), DownloadAction::Remove(live)]);
         let mut lost = item(1, "a.zip", "Interrupted", 0);
         lost.error = "Connection lost";
         let lost = row(&lost, 0);
@@ -688,6 +707,26 @@ mod tests {
         let r = row(&old, 0);
         assert_eq!(r.state, RowState::Failed);
         assert_eq!(r.buttons.last(), Some(&DownloadAction::Remove(DownloadRef::History(7))));
+    }
+
+    #[test]
+    fn clearing_leaves_what_is_still_going_on() {
+        for (status, clears) in [
+            ("Downloading", false),
+            ("Paused", false),
+            ("Seeding", false),
+            (UNCONFIRMED, false),
+            ("Complete", true),
+            ("Interrupted", true),
+        ] {
+            let mut it = item(1, "a.zip", status, 0);
+            it.is_live = true;
+            assert_eq!(can_clear(&it), clears, "{status}");
+        }
+        // Left over from an earlier session.
+        let mut old = item(0, "a.zip", "Downloading", 0);
+        old.is_live = false;
+        assert!(can_clear(&old));
     }
 
     #[test]

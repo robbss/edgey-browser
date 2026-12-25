@@ -1483,7 +1483,7 @@ pub struct AppState {
     /// makes WebView2 stop reporting on the rest of the download, so they stay until it ends.
     pub earlier_download_ops: Vec<(u64, ICoreWebView2DownloadOperation)>,
     pub torrents: Vec<crate::torrent::TorrentSnapshot>,
-    /// The toolbar has a downloads button from the first download on.
+    /// The toolbar has a downloads button from the first download until the list is empty.
     pub downloads_button_shown: bool,
     /// How the last download ended, while the toolbar button still shows it. True is success.
     pub download_outcome: Option<(bool, Instant)>,
@@ -2872,7 +2872,53 @@ fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
     items
 }
 
+/// Takes downloads off the lists of all windows that share the history with this one. What another
+/// window is still busy with stays there.
+fn drop_downloads(state_rc: &Rc<RefCell<AppState>>, gone: impl Fn(&DownloadItem) -> bool) {
+    let is_private = state_rc.borrow().is_private;
+    for rc in all_window_states() {
+        {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                continue;
+            };
+            let other = !Rc::ptr_eq(&rc, state_rc);
+            if other && (is_private || st.is_private) {
+                continue;
+            }
+            let st = &mut *st;
+            st.downloads
+                .retain(|d| !gone(d) || (other && !crate::download_menu::can_clear(d)));
+            st.download_ops.retain(|id, _| st.downloads.iter().any(|d| d.id == *id));
+        }
+        push_chrome_state(&rc);
+        push_downloads_state(&rc);
+    }
+}
+
+/// Without any downloads left, the toolbar button and its list go away.
+fn hide_empty_downloads(state_rc: &Rc<RefCell<AppState>>) {
+    let is_open = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let empty = st.downloads_button_shown
+            && st.downloads.is_empty()
+            && st.torrents.is_empty()
+            && (st.is_private || st.storage.list_download_history(1).is_empty());
+        if !empty {
+            return;
+        }
+        st.downloads_button_shown = false;
+        st.overlay_mode == OverlayMode::DownloadsMenu
+    };
+    if is_open {
+        hide_overlay_if_open(state_rc);
+    }
+    push_chrome_state(state_rc);
+}
+
 fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
+    hide_empty_downloads(state_rc);
     refresh_downloads_menu_if_open(state_rc);
     let (targets, payload) = {
         let st = state_rc.borrow();

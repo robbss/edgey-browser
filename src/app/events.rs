@@ -3641,13 +3641,24 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::DownloadsClearCompleted => {
             let done_tids: Vec<usize> = {
                 let mut st = state_rc.borrow_mut();
-                st.downloads
-                    .retain(|d| d.status != "Complete" && d.status != "Interrupted");
-                {
-                    let st = &mut *st;
-                    st.download_ops.retain(|id, _| st.downloads.iter().any(|d| d.id == *id));
-                }
                 if !st.is_private {
+                    // What another window is still downloading looks left over from here.
+                    let running: Vec<i64> = all_window_states()
+                        .iter()
+                        .filter_map(|rc| rc.try_borrow().ok())
+                        .flat_map(|w| {
+                            let live = w.downloads.iter().filter(|d| !crate::download_menu::can_clear(d));
+                            live.filter_map(|d| d.history_id).collect::<Vec<_>>()
+                        })
+                        .collect();
+                    for id in list_downloads(&st)
+                        .iter()
+                        .filter(|d| !d.is_live)
+                        .filter_map(|d| d.history_id)
+                        .filter(|id| !running.contains(id))
+                    {
+                        st.storage.delete_download_history(id);
+                    }
                     st.storage.clear_completed_download_history();
                 }
                 let tids: Vec<usize> = st
@@ -3656,30 +3667,23 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     .filter(|t| t.status == "Complete" || t.status == "Error")
                     .map(|t| t.torrent_id)
                     .collect();
-                for tid in &tids {
-                    st.recorded_torrent_history.remove(tid);
-                }
                 st.torrents.retain(|t| !tids.contains(&t.torrent_id));
                 tids
             };
             for tid in done_tids {
                 crate::torrent::remove_torrent(tid, false);
             }
-            push_chrome_state(state_rc);
-            push_downloads_state(state_rc);
+            drop_downloads(state_rc, crate::download_menu::can_clear);
         }
 
         AppEvent::DownloadsRemoveHistory(history_id) => {
             {
-                let mut st = state_rc.borrow_mut();
+                let st = state_rc.borrow();
                 if !st.is_private {
                     st.storage.delete_download_history(history_id);
                 }
-                let st = &mut *st;
-                st.downloads.retain(|d| d.history_id != Some(history_id));
-                st.download_ops.retain(|id, _| st.downloads.iter().any(|d| d.id == *id));
             }
-            push_downloads_state(state_rc);
+            drop_downloads(state_rc, |d| d.history_id == Some(history_id));
         }
 
         AppEvent::DownloadsCopyLink(url) => {
@@ -3904,7 +3908,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             state_rc.borrow_mut().earlier_download_ops.retain(|(i, _)| *i != id);
             {
-                let mut st = state_rc.borrow_mut();
+                let st = state_rc.borrow();
                 let hid = st
                     .downloads
                     .iter()
@@ -3915,10 +3919,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         st.storage.delete_download_history(h);
                     }
                 }
-                st.downloads.retain(|d| d.id != id);
             }
-            push_chrome_state(state_rc);
-            push_downloads_state(state_rc);
+            drop_downloads(state_rc, |d| d.id == id);
         }
 
         AppEvent::DownloadKeep(id) => {
@@ -4033,7 +4035,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         AppEvent::TorrentPause(id) => crate::torrent::pause_torrent(id),
         AppEvent::TorrentResume(id) => crate::torrent::resume_torrent(id),
         AppEvent::TorrentRemove { id, delete_files } => {
-            state_rc.borrow_mut().recorded_torrent_history.remove(&id);
+            {
+                // It stays known until it is really gone, or it would be recorded once more.
+                let st = state_rc.borrow();
+                if let Some(hid) = st.recorded_torrent_history.get(&id) {
+                    st.storage.delete_download_history(*hid);
+                }
+            }
             crate::torrent::remove_torrent(id, delete_files);
         }
 
@@ -4085,6 +4093,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     }
                 }
                 st.torrents = list;
+                {
+                    let st = &mut *st;
+                    st.recorded_torrent_history
+                        .retain(|id, _| st.torrents.iter().any(|t| t.torrent_id == *id));
+                }
                 if added {
                     st.torrent_requested = false;
                 }
