@@ -433,7 +433,9 @@ pub fn paint_window_d2d(
             .map(|(_, received, total)| (received, total))
             .collect();
         // Stays until the list is empty.
-        st.downloads_button_shown |= !st.downloads.is_empty() || !st.torrents.is_empty();
+        st.downloads_button_shown |= !st.downloads.is_empty()
+            || !st.torrents.is_empty()
+            || (!st.is_private && !st.shares.is_empty());
         let downloads_button = st.downloads_button_shown.then(|| {
             let unconfirmed = st.downloads.iter().any(|d| d.status == crate::download_menu::UNCONFIRMED);
             crate::download_menu::button_state(&running, unconfirmed, st.download_outcome.map(|o| o.0))

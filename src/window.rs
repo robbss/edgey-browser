@@ -794,6 +794,8 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         toast_hwnd,
         toast_shown: false,
         torrents: Vec::new(),
+        shares: Vec::new(),
+        share_offer: None,
         recorded_torrent_history: std::collections::HashMap::new(),
         initial_url: launch.initial_url,
         open_initial_url_after_restore: launch.has_explicit_url,
@@ -945,6 +947,7 @@ pub fn run(launch: WindowLaunchConfig) -> windows_core::Result<()> {
 
     if !start_private {
         crate::torrent::resume_saved();
+        crate::share::resume_saved();
     }
 
     // Start WebView2 environment creation early so Chromium boots in parallel
@@ -3531,6 +3534,7 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             let remaining = unregister_window_state(hwnd, ov_hwnd);
             if remaining == 0 {
                 close_spare_webview();
+                crate::share::close_host();
                 sync_pdf_mouse_hook(false);
                 unsafe {
                     PostQuitMessage(0);

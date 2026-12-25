@@ -485,6 +485,9 @@ pub(super) fn run_download_action(
         DownloadAction::Keep(id) => {
             handle_event(state_rc, AppEvent::DownloadKeep(id));
         }
+        DownloadAction::StopSharing(id) => {
+            handle_event(state_rc, AppEvent::ShareStop(id));
+        }
         DownloadAction::Reveal(path) => {
             handle_event(state_rc, AppEvent::SidebarRevealDownload(path));
         }

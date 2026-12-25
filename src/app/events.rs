@@ -3848,6 +3848,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         finished_at: 0,
                         last_speed_bytes: 0,
                         last_speed_at: Some(Instant::now()),
+                        share: None,
                     },
                 );
                 if !st.is_private {
@@ -4170,6 +4171,68 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if added {
                 open_downloads_menu_briefly(state_rc);
             }
+        }
+
+        AppEvent::ShareOffer { tab_id, path } => {
+            let (hwnd, is_private) = {
+                let st = state_rc.borrow();
+                (st.hwnd, st.is_private)
+            };
+            if is_private {
+                return;
+            }
+            let Some(path) = path.or_else(|| crate::downloads::pick_file(hwnd, "Share a file")) else {
+                return;
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                push_toast(state_rc, "The file is no longer there");
+                return;
+            };
+            if meta.is_dir() {
+                push_toast(state_rc, "A folder can't be shared. Make a ZIP file of it first");
+                return;
+            }
+            let question = serde_json::json!({
+                "type": "downloads_share_ask",
+                "name": path.file_name().unwrap_or_default().to_string_lossy(),
+                "size": meta.len(),
+            });
+            let page = {
+                let mut st = state_rc.borrow_mut();
+                st.share_offer = Some(path);
+                let tab = st.tabs.iter().find(|t| t.id == tab_id && t.url == DOWNLOADS_URL);
+                tab.and_then(|t| t.webview.clone())
+            };
+            if let Some(wv) = page {
+                post_json_to_webview(&wv, &question.to_string());
+            }
+        }
+
+        AppEvent::ShareListed { tab_id, path } => {
+            if is_known_download_path(&state_rc.borrow(), &path) {
+                let path = Some(std::path::PathBuf::from(path));
+                handle_event(state_rc, AppEvent::ShareOffer { tab_id, path });
+            }
+        }
+
+        AppEvent::ShareConfirmed => {
+            let offer = state_rc.borrow_mut().share_offer.take();
+            match offer.map(crate::share::start) {
+                Some(Ok(link)) => {
+                    copy_to_clipboard(&link);
+                    push_toast(state_rc, "Link copied");
+                }
+                Some(Err(e)) => push_toast(state_rc, &e),
+                None => {}
+            }
+        }
+
+        AppEvent::ShareStop(id) => crate::share::stop(&id),
+
+        AppEvent::SharesSnapshot(list) => {
+            state_rc.borrow_mut().shares = list;
+            push_chrome_state(state_rc);
+            push_downloads_state(state_rc);
         }
 
         // --- #5 Tab Groups & Drag-Out ---

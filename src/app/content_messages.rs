@@ -448,6 +448,18 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
                 enqueue_event(AppEvent::DownloadDrag { path, name });
             }
         }
+        "downloads_share_pick" => enqueue_event(AppEvent::ShareOffer { tab_id, path: None }),
+        "downloads_share" => {
+            if let Some(path) = msg.path {
+                enqueue_event(AppEvent::ShareListed { tab_id, path });
+            }
+        }
+        "downloads_share_yes" => enqueue_event(AppEvent::ShareConfirmed),
+        "downloads_share_stop" => {
+            if let Some(id) = msg.share_id {
+                enqueue_event(AppEvent::ShareStop(id));
+            }
+        }
         "downloads_check_files" => enqueue_event(AppEvent::DownloadsCheckFiles),
         "downloads_again" => {
             if let (Some(url), Some(name)) = (msg.url, msg.name) {

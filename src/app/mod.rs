@@ -189,6 +189,19 @@ pub struct DownloadItem {
     pub last_speed_bytes: u64,
     #[serde(skip)]
     pub last_speed_at: Option<Instant>,
+    /// Set while the file is shared.
+    pub share: Option<ShareInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareInfo {
+    pub id: String,
+    pub link: String,
+    /// How many are downloading it now.
+    pub peers: usize,
+    pub uploaded_bytes: u64,
+    pub downloads: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -661,6 +674,20 @@ pub enum AppEvent {
         delete_files: bool,
     },
     TorrentsSnapshot(Vec<crate::torrent::TorrentSnapshot>),
+    /// Ask on the downloads page whether to share this. Without a path, let the user pick a file.
+    ShareOffer {
+        tab_id: u64,
+        path: Option<PathBuf>,
+    },
+    /// The same, for something that the downloads page lists.
+    ShareListed {
+        tab_id: u64,
+        path: String,
+    },
+    /// The user said yes to the last offer.
+    ShareConfirmed,
+    ShareStop(String),
+    SharesSnapshot(Vec<crate::share::ShareSnapshot>),
     // #5 Tab Groups & Drag-Out
     CreateTabGroup {
         tab_id: u64,
@@ -1385,6 +1412,8 @@ struct RawContentMessage {
     #[serde(rename = "historyId")]
     history_id: Option<i64>,
     path: Option<String>,
+    #[serde(rename = "shareId")]
+    share_id: Option<String>,
     #[serde(rename = "dataBase64")]
     data_base64: Option<String>,
     #[serde(rename = "deleteFiles")]
@@ -1496,6 +1525,10 @@ pub struct AppState {
     /// makes WebView2 stop reporting on the rest of the download, so they stay until it ends.
     pub earlier_download_ops: Vec<(u64, ICoreWebView2DownloadOperation)>,
     pub torrents: Vec<crate::torrent::TorrentSnapshot>,
+    /// Files that are shared with a link.
+    pub shares: Vec<crate::share::ShareSnapshot>,
+    /// What the downloads page is asking to share.
+    pub share_offer: Option<PathBuf>,
     /// The toolbar has a downloads button from the first download until the list is empty.
     pub downloads_button_shown: bool,
     /// How the last download ended, while the toolbar button still shows it. True is success.
@@ -1597,6 +1630,7 @@ pub enum BgEvent {
         fetched_at: i64,
     },
     TorrentsSnapshot(Vec<crate::torrent::TorrentSnapshot>),
+    SharesSnapshot(Vec<crate::share::ShareSnapshot>),
     AgentConnectionChanged(i32),
     AgentRpc(crate::agent::AgentRpcRequest),
     ExtensionPackageReady {
@@ -1699,9 +1733,11 @@ pub fn set_shared_env(env: ICoreWebView2Environment) {
     SHARED_ENV.with(|s| {
         *s.borrow_mut() = Some(env);
     });
+    crate::share::update_host();
 }
 
 pub fn clear_shared_env() {
+    crate::share::close_host();
     SHARED_ENV.with(|s| {
         *s.borrow_mut() = None;
     });
@@ -2056,6 +2092,7 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                     | BgEvent::UpdateStatusChanged { .. }
                     | BgEvent::FxRatesUpdated { .. }
                     | BgEvent::TorrentsSnapshot(_)
+                    | BgEvent::SharesSnapshot(_)
                     | BgEvent::DownloadFilesChecked { .. }
             );
             let ev = match bg {
@@ -2087,6 +2124,7 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                 BgEvent::SyncFinished(result) => AppEvent::SyncFinished(result),
                 BgEvent::TorrentNotice(message) => AppEvent::TorrentNotice(message),
                 BgEvent::TorrentsSnapshot(list) => AppEvent::TorrentsSnapshot(list),
+                BgEvent::SharesSnapshot(list) => AppEvent::SharesSnapshot(list),
                 BgEvent::DownloadFilesChecked { hwnd, gone } => {
                     AppEvent::DownloadFilesChecked { hwnd, gone }
                 }
@@ -2732,7 +2770,7 @@ fn open_or_focus_internal_tab(state_rc: &Rc<RefCell<AppState>>, url: &str) {
     }
 }
 
-fn unix_timestamp_now() -> i64 {
+pub(crate) fn unix_timestamp_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -2748,6 +2786,7 @@ struct DownloadsStatePayload {
     motion_mode: &'static str,
     torrent_dir: PathBuf,
     torrent_seeding: crate::config::TorrentSeeding,
+    can_share: bool,
 }
 
 /// True when `path` belongs to a download or torrent that the Downloads page can list.
@@ -2755,6 +2794,7 @@ fn is_known_download_path(st: &AppState, path: &str) -> bool {
     !path.is_empty()
         && (st.downloads.iter().any(|d| d.path == path)
             || st.torrents.iter().any(|t| t.output_dir == path)
+            || st.shares.iter().any(|s| s.path == path)
             || st
                 .storage
                 .list_download_history(200)
@@ -2842,6 +2882,7 @@ fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
+            share: None,
         });
     }
 
@@ -2887,10 +2928,55 @@ fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
                 finished_at: rec.completed_at,
                 last_speed_bytes: 0,
                 last_speed_at: None,
+                share: None,
             });
         }
+        add_shares(&mut items, &st.shares);
     }
     items
+}
+
+/// Marks the downloads that are shared, and lists other shared files by themselves.
+fn add_shares(items: &mut Vec<DownloadItem>, shares: &[crate::share::ShareSnapshot]) {
+    for s in shares {
+        let share = Some(ShareInfo {
+            id: s.id.clone(),
+            link: s.link.clone(),
+            peers: s.peers,
+            uploaded_bytes: s.uploaded_bytes,
+            downloads: s.downloads,
+        });
+        let listed = items.iter_mut().find(|i| {
+            !i.is_torrent && i.status == "Complete" && i.share.is_none() && i.path.eq_ignore_ascii_case(&s.path)
+        });
+        if let Some(item) = listed {
+            item.share = share;
+            continue;
+        }
+        items.push(DownloadItem {
+            id: 0,
+            history_id: None,
+            filename: s.name.clone(),
+            path: s.path.clone(),
+            source_url: String::new(),
+            received_bytes: s.total_bytes,
+            total_bytes: s.total_bytes,
+            speed_bps: 0,
+            status: crate::download_menu::SHARING.to_string(),
+            error: "",
+            is_torrent: false,
+            torrent_id: None,
+            peers: s.peers,
+            can_pause: false,
+            can_resume: false,
+            is_live: false,
+            started_at: s.started_at,
+            finished_at: 0,
+            last_speed_bytes: 0,
+            last_speed_at: None,
+            share,
+        });
+    }
 }
 
 /// Takes downloads off the lists of all windows that share the history with this one. What another
@@ -2925,7 +3011,7 @@ fn hide_empty_downloads(state_rc: &Rc<RefCell<AppState>>) {
         let empty = st.downloads_button_shown
             && st.downloads.is_empty()
             && st.torrents.is_empty()
-            && (st.is_private || st.storage.list_download_history(1).is_empty());
+            && (st.is_private || (st.shares.is_empty() && st.storage.list_download_history(1).is_empty()));
         if !empty {
             return;
         }
@@ -2959,6 +3045,7 @@ fn push_downloads_state(state_rc: &Rc<RefCell<AppState>>) {
             motion_mode: st.config.motion_mode.as_str(),
             torrent_dir: crate::downloads::options().torrent_dir,
             torrent_seeding: st.config.torrent_seeding,
+            can_share: !st.is_private,
         })
         .unwrap_or_default();
         (targets, json)

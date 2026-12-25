@@ -8,7 +8,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
     FOLDERID_Downloads, FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem,
-    SHCreateItemFromParsingName, SHGetKnownFolderPath, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    SHCreateItemFromParsingName, SHGetKnownFolderPath, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
     FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 use windows_core::HSTRING;
@@ -125,6 +125,17 @@ pub fn pick_folder(owner: HWND, title: &str, start: Option<&Path>) -> Option<Pat
             .ok()?;
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
         show_dialog(&dialog, owner, start)
+    }
+}
+
+pub fn pick_file(owner: HWND, title: &str) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        dialog.SetTitle(&HSTRING::from(title)).ok()?;
+        show_dialog(&dialog, owner, None)
     }
 }
 

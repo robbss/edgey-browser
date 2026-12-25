@@ -26,7 +26,7 @@ Download `Edgey-win-Setup.exe` from [Releases](https://github.com/robbss/edgey-b
 - Right-click mouse gestures configured via `gestures.toml`.
 - `Ctrl+K` command palette for searching tabs, bookmarks, history (including full-text page search via SQLite FTS5), workspaces, and browser actions, with an inline calculator and unit/currency/timezone converter.
 - Built-in ad blocker (`adblock-rust` with EasyList, EasyPrivacy, and uBlock Origin lists), element zapper, popunder blocking, tracking parameter stripping, HTTPS-Only mode, and DNS-over-HTTPS presets.
-- Download manager and BitTorrent/magnet client (`Ctrl+J`), with progress on the toolbar button and a list that drops down from it. Unfinished torrents continue after a restart.
+- Download manager and BitTorrent/magnet client (`Ctrl+J`), with progress on the toolbar button and a list that drops down from it. Unfinished torrents continue after a restart. Any file can be shared with a link that opens in any browser. The file goes straight from one computer to the other (WebRTC), so both have to be online; strict company or mobile networks may block that.
 - Permissions per site (camera, microphone, location, notifications and more) behind the lock in the address bar, with an overview in Settings.
 - Read later (`Ctrl+Alt+L`): saves an article with its images for offline reading, searchable from `Ctrl+K`.
 - Picture-in-picture for the video on a page (`Ctrl+Alt+P`), and page or text translation through Google Translate (`Ctrl+Alt+T`). Google gets the address or the selected text, only when you ask.

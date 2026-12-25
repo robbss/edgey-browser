@@ -34,6 +34,8 @@ pub enum DownloadAction {
     /// Keep a file whose safety could not be confirmed.
     Keep(u64),
     Reveal(String),
+    /// Stop sharing the file with this id. The file itself stays.
+    StopSharing(String),
     Pause(DownloadRef),
     Resume(DownloadRef),
     Remove(DownloadRef),
@@ -100,21 +102,28 @@ pub enum ButtonState {
 /// company policy turns SmartScreen on.
 pub const UNCONFIRMED: &str = "Unconfirmed";
 
+/// A torrent that nobody has answered for yet, so its files are not known.
+pub const SEARCHING: &str = "Searching";
+
 pub fn is_running(status: &str) -> bool {
-    matches!(status, "Downloading" | "Initializing")
+    matches!(status, "Downloading" | "Initializing" | SEARCHING)
 }
 
 pub fn is_failed(status: &str) -> bool {
     matches!(status, "Interrupted" | "Error")
 }
 
+/// A file that is shared, but not one of the downloads.
+pub const SHARING: &str = "Sharing";
+
 pub fn is_finished(status: &str) -> bool {
-    matches!(status, "Complete" | "Seeding")
+    matches!(status, "Complete" | "Seeding" | SHARING)
 }
 
 /// Whether "Clear" takes it off the list: it has ended, one way or another.
 pub fn can_clear(item: &DownloadItem) -> bool {
-    item.status == "Complete" || is_failed(&item.status) || !item.is_live
+    item.status != SHARING
+        && (item.status == "Complete" || is_failed(&item.status) || !item.is_live)
 }
 
 /// `running` holds the received and total bytes of each running download. `unconfirmed` is whether
@@ -262,7 +271,9 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
                 buttons.push(DownloadAction::Resume(target));
             }
             buttons.push(DownloadAction::Remove(target));
-            if item.status == "Initializing" {
+            if item.status == SEARCHING {
+                "Looking for someone who has it…".to_string()
+            } else if item.status == "Initializing" {
                 "Getting ready…".to_string()
             } else {
                 let amount = amount_text(item.received_bytes, item.total_bytes);
@@ -291,9 +302,17 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
             if !item.path.is_empty() {
                 buttons.push(DownloadAction::Reveal(item.path.clone()));
             }
-            buttons.push(DownloadAction::Remove(target));
+            buttons.push(match &item.share {
+                Some(share) => DownloadAction::StopSharing(share.id.clone()),
+                None => DownloadAction::Remove(target),
+            });
             let size = size_text(item.total_bytes.max(item.received_bytes));
-            if item.status == "Seeding" {
+            if let Some(share) = &item.share {
+                match share.peers {
+                    0 => format!("{size} · Sharing"),
+                    n => format!("{size} · Sending to {n}"),
+                }
+            } else if item.status == "Seeding" {
                 format!("{size} · Seeding")
             } else {
                 format!("{size} · {}", ago_text(item.when(), now))
@@ -385,7 +404,7 @@ fn icon_button(
         DownloadAction::Pause(_) => ctx.draw_icon_pause(cx, cy, color),
         DownloadAction::Resume(_) => ctx.draw_icon_play(cx, cy, color),
         DownloadAction::Retry { .. } => ctx.draw_icon_reload(cx, cy, color),
-        DownloadAction::Remove(_) => ctx.draw_icon_close(cx, cy, 4.0, color),
+        DownloadAction::Remove(_) | DownloadAction::StopSharing(_) => ctx.draw_icon_close(cx, cy, 4.0, color),
         DownloadAction::Open { .. } | DownloadAction::Keep(_) | DownloadAction::Clear => {}
     }
     push_hit(rect, OverlayHitAction::Download(action), clip, hit_boxes);
@@ -600,6 +619,7 @@ mod tests {
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
+            share: None,
         }
     }
 
@@ -616,6 +636,24 @@ mod tests {
         let mut old = item(0, "setup.exe", UNCONFIRMED, 0);
         old.is_live = false;
         assert_eq!(row(&old, 0).state, RowState::Failed);
+    }
+
+    #[test]
+    fn a_shared_file_can_be_stopped_but_not_cleared() {
+        let share = |peers| {
+            Some(crate::app::ShareInfo { id: "abc".into(), link: "x".into(), peers, uploaded_bytes: 0, downloads: 0 })
+        };
+        let mut only = item(0, "a.zip", SHARING, 0);
+        only.share = share(2);
+        let r = row(&only, 0);
+        assert_eq!((r.state, r.clearable), (RowState::Done, false));
+        assert_eq!(r.detail, "100 MB · Sending to 2");
+        assert_eq!(r.buttons.last(), Some(&DownloadAction::StopSharing("abc".into())));
+        // A shared download can go off the list; the file then stays on it as shared.
+        let mut download = item(0, "a.zip", "Complete", 0);
+        download.share = share(0);
+        assert!(can_clear(&download));
+        assert_eq!(row(&download, 0).detail, "100 MB · Sharing");
     }
 
     #[test]

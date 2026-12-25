@@ -20,6 +20,7 @@ mod overlay;
 mod overlay_ui;
 mod permissions;
 mod read_later;
+mod share;
 mod speed_dial_ui;
 mod storage;
 mod sync;

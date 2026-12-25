@@ -284,7 +284,7 @@
     /* Table */
     .table-row {
       display: grid;
-      grid-template-columns: minmax(220px, 1.9fr) 150px 118px 88px 84px 120px;
+      grid-template-columns: minmax(220px, 1.9fr) 150px 118px 88px 84px 146px;
       gap: 12px;
       align-items: center;
       padding: 10px 16px;
@@ -419,6 +419,31 @@
     .table-row.gone .type-badge { filter: grayscale(1); }
     .table-row.gone .status-text { color: #cbd5e1; }
     .btn-again { height: 24px; padding: 0 8px; font-size: 11px; align-self: flex-start; }
+    .share-sub { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* Share question */
+    .ask-back {
+      position: absolute;
+      inset: 0;
+      z-index: 45;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(6, 8, 12, 0.66);
+    }
+    .ask-back.show { display: flex; }
+    [hidden] { display: none !important; }
+    .ask {
+      width: min(420px, calc(100% - 32px));
+      padding: 20px;
+      border-radius: 8px;
+      background: #161922;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+    }
+    .ask h2 { font-size: 15px; font-weight: 600; color: #f8fafc; overflow-wrap: anywhere; }
+    .ask p { margin-top: 10px; line-height: 1.5; color: #b6bfcc; }
+    .ask-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 
     .actions-cell {
       display: flex;
@@ -493,7 +518,7 @@
     @media (max-width: 920px) {
       .rail { width: 176px; }
       .table-row {
-        grid-template-columns: minmax(160px, 1.6fr) 120px 88px 82px 104px;
+        grid-template-columns: minmax(150px, 1.6fr) 120px 88px 72px 142px;
       }
       .col-eta { display: none; }
     }
@@ -540,6 +565,7 @@
           </button>
         </form>
 
+        <button type="button" class="btn btn-ghost" id="shareBtn" title="Share a file with a link" hidden>Share a file…</button>
         <button type="button" class="btn btn-ghost" id="pauseAllBtn" disabled>Pause All</button>
         <button type="button" class="btn btn-ghost" id="clearDoneBtn" disabled>Clear Done</button>
       </div>
@@ -560,8 +586,20 @@
       <div class="drop-icon">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
       </div>
-      <div class="drop-title">Drop .torrent file or magnet link to add</div>
+      <div class="drop-title" id="dropTitle">Drop .torrent file or magnet link to add</div>
       <div class="drop-sub" id="dropSub"></div>
+    </div>
+
+    <div class="ask-back" id="shareAsk">
+      <div class="ask" role="dialog" aria-modal="true" aria-labelledby="shareAskTitle">
+        <h2 id="shareAskTitle"></h2>
+        <p>You get a link that opens in any browser. The file goes straight from this PC to theirs, so Edgey has to stay open until they have it.</p>
+        <p>Anyone with the link can download the file until you stop sharing it.</p>
+        <div class="ask-btns">
+          <button type="button" class="btn btn-ghost" id="shareNo">Cancel</button>
+          <button type="button" class="btn btn-primary" id="shareYes">Share</button>
+        </div>
+      </div>
     </div>
 
     <div class="toast" id="toast"></div>
@@ -594,6 +632,9 @@
         folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
         copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
         again: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7"/></svg>`,
+        share: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/></svg>`,
+        stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>`,
+        link: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>`,
         keep: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
         trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
       };
@@ -604,6 +645,7 @@
         items: [],
         // Finished downloads whose file is no longer in its folder, by fileKey
         gone: new Set(),
+        canShare: false,
         speedSamples: Array(20).fill(0)
       };
 
@@ -622,6 +664,12 @@
       const torrentFileInput = document.getElementById("torrentFileInput");
       const dropOverlay = document.getElementById("dropOverlay");
       const dropSub = document.getElementById("dropSub");
+      const dropTitle = document.getElementById("dropTitle");
+      const shareBtn = document.getElementById("shareBtn");
+      const shareAsk = document.getElementById("shareAsk");
+      const shareAskTitle = document.getElementById("shareAskTitle");
+      const shareYes = document.getElementById("shareYes");
+      const shareNo = document.getElementById("shareNo");
       const toastEl = document.getElementById("toast");
       let toastTimer = null;
       // A download is being dragged out of this page. It is not something to add here.
@@ -662,11 +710,16 @@
       }
 
       function isActiveItem(item) {
-        return item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Unconfirmed" || item.status === "Seeding";
+        return item.status === "Searching" || item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Unconfirmed" || item.status === "Seeding";
+      }
+
+      // Shared, but not one of the downloads
+      function isOnlyShared(item) {
+        return item.status === "Sharing";
       }
 
       function isFinished(item) {
-        return item.status === "Complete" || item.status === "Seeding";
+        return item.status === "Complete" || item.status === "Seeding" || isOnlyShared(item);
       }
 
       function fileKey(item) {
@@ -691,7 +744,7 @@
 
       function matchesFilter(item, filter) {
         if (filter === "all") return true;
-        if (filter === "active") return isActiveItem(item);
+        if (filter === "active") return isActiveItem(item) || !!item.share;
         if (filter === "torrent") return !!item.isTorrent;
         return categoryOf(item) === filter;
       }
@@ -814,7 +867,7 @@
       function renderToolbarAndBw() {
         const downloading = state.items.filter(i => i.status === "Downloading" || i.status === "Initializing");
         const paused = state.items.filter(i => i.status === "Paused");
-        const done = state.items.filter(i => i.status === "Complete" || i.status === "Interrupted" || !i.isLive);
+        const done = state.items.filter(i => i.status === "Complete" || i.status === "Interrupted" || (!i.isLive && !isOnlyShared(i)));
         const totalSpeed = downloading.reduce((s, i) => s + (Number(i.speedBps) || 0), 0);
 
         bwActive.textContent = `${downloading.length} active`;
@@ -938,6 +991,9 @@
               </div>
               <div class="pbar"><div class="pbar-fill ${sc}" style="width:${pct}%"></div></div>
             `;
+            if (it.status === "Searching") {
+              prog.innerHTML = `<span class="status-text">Looking for it…</span><span class="share-sub" title="The other person has to be online, and one of you has to be reachable from the internet">Nobody has answered yet</span>`;
+            }
             if (gone) {
               prog.innerHTML = `<span class="status-text" title="It was moved, renamed or deleted">No longer in folder</span>`;
               if (canGetAgain(it)) {
@@ -949,12 +1005,19 @@
                 prog.appendChild(again);
               }
             }
+            if (it.share && !gone) {
+              const { peers, uploadedBytes, downloads } = it.share;
+              const now = peers > 0 ? `Sending to ${peers}` : "Sharing";
+              const sent = peers > 0 ? `${fmtBytes(uploadedBytes)} sent`
+                : downloads > 0 ? `Downloaded ${downloads === 1 ? "once" : `${downloads} times`}` : "Not downloaded yet";
+              prog.innerHTML = `<span class="status-text seeding">${now}</span><span class="share-sub">${sent}</span>`;
+            }
             row.appendChild(prog);
 
             // Size
             const size = document.createElement("div");
             size.className = "num-cell mono";
-            if (isComplete || it.totalBytes === 0) {
+            if (isFinished(it) || it.totalBytes === 0) {
               size.textContent = fmtBytes(it.totalBytes || it.receivedBytes);
             } else {
               size.textContent = `${fmtBytes(it.receivedBytes)} / ${fmtBytes(it.totalBytes)}`;
@@ -1004,7 +1067,25 @@
                 send({ type: "downloads_reveal", path: it.path });
               }));
             }
-            if (it.sourceUrl) {
+            if (it.share) {
+              actions.appendChild(makeActionBtn(ICONS.link, "Copy link", "", () => {
+                send({ type: "downloads_copy_link", url: it.share.link });
+                showToast("Link copied");
+              }));
+              actions.appendChild(makeActionBtn(ICONS.stop, "Stop sharing", "", () => {
+                send({ type: "downloads_share_stop", shareId: it.share.id });
+              }));
+              if (isOnlyShared(it)) {
+                row.appendChild(actions);
+                tableBody.appendChild(row);
+                return;
+              }
+            } else if (state.canShare && !it.isTorrent && isComplete && it.path && !gone) {
+              actions.appendChild(makeActionBtn(ICONS.share, "Share with a link", "", () => {
+                send({ type: "downloads_share", path: it.path });
+              }));
+            }
+            if (it.sourceUrl && !it.share) {
               actions.appendChild(makeActionBtn(ICONS.copy, "Copy link", "", () => {
                 send({ type: "downloads_copy_link", url: it.sourceUrl });
                 showToast("Link copied");
@@ -1078,6 +1159,19 @@
         showToast("Cleared completed downloads");
       });
 
+      function closeShareAsk() {
+        shareAsk.classList.remove("show");
+      }
+
+      shareBtn.addEventListener("click", () => send({ type: "downloads_share_pick" }));
+      shareNo.addEventListener("click", closeShareAsk);
+      shareAsk.addEventListener("click", (e) => { if (e.target === shareAsk) closeShareAsk(); });
+      shareYes.addEventListener("click", () => {
+        closeShareAsk();
+        send({ type: "downloads_share_yes" });
+      });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeShareAsk(); });
+
       dropBtn.addEventListener("click", () => torrentFileInput.click());
       torrentFileInput.addEventListener("change", () => {
         if (torrentFileInput.files && torrentFileInput.files[0]) {
@@ -1112,7 +1206,11 @@
             submitTorrentFile(f);
             return;
           }
-          showToast("Drop a .torrent file or magnet link");
+          if (state.canShare && window.chrome?.webview?.postMessageWithAdditionalObjects) {
+            window.chrome.webview.postMessageWithAdditionalObjects("__EDGEY_TOKEN__" + "share_drop", [f]);
+          } else {
+            showToast("Drop a .torrent file or magnet link");
+          }
           return;
         }
         const text = (dt.getData("text/uri-list") || dt.getData("text/plain") || "").trim();
@@ -1145,7 +1243,15 @@
             state.gone = gone;
             if (!same) renderRows();
           }
+          if (msg.type === "downloads_share_ask") {
+            shareAskTitle.textContent = `Share ${msg.name} (${fmtBytes(msg.size)})?`;
+            shareAsk.classList.add("show");
+            shareNo.focus();
+          }
           if (msg.type === "downloads_state") {
+            state.canShare = !!msg.canShare;
+            shareBtn.hidden = !state.canShare;
+            dropTitle.textContent = state.canShare ? "Drop a file to share, or a .torrent file or magnet link to add" : "Drop .torrent file or magnet link to add";
             applyMotionMode(msg.motionMode);
             const finished = () => state.items.filter(isFinished).map(fileKey).join("\n");
             const before = finished();

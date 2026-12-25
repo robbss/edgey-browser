@@ -9,6 +9,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs,
+    ICoreWebView2WebMessageReceivedEventArgs2,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
     ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
@@ -227,7 +229,7 @@ pub fn log_webview_error(msg: &str) {
     }
 }
 
-fn guard_com_callback<F: FnOnce() -> windows_core::Result<()>>(
+pub(crate) fn guard_com_callback<F: FnOnce() -> windows_core::Result<()>>(
     label: &'static str,
     f: F,
 ) -> windows_core::Result<()> {
@@ -676,6 +678,12 @@ fn attach_webview_handlers(
                 if msg.starts_with(PAGE_NAMES_PREFIX) {
                     if let Some(wv) = sender.filter(|_| !adblock_msg.is_tab_paused(tab_id)) {
                         answer_page_names(&wv, &adblock_msg, &msg, &source);
+                    }
+                    return Ok(());
+                }
+                if msg.strip_prefix(internal_page_token()) == Some(SHARE_DROP) {
+                    if let Some(path) = dropped_file(&args) {
+                        enqueue_event(AppEvent::ShareOffer { tab_id, path: Some(path) });
                     }
                     return Ok(());
                 }
@@ -3581,6 +3589,21 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// What the downloads page sends along with a file that was dropped on it, to share.
+const SHARE_DROP: &str = "share_drop";
+
+/// Where the file that came with a message is. Only WebView2 can tell; the page itself can't.
+fn dropped_file(args: &ICoreWebView2WebMessageReceivedEventArgs) -> Option<std::path::PathBuf> {
+    unsafe {
+        let args = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>().ok()?;
+        let file = args.AdditionalObjects().ok()?.GetValueAtIndex(0).ok()?;
+        let mut path = windows_core::PWSTR::null();
+        file.cast::<ICoreWebView2File>().ok()?.Path(&mut path).ok()?;
+        let path = take_pwstr(path);
+        (!path.is_empty()).then(|| path.into())
+    }
 }
 
 pub fn post_json_to_webview(webview: &ICoreWebView2, json: &str) {

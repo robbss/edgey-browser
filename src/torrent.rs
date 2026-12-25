@@ -34,10 +34,22 @@ enum TorrentSource {
     Bytes(Vec<u8>),
 }
 
+impl TorrentSource {
+    fn name(&self) -> String {
+        match self {
+            Self::MagnetOrUrl(url) => source_name(url),
+            Self::File(path) => source_name(&path.to_string_lossy()),
+            Self::Bytes(_) => "Torrent".to_string(),
+        }
+    }
+}
+
 enum TorrentCmd {
     /// Start the engine for the torrents saved by an earlier run.
     ResumeSaved,
     Add { source: TorrentSource, private: bool },
+    /// The torrent with this id was added, or can't be.
+    AddEnded { id: usize, error: Option<String> },
     Pause(usize),
     Resume(usize),
     Remove { id: usize, delete_files: bool },
@@ -164,8 +176,15 @@ struct Shared {
     saved: u64,
 }
 
-/// Short name for a magnet link or `.torrent` path, for the "add this torrent?" prompt.
-pub fn source_display_name(source: &str) -> String {
+/// A torrent whose files are not known yet, because nobody who has them answered so far.
+struct Searching {
+    id: usize,
+    name: String,
+    private: bool,
+    task: tokio::task::AbortHandle,
+}
+
+fn source_name(source: &str) -> String {
     let name = if is_magnet_url(source) {
         url::Url::parse(source.trim()).ok().and_then(|u| {
             u.query_pairs()
@@ -178,7 +197,12 @@ pub fn source_display_name(source: &str) -> String {
             .map(|n| n.to_string_lossy().into_owned())
     };
     let name = name.unwrap_or_else(|| "(unnamed)".to_string());
-    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    name.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Short name for a magnet link or `.torrent` path, for the "add this torrent?" prompt.
+pub fn source_display_name(source: &str) -> String {
+    let clean = source_name(source);
     if clean.chars().count() > 24 {
         format!("{}…", clean.chars().take(23).collect::<String>())
     } else {
@@ -226,6 +250,7 @@ struct Engine {
     /// Torrents from private windows, which are never written to the saved list.
     private_session: Option<Arc<Session>>,
     saved: Option<SavedTorrents>,
+    searching: Vec<Searching>,
     /// Finished torrents in `session`.
     shared: HashMap<usize, Shared>,
     /// Finished torrents that the user started again, so they keep sharing.
@@ -298,6 +323,7 @@ impl Engine {
             session,
             private_session: None,
             saved,
+            searching: Vec::new(),
             shared,
             manual_seed_ids,
             had_any: false,
@@ -331,8 +357,19 @@ impl Engine {
                     Some(self.session.clone())
                 };
                 match session {
-                    Some(session) => spawn_add(session, self.session_dir.clone(), source),
+                    Some(session) => {
+                        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                        let name = source.name();
+                        let task = spawn_add(session, self.session_dir.clone(), source, id);
+                        self.searching.push(Searching { id, name, private, task });
+                    }
                     None => notify("Torrent not added: the torrent engine didn't start".to_string()),
+                }
+            }
+            TorrentCmd::AddEnded { id, error } => {
+                self.searching.retain(|s| s.id != id);
+                if let Some(error) = error {
+                    notify(format!("Torrent not added: {error}"));
                 }
             }
             TorrentCmd::Pause(id) => {
@@ -350,6 +387,12 @@ impl Engine {
                 }
             }
             TorrentCmd::Remove { id, delete_files } => {
+                self.searching.retain(|s| {
+                    if s.id == id {
+                        s.task.abort();
+                    }
+                    s.id != id
+                });
                 self.manual_seed_ids.remove(&id);
                 self.shared.remove(&id);
                 if let Some((session, handle)) = self.find(id) {
@@ -478,6 +521,25 @@ impl Engine {
             });
         }
 
+        for s in &self.searching {
+            if snaps.iter().any(|t| t.torrent_id == s.id) {
+                continue;
+            }
+            snaps.push(TorrentSnapshot {
+                torrent_id: s.id,
+                name: s.name.clone(),
+                output_dir: String::new(),
+                received_bytes: 0,
+                total_bytes: 0,
+                speed_bps: 0,
+                peers: 0,
+                status: crate::download_menu::SEARCHING.to_string(),
+                can_pause: false,
+                can_resume: false,
+                private: s.private,
+            });
+        }
+
         for (session, handle) in to_auto_pause {
             let _ = session.pause(&handle).await;
         }
@@ -494,29 +556,41 @@ fn notify(message: String) {
 }
 
 /// Adds a torrent in its own task: resolving a magnet can take forever when no peer answers, and
-/// must not hold up the other torrent commands.
-fn spawn_add(session: Arc<Session>, session_dir: PathBuf, source: TorrentSource) {
-    tokio::spawn(async move {
-        let add = async {
-            let source = match source {
-                TorrentSource::MagnetOrUrl(url) => AddTorrent::from_url(url),
+/// must not hold up the other torrent commands. A magnet keeps looking until the user removes it,
+/// in rounds, because librqbit tries each peer only once.
+fn spawn_add(
+    session: Arc<Session>,
+    session_dir: PathBuf,
+    source: TorrentSource,
+    id: usize,
+) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(async move {
+        let add = async || {
+            let source = match &source {
+                TorrentSource::MagnetOrUrl(url) => AddTorrent::from_url(url.clone()),
                 TorrentSource::File(path) => {
-                    AddTorrent::from_bytes(tokio::fs::read(&path).await.map_err(|e| e.to_string())?)
+                    AddTorrent::from_bytes(tokio::fs::read(path).await.map_err(|e| e.to_string())?)
                 }
-                TorrentSource::Bytes(bytes) => AddTorrent::from_bytes(bytes),
+                TorrentSource::Bytes(bytes) => AddTorrent::from_bytes(bytes.clone()),
             };
             let opts = downloads::options();
-            add_to_folder(&session, &session_dir, source, &opts.torrent_dir, opts.torrent_peers)
+            add_to_folder(&session, &session_dir, source, &opts.torrent_dir, opts.torrent_peers, id)
                 .await
                 .map(|_| ())
         };
-        let result = tokio::time::timeout(ADD_TIMEOUT, add)
-            .await
-            .unwrap_or_else(|_| Err("no peers answered".to_string()));
-        if let Err(error) = result {
-            notify(format!("Torrent not added: {error}"));
+        let keeps_looking = matches!(&source, TorrentSource::MagnetOrUrl(url) if is_magnet_url(url));
+        let result = loop {
+            match tokio::time::timeout(ADD_TIMEOUT, add()).await {
+                Ok(result) => break result,
+                Err(_) if keeps_looking => {}
+                Err(_) => break Err("no answer".to_string()),
+            }
+        };
+        if let Some(tx) = TORRENT_TX.get() {
+            let _ = tx.send(TorrentCmd::AddEnded { id, error: result.err() });
         }
     });
+    task.abort_handle()
 }
 
 /// Adds a torrent that saves to `folder`. The session can't change its own folder, and gives a
@@ -527,6 +601,7 @@ async fn add_to_folder(
     source: AddTorrent<'_>,
     folder: &Path,
     peers: usize,
+    id: usize,
 ) -> Result<Option<Arc<ManagedTorrent>>, String> {
     let lookup = AddTorrentOptions {
         list_only: true,
@@ -547,7 +622,7 @@ async fn add_to_folder(
         only_files: listed.only_files,
         initial_peers: Some(listed.seen_peers),
         peer_limit: Some(peers),
-        preferred_id: Some(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
+        preferred_id: Some(id),
         ..Default::default()
     };
     session
@@ -688,7 +763,7 @@ mod tests {
 
         let session = offline_session(&session_dir).await;
         let add = async |path: PathBuf| {
-            let handle = add_to_folder(&session, &session_dir, torrent_of(&path).await, &chosen, 50)
+            let handle = add_to_folder(&session, &session_dir, torrent_of(&path).await, &chosen, 50, NEXT_ID.fetch_add(1, Ordering::Relaxed))
                 .await
                 .unwrap()
                 .unwrap();
