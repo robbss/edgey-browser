@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src wss:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta property="og:title" content="A file for you">
+<meta property="og:description" content="Open the link to download it straight from the sender's computer.">
+<title>A file for you</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f3f4f6; --card: #fff; --line: #dfe2e7; --text: #14171f; --soft: #5b6472; --accent: #0f7a55; --on: #fff; --warn: #8a5300; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0c0e13; --card: #161922; --line: #2a2f3b; --text: #f1f5f9; --soft: #98a2b3; --accent: #34d399; --on: #06281c; --warn: #fcd34d; } }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  body { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 20px; background: var(--bg); color: var(--text); font: 15px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+  main { width: min(440px, 100%); padding: 28px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  h1 { font-size: 19px; line-height: 1.35; font-weight: 600; overflow-wrap: anywhere; }
+  p { margin-top: 8px; color: var(--soft); }
+  #size { font-variant-numeric: tabular-nums; }
+  #help { color: var(--warn); }
+  button { width: 100%; margin-top: 20px; padding: 11px 16px; border: 0; border-radius: 7px; background: var(--accent); color: var(--on); font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { filter: brightness(1.08); }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  progress { display: block; width: 100%; height: 6px; margin-top: 20px; appearance: none; border: 0; border-radius: 3px; overflow: hidden; background: var(--line); }
+  progress::-webkit-progress-bar { background: var(--line); }
+  progress::-webkit-progress-value { background: var(--accent); }
+  progress::-moz-progress-bar { background: var(--accent); }
+  footer { max-width: 440px; font-size: 13px; color: var(--soft); text-align: center; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="name">Looking for the file…</h1>
+  <p id="size" hidden></p>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <button id="go" hidden>Download</button>
+  <p id="status" role="status"></p>
+  <p id="help" hidden></p>
+  <noscript><p>This page needs JavaScript to fetch the file.</p></noscript>
+</main>
+<footer>The file comes straight from the sender's computer. Only open files from people you trust.<br>Shared with <a href="https://github.com/robbss/edgey-browser">Edgey</a></footer>
+<script src="share.js"></script>
+<script src="get.js"></script>
+</body>
+</html>
