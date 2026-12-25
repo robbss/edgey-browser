@@ -438,6 +438,16 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
                 enqueue_event(AppEvent::DownloadOpenFile(path));
             }
         }
+        "downloads_keep" => {
+            if let Some(id) = msg.dl_id {
+                enqueue_event(AppEvent::DownloadKeep(id));
+            }
+        }
+        "downloads_drag" => {
+            if let (Some(path), Some(name)) = (msg.path, msg.name) {
+                enqueue_event(AppEvent::DownloadDrag { path, name });
+            }
+        }
         "downloads_reveal" => {
             if let Some(path) = msg.path {
                 enqueue_event(AppEvent::SidebarRevealDownload(path));

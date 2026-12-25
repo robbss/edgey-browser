@@ -621,6 +621,14 @@ pub enum AppEvent {
     DownloadResume(u64),
     DownloadCancel(u64),
     DownloadOpenFile(String),
+    /// Keep a file that WebView2 has all of, but holds back as possibly unsafe.
+    DownloadKeep(u64),
+    /// Drag a finished download to another app. `name` is the file or folder in `path` when that
+    /// is the folder of a torrent.
+    DownloadDrag {
+        path: String,
+        name: String,
+    },
     AddTorrentSource(String),
     /// A page offered a torrent: ask before joining the swarm and writing to Downloads.
     ConfirmTorrent(String),

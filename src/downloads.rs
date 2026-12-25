@@ -151,9 +151,124 @@ pub fn is_in_dir(path: &str, dir: &str) -> bool {
         .is_some_and(|parent| norm(parent) == norm(Path::new(dir)))
 }
 
+/// Whether the file at `path` is complete, with `size` bytes. WebView2 marks it as coming from the
+/// internet at the very end, and calls the download finished moments later.
+pub fn has_arrived(path: &Path, size: u64) -> bool {
+    let mark_age = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.len() == size)
+        .and_then(|m| m.modified().ok()?.elapsed().ok());
+    mark_age.is_some_and(|age| age.as_secs() >= 2) && zone_mark(path).exists()
+}
+
+/// Whether SmartScreen looked at the file. It leaves a mark of its own.
+pub fn checked_by_smartscreen(path: &Path) -> bool {
+    let mut mark = path.as_os_str().to_os_string();
+    mark.push(":SmartScreen");
+    Path::new(&mark).exists()
+}
+
+/// The mark that makes Windows check a program from the internet before it runs.
+fn zone_mark(path: &Path) -> PathBuf {
+    let mut mark = path.as_os_str().to_os_string();
+    mark.push(":Zone.Identifier");
+    mark.into()
+}
+
+/// Makes sure that cancelling the download at `path` leaves the file in place, for a while.
+/// WebView2 deletes what it cancels, which fails as long as someone else has the file open.
+pub fn protect_from_cancel(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_WRITE: u32 = 3;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(path)?;
+    // Only now, as marking a missing file would create it.
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(zone_mark(path)) {
+        let _ = f.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        drop(file);
+    });
+    Ok(())
+}
+
+/// What to drag for a download. The path of a torrent is the folder it was saved in, which can
+/// hold other things too, so there it is the entry called `name`.
+pub fn file_to_drag(path: &str, name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(path);
+    if path.is_file() || (path.is_dir() && path.file_name().is_some_and(|n| n == name)) {
+        return Some(path);
+    }
+    let mut parts = Path::new(name).components();
+    let plain = matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none();
+    let inside = path.join(name);
+    (plain && inside.exists()).then_some(inside)
+}
+
+/// Whether the button that drags is still down. The drag would otherwise wait for a release that
+/// has already been.
+pub fn drag_button_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    unsafe {
+        let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        let button = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(button.0 as i32) < 0
+    }
+}
+
+/// Lets the user drop a copy of `path` in another app. Returns once the mouse button is released.
+pub fn drag_file(hwnd: HWND, path: &Path) -> windows_core::Result<()> {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{OleInitialize, DROPEFFECT_COPY};
+    use windows::Win32::UI::Shell::{BHID_DataObject, SHDoDragDrop};
+    unsafe {
+        // Dragging needs this on top of what the thread has. Doing it again is harmless.
+        OleInitialize(None)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_file_survives_deleting_and_is_marked() {
+        let dir = std::env::temp_dir().join(format!("edgey-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("setup.exe");
+        std::fs::write(&file, b"x").unwrap();
+        protect_from_cancel(&file).unwrap();
+        assert!(std::fs::remove_file(&file).is_err());
+        assert!(file.exists());
+        let mark = std::fs::read_to_string(format!("{}:Zone.Identifier", file.display())).unwrap();
+        assert!(mark.contains("ZoneId=3"));
+        // Marked just now, so WebView2 could still be about to call it finished.
+        assert!(!has_arrived(&file, 1));
+        assert!(protect_from_cancel(&dir.join("missing.exe")).is_err());
+    }
+
+    #[test]
+    fn dragging_a_torrent_takes_only_its_own_files() {
+        let dir = std::env::temp_dir().join(format!("edgey-drag-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("photos")).unwrap();
+        std::fs::write(dir.join("a.pdf"), b"x").unwrap();
+        let d = dir.to_str().unwrap();
+        assert_eq!(file_to_drag(d, "photos"), Some(dir.join("photos")));
+        assert_eq!(file_to_drag(dir.join("a.pdf").to_str().unwrap(), "a.pdf"), Some(dir.join("a.pdf")));
+        assert_eq!(file_to_drag(d, "gone"), None);
+        assert_eq!(file_to_drag(d, ".."), None);
+        assert_eq!(file_to_drag(d, ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn missing_folders_fall_back() {

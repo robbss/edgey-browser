@@ -586,6 +586,7 @@
         open: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`,
         folder: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
         copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+        keep: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
         trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`
       };
 
@@ -613,6 +614,8 @@
       const dropSub = document.getElementById("dropSub");
       const toastEl = document.getElementById("toast");
       let toastTimer = null;
+      // A download is being dragged out of this page. It is not something to add here.
+      let draggingOut = false;
 
       function send(payload) {
         if (window.chrome && window.chrome.webview) {
@@ -649,7 +652,7 @@
       }
 
       function isActiveItem(item) {
-        return item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Seeding";
+        return item.status === "Downloading" || item.status === "Initializing" || item.status === "Paused" || item.status === "Unconfirmed" || item.status === "Seeding";
       }
 
       function matchesFilter(item, filter) {
@@ -730,7 +733,7 @@
       function statusClass(status) {
         const s = String(status || "").toLowerCase();
         if (s === "complete") return "complete";
-        if (s === "paused") return "paused";
+        if (s === "paused" || s === "unconfirmed") return "paused";
         if (s === "interrupted" || s === "error") return "interrupted";
         if (s === "seeding") return "seeding";
         return "";
@@ -846,12 +849,22 @@
             const sc = statusClass(it.status);
             const isComplete = it.status === "Complete";
             const isLive = !!it.isLive;
+            const asks = isLive && it.status === "Unconfirmed";
             const domain = extractDomain(it.sourceUrl, it.isTorrent);
             const eta = fmtEta(it);
             const spd = fmtSpeed(it.speedBps);
 
             const row = document.createElement("div");
             row.className = "table-row";
+            if ((isComplete || it.status === "Seeding") && it.path) {
+              row.draggable = true;
+              row.addEventListener("dragstart", (e) => {
+                // Edgey drags the file itself, so that other apps can take it.
+                e.preventDefault();
+                draggingOut = true;
+                send({ type: "downloads_drag", path: it.path, name: it.filename });
+              });
+            }
 
             // Name / Source
             const nameCell = document.createElement("div");
@@ -884,7 +897,7 @@
             prog.className = "prog-cell";
             prog.innerHTML = `
               <div class="prog-top">
-                <span class="status-text ${sc}">${esc(it.status)}</span>
+                <span class="status-text ${sc}"${asks ? ` title="SmartScreen couldn't confirm that this file is safe"` : ""}>${asks ? "Keep this file?" : esc(it.status)}</span>
                 <span class="pct-text mono">${pct}%</span>
               </div>
               <div class="pbar"><div class="pbar-fill ${sc}" style="width:${pct}%"></div></div>
@@ -916,7 +929,11 @@
             // Actions
             const actions = document.createElement("div");
             actions.className = "actions-cell";
-            if (isLive && it.canPause) {
+            if (asks) {
+              actions.appendChild(makeActionBtn(ICONS.keep, "Keep file", "", () => {
+                send({ type: "downloads_keep", dlId: it.id });
+              }));
+            } else if (isLive && it.canPause) {
               actions.appendChild(makeActionBtn(ICONS.pause, "Pause", "", () => {
                 if (it.isTorrent) send({ type: "torrent_pause", torrentId: it.torrentId });
                 else send({ type: "downloads_pause", dlId: it.id });
@@ -943,7 +960,7 @@
                 showToast("Link copied");
               }));
             }
-            actions.appendChild(makeActionBtn(ICONS.trash, isLive ? (it.isTorrent ? "Remove torrent" : "Cancel") : "Remove from list", "danger", () => {
+            actions.appendChild(makeActionBtn(ICONS.trash, asks ? "Delete file" : isLive ? (it.isTorrent ? "Remove torrent" : "Cancel") : "Remove from list", "danger", () => {
               if (it.isTorrent && isLive) {
                 send({ type: "torrent_remove", torrentId: it.torrentId, deleteFiles: false });
               } else if (isLive && it.id > 0) {
@@ -1022,11 +1039,13 @@
       // Full-page Drag & Drop
       let dragDepth = 0;
       window.addEventListener("dragenter", (e) => {
+        if (draggingOut) return;
         e.preventDefault();
         dragDepth++;
         dropOverlay.classList.add("show");
       });
-      window.addEventListener("dragover", (e) => e.preventDefault());
+      window.addEventListener("dragover", (e) => { if (!draggingOut) e.preventDefault(); });
+      window.addEventListener("pointermove", () => { draggingOut = false; });
       window.addEventListener("dragleave", () => {
         dragDepth = Math.max(0, dragDepth - 1);
         if (dragDepth === 0) dropOverlay.classList.remove("show");
@@ -1036,7 +1055,7 @@
         dragDepth = 0;
         dropOverlay.classList.remove("show");
         const dt = e.dataTransfer;
-        if (!dt) return;
+        if (!dt || draggingOut) return;
         if (dt.files && dt.files.length > 0) {
           const f = dt.files[0];
           if (/\.torrent$/i.test(f.name) || f.type === "application/x-bittorrent") {

@@ -3811,7 +3811,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let is_private = st.is_private;
                 let mut db_update: Option<(i64, u64, u64, String, bool)> = None;
                 let mut outcome = None;
-                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == id) {
+                // Letting go of a file that the user keeps reports it as cancelled.
+                let item = st.downloads.iter_mut().find(|d| d.id == id && d.status != "Complete");
+                if let Some(dl) = item {
                     let now = Instant::now();
                     if status == "Downloading" {
                         if let Some(prev_at) = dl.last_speed_at {
@@ -3871,6 +3873,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     st.download_ops.remove(&id);
                 }
             }
+            if status == crate::download_menu::UNCONFIRMED {
+                open_downloads_menu_briefly(state_rc);
+            }
             if status == "Complete" {
                 state_rc.borrow_mut().earlier_download_ops.retain(|(i, _)| *i != id);
             }
@@ -3914,6 +3919,66 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             }
             push_chrome_state(state_rc);
             push_downloads_state(state_rc);
+        }
+
+        AppEvent::DownloadKeep(id) => {
+            let found = {
+                let st = state_rc.borrow();
+                st.downloads
+                    .iter()
+                    .find(|d| d.id == id && matches!(d.status.as_str(), "Downloading" | "Paused" | crate::download_menu::UNCONFIRMED))
+                    .and_then(|d| {
+                        let asked = d.status == crate::download_menu::UNCONFIRMED;
+                        Some((d.path.clone(), st.download_ops.get(&id).cloned()?, asked))
+                    })
+            };
+            let Some((path, op, asked)) = found else {
+                return;
+            };
+            let size = crate::webview::download_op_bytes(&op).0.max(0) as u64;
+            let file = std::path::Path::new(&path);
+            if !crate::downloads::has_arrived(file, size) {
+                return;
+            }
+            if let Err(err) = crate::downloads::protect_from_cancel(file) {
+                // Unless the user asked, `tick_downloads` tries again soon.
+                if asked {
+                    crate::webview::log_webview_error(&format!("Couldn't keep a download: {err}"));
+                    push_toast(state_rc, "Couldn't keep the file");
+                }
+                return;
+            }
+            handle_event(
+                state_rc,
+                AppEvent::DownloadUpdated {
+                    id,
+                    received_bytes: size,
+                    total_bytes: size,
+                    status: "Complete".to_string(),
+                    error: "",
+                    resumable: false,
+                },
+            );
+            // WebView2 has no way to say "keep", so it has to forget about the download.
+            cancel_download_op(&op);
+        }
+
+        AppEvent::DownloadDrag { path, name } => {
+            if !crate::downloads::drag_button_held()
+                || !is_known_download_path(&state_rc.borrow(), &path)
+            {
+                return;
+            }
+            let hwnd = {
+                let mut st = state_rc.borrow_mut();
+                st.downloads_menu_close_at = None;
+                st.hwnd
+            };
+            let dragged = crate::downloads::file_to_drag(&path, &name)
+                .is_some_and(|file| crate::downloads::drag_file(hwnd, &file).is_ok());
+            if !dragged {
+                push_toast(state_rc, "The file is no longer there");
+            }
         }
 
         AppEvent::DownloadOpenFile(path) => {
@@ -4466,7 +4531,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 let downloading = st
                     .downloads
                     .iter()
-                    .any(|d| d.is_live && !d.is_torrent && d.status == "Downloading");
+                    .any(|d| {
+                        d.is_live
+                            && !d.is_torrent
+                            && matches!(d.status.as_str(), "Downloading" | crate::download_menu::UNCONFIRMED)
+                    });
                 let mut changed = false;
                 let mut to_close: Vec<ICoreWebView2Controller> = Vec::new();
 

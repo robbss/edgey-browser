@@ -435,7 +435,8 @@ pub fn paint_window_d2d(
         // Stays for the rest of the session, also when the list is emptied.
         st.downloads_button_shown |= !st.downloads.is_empty() || !st.torrents.is_empty();
         let downloads_button = st.downloads_button_shown.then(|| {
-            crate::download_menu::button_state(&running, st.download_outcome.map(|o| o.0))
+            let unconfirmed = st.downloads.iter().any(|d| d.status == crate::download_menu::UNCONFIRMED);
+            crate::download_menu::button_state(&running, unconfirmed, st.download_outcome.map(|o| o.0))
         });
         let downloads_menu_open = st.overlay_mode == crate::app::OverlayMode::DownloadsMenu;
         let agent_conn = st.agent_connected_count;

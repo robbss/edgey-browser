@@ -3,6 +3,7 @@
 use crate::app::DownloadItem;
 use crate::d2d::{rect_f, rgb_f, rgba, DrawCtx, TextFormats};
 use crate::overlay_ui::{OverlayHitAction, OverlayHitBox};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, D2D1_ANTIALIAS_MODE_ALIASED};
 
 pub const WIDTH: f32 = 380.0;
@@ -13,6 +14,7 @@ const DONE_ROW_H: f32 = 54.0;
 const EMPTY_H: f32 = 64.0;
 const MAX_LIST_H: f32 = 340.0;
 const MAX_ROWS: usize = 30;
+const AMBER: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.988, g: 0.827, b: 0.302, a: 1.0 };
 
 /// What a click in the list is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +28,9 @@ pub enum DownloadRef {
 pub enum DownloadAction {
     OpenFolder,
     ShowAll,
-    Open(String),
+    Open { path: String, name: String },
+    /// Keep a file whose safety could not be confirmed.
+    Keep(u64),
     Reveal(String),
     Pause(DownloadRef),
     Resume(DownloadRef),
@@ -48,6 +52,8 @@ enum FileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowState {
     Active,
+    /// All of it is there, but the user has to say whether to keep it.
+    Unconfirmed,
     Done,
     Failed,
 }
@@ -81,9 +87,15 @@ impl DownloadRow {
 pub enum ButtonState {
     Idle,
     Running { count: usize, progress: Option<f32> },
+    /// A file is waiting for the user to keep or delete it.
+    Unconfirmed,
     Done,
     Failed,
 }
+
+/// The file has arrived, but SmartScreen couldn't confirm that it is safe. Only happens when a
+/// company policy turns SmartScreen on.
+pub const UNCONFIRMED: &str = "Unconfirmed";
 
 pub fn is_running(status: &str) -> bool {
     matches!(status, "Downloading" | "Initializing")
@@ -97,9 +109,10 @@ pub fn is_finished(status: &str) -> bool {
     matches!(status, "Complete" | "Seeding")
 }
 
-/// `running` holds the received and total bytes of each running download. `outcome` is how the
-/// last one ended, while that is still worth showing.
-pub fn button_state(running: &[(u64, u64)], outcome: Option<bool>) -> ButtonState {
+/// `running` holds the received and total bytes of each running download. `unconfirmed` is whether
+/// a file waits for the user. `outcome` is how the last download ended, while that is still worth
+/// showing.
+pub fn button_state(running: &[(u64, u64)], unconfirmed: bool, outcome: Option<bool>) -> ButtonState {
     if !running.is_empty() {
         let known = running.iter().all(|(_, total)| *total > 0);
         let received: u64 = running.iter().map(|r| r.0).sum();
@@ -108,6 +121,9 @@ pub fn button_state(running: &[(u64, u64)], outcome: Option<bool>) -> ButtonStat
             count: running.len(),
             progress: known.then(|| fraction(received, total)),
         };
+    }
+    if unconfirmed {
+        return ButtonState::Unconfirmed;
     }
     match outcome {
         Some(true) => ButtonState::Done,
@@ -224,6 +240,8 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
         RowState::Done
     } else if is_failed(&item.status) || !item.is_live {
         RowState::Failed
+    } else if item.status == UNCONFIRMED {
+        RowState::Unconfirmed
     } else {
         RowState::Active
     };
@@ -255,6 +273,11 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
                     parts.join(" · ")
                 }
             }
+        }
+        RowState::Unconfirmed => {
+            buttons.push(DownloadAction::Keep(item.id));
+            buttons.push(DownloadAction::Remove(target));
+            "Couldn't confirm it's safe".to_string()
         }
         RowState::Done => {
             if !item.path.is_empty() {
@@ -294,7 +317,10 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
         paused,
         progress: (item.total_bytes > 0).then(|| fraction(item.received_bytes, item.total_bytes)),
         open: (state == RowState::Done && !item.path.is_empty())
-            .then(|| DownloadAction::Open(item.path.clone())),
+            .then(|| DownloadAction::Open {
+                path: item.path.clone(),
+                name: item.filename.clone(),
+            }),
         buttons,
     }
 }
@@ -303,7 +329,8 @@ fn row(item: &DownloadItem, now: i64) -> DownloadRow {
 pub fn rows(items: &[DownloadItem], now: i64) -> Vec<DownloadRow> {
     let mut rows: Vec<(i64, DownloadRow)> =
         items.iter().map(|i| (i.when(), row(i, now))).collect();
-    rows.sort_by_key(|(when, r)| (r.state != RowState::Active, -when));
+    let finished = |r: &DownloadRow| !matches!(r.state, RowState::Active | RowState::Unconfirmed);
+    rows.sort_by_key(|(when, r)| (finished(r), -when));
     rows.truncate(MAX_ROWS);
     rows.into_iter().map(|(_, r)| r).collect()
 }
@@ -349,7 +376,7 @@ fn icon_button(
         DownloadAction::Resume(_) => ctx.draw_icon_play(cx, cy, color),
         DownloadAction::Retry { .. } => ctx.draw_icon_reload(cx, cy, color),
         DownloadAction::Remove(_) => ctx.draw_icon_close(cx, cy, 4.0, color),
-        DownloadAction::Open(_) => {}
+        DownloadAction::Open { .. } | DownloadAction::Keep(_) => {}
     }
     push_hit(rect, OverlayHitAction::Download(action), clip, hit_boxes);
 }
@@ -446,17 +473,29 @@ fn paint_row(
     ctx.fill_rounded(12.0, mid - 15.0, 42.0, mid + 15.0, 6.0, rgb_f(38, 44, 58));
     draw_kind(ctx, row.kind, 27.0, mid);
 
-    let buttons_l = w - 10.0 - row.buttons.len() as f32 * 28.0;
+    let asks = row.state == RowState::Unconfirmed;
+    let step = if asks { 58.0 } else { 28.0 };
+    let buttons_l = w - 10.0 - row.buttons.len() as f32 * step;
     for (i, action) in row.buttons.iter().enumerate() {
-        let l = buttons_l + i as f32 * 28.0;
-        icon_button(ctx, (l, mid - 13.0, l + 26.0, mid + 13.0), action.clone(), hover, clip, hit_boxes);
+        let l = buttons_l + i as f32 * step;
+        if asks {
+            let label = if matches!(action, DownloadAction::Keep(_)) { "Keep" } else { "Delete" };
+            let act = OverlayHitAction::Download(action.clone());
+            let rect = (l, mid - 12.0, l + 54.0, mid + 12.0);
+            let alpha = if hover == Some(&act) { 0.16 } else { 0.08 };
+            ctx.fill_rounded(rect.0, rect.1, rect.2, rect.3, 5.0, rgba(255, 255, 255, alpha));
+            ctx.draw_text_center(label, &formats.ui_11, rect.0, rect.1, rect.2, rect.3, rgb_f(226, 232, 240));
+            push_hit(rect, act, clip, hit_boxes);
+        } else {
+            icon_button(ctx, (l, mid - 13.0, l + 26.0, mid + 13.0), action.clone(), hover, clip, hit_boxes);
+        }
     }
 
     let (tl, tr) = (52.0, buttons_l - 10.0);
-    let detail_color = if row.state == RowState::Failed {
-        rgb_f(253, 164, 175)
-    } else {
-        rgb_f(154, 163, 178)
+    let detail_color = match row.state {
+        RowState::Failed => rgb_f(253, 164, 175),
+        RowState::Unconfirmed => AMBER,
+        _ => rgb_f(154, 163, 178),
     };
     let name_color = rgb_f(226, 232, 240);
     if row.state == RowState::Active {
@@ -482,11 +521,12 @@ pub fn paint_button(ctx: &DrawCtx, formats: &TextFormats, state: ButtonState, cx
             ctx.stroke_circle(cx, cy, 7.0, green, 1.4);
             ctx.draw_polyline_round(&[(cx - 3.0, cy + 0.2), (cx - 0.8, cy + 2.4), (cx + 3.2, cy - 2.2)], green, 1.5);
         }
-        ButtonState::Failed => {
-            let red = rgb_f(253, 164, 175);
-            ctx.stroke_circle(cx, cy, 7.0, red, 1.4);
-            ctx.draw_line_round(cx, cy - 3.4, cx, cy + 0.6, red, 1.5);
-            ctx.fill_circle(cx, cy + 3.3, 0.9, red);
+        ButtonState::Failed | ButtonState::Unconfirmed => {
+            let failed = state == ButtonState::Failed;
+            let color = if failed { rgb_f(253, 164, 175) } else { AMBER };
+            ctx.stroke_circle(cx, cy, 7.0, color, 1.4);
+            ctx.draw_line_round(cx, cy - 3.4, cx, cy + 0.6, color, 1.5);
+            ctx.fill_circle(cx, cy + 3.3, 0.9, color);
         }
         ButtonState::Running { count, progress } => {
             const R: f32 = 10.5;
@@ -536,12 +576,27 @@ mod tests {
             peers: 0,
             can_pause: status == "Downloading",
             can_resume: status == "Paused",
-            is_live: is_running(status) || status == "Paused",
+            is_live: is_running(status) || matches!(status, "Paused" | UNCONFIRMED),
             started_at,
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
         }
+    }
+
+    #[test]
+    fn a_file_that_is_not_confirmed_asks_first() {
+        let asks = row(&item(7, "setup.exe", UNCONFIRMED, 0), 0);
+        assert_eq!(
+            asks.buttons,
+            vec![DownloadAction::Keep(7), DownloadAction::Remove(DownloadRef::Live(7))]
+        );
+        assert_eq!(asks.open, None);
+        assert_eq!(button_state(&[], true, Some(true)), ButtonState::Unconfirmed);
+        // One of an earlier session is gone: WebView2 deletes it when it closes.
+        let mut old = item(0, "setup.exe", UNCONFIRMED, 0);
+        old.is_live = false;
+        assert_eq!(row(&old, 0).state, RowState::Failed);
     }
 
     #[test]
@@ -576,15 +631,15 @@ mod tests {
 
     #[test]
     fn button_follows_running_then_last_outcome() {
-        assert_eq!(button_state(&[], None), ButtonState::Idle);
-        assert_eq!(button_state(&[], Some(true)), ButtonState::Done);
-        assert_eq!(button_state(&[], Some(false)), ButtonState::Failed);
+        assert_eq!(button_state(&[], false, None), ButtonState::Idle);
+        assert_eq!(button_state(&[], false, Some(true)), ButtonState::Done);
+        assert_eq!(button_state(&[], false, Some(false)), ButtonState::Failed);
         assert_eq!(
-            button_state(&[(25, 100), (25, 100)], Some(false)),
+            button_state(&[(25, 100), (25, 100)], false, Some(false)),
             ButtonState::Running { count: 2, progress: Some(0.25) }
         );
         assert_eq!(
-            button_state(&[(25, 100), (25, 0)], None),
+            button_state(&[(25, 100), (25, 0)], false, None),
             ButtonState::Running { count: 2, progress: None }
         );
     }
@@ -615,7 +670,7 @@ mod tests {
         assert_eq!(paused.detail, "Paused · 40 of 100 MB");
         assert_eq!(paused.buttons, [DownloadAction::Resume(live), DownloadAction::Remove(live)]);
         let done = row(&item(1, "a.zip", "Complete", 0), 0);
-        assert_eq!(done.open, Some(DownloadAction::Open("C:\\d\\a.zip".into())));
+        assert_eq!(done.open, Some(DownloadAction::Open { path: "C:\\d\\a.zip".into(), name: done.name.clone() }));
         assert_eq!(done.buttons, [DownloadAction::Reveal("C:\\d\\a.zip".into())]);
         let mut lost = item(1, "a.zip", "Interrupted", 0);
         lost.error = "Connection lost";

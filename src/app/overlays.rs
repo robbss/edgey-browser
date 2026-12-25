@@ -410,6 +410,36 @@ pub fn tick_downloads(st: &mut AppState) -> bool {
             enqueue_event(AppEvent::HideOverlay);
         }
     }
+    // WebView2 has all of the file but doesn't call it finished: it wants to know whether to keep
+    // it, and deletes it at the end of the session without an answer. It does that for programs
+    // from a site that is new to it, which the user needs no question about. But when SmartScreen
+    // is on after all (by policy) and couldn't confirm the file, the user decides.
+    for dl in &st.downloads {
+        if !matches!(dl.status.as_str(), "Downloading" | "Paused") {
+            continue;
+        }
+        let Some(op) = st.download_ops.get(&dl.id) else {
+            continue;
+        };
+        let (received, total) = crate::webview::download_op_bytes(op);
+        let all_received = received > 0 && (total <= 0 || received == total);
+        let path = std::path::Path::new(&dl.path);
+        if !all_received || !crate::downloads::has_arrived(path, received as u64) {
+            continue;
+        }
+        if !crate::downloads::checked_by_smartscreen(path) {
+            enqueue_event(AppEvent::DownloadKeep(dl.id));
+        } else {
+            enqueue_event(AppEvent::DownloadUpdated {
+                id: dl.id,
+                received_bytes: received as u64,
+                total_bytes: received as u64,
+                status: crate::download_menu::UNCONFIRMED.to_string(),
+                error: "",
+                resumable: true,
+            });
+        }
+    }
     // No news for a while means that nothing is arriving, so the last speed no longer holds.
     let mut stalled = false;
     for dl in &mut st.downloads {
@@ -445,9 +475,12 @@ pub(super) fn run_download_action(
             hide_overlay_if_open(state_rc);
             handle_event(state_rc, AppEvent::OpenDownloads);
         }
-        DownloadAction::Open(path) => {
+        DownloadAction::Open { path, .. } => {
             hide_overlay_if_open(state_rc);
             handle_event(state_rc, AppEvent::DownloadOpenFile(path));
+        }
+        DownloadAction::Keep(id) => {
+            handle_event(state_rc, AppEvent::DownloadKeep(id));
         }
         DownloadAction::Reveal(path) => {
             handle_event(state_rc, AppEvent::SidebarRevealDownload(path));

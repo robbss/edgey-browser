@@ -303,6 +303,30 @@ fn overlay_wndproc_inner(
             let (_, scale) = overlay_dpi_and_scale(hwnd);
             let x = ((lparam.0 & 0xFFFF) as i16 as f32) / scale;
             let y = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / scale;
+            // A finished download can be opened with a click or dragged to another app.
+            let download = with_app_state(|st| {
+                match st.try_borrow().ok()?.overlay_ui.hit_test(x, y)? {
+                    crate::overlay_ui::OverlayHitAction::Download(
+                        crate::download_menu::DownloadAction::Open { path, name },
+                    ) if !is_mid => Some((path, name)),
+                    _ => None,
+                }
+            })
+            .flatten();
+            if let Some((path, name)) = download {
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let is_drag = unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                    windows::Win32::UI::Input::KeyboardAndMouse::DragDetect(hwnd, pt).as_bool()
+                };
+                if is_drag {
+                    enqueue_event(AppEvent::DownloadDrag { path, name });
+                    return LRESULT(0);
+                }
+            }
             with_app_state(|st| {
                 if let Ok(mut s) = st.try_borrow_mut() {
                     if let Some(act) = s.overlay_ui.hit_test(x, y) {

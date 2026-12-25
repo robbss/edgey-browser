@@ -13,7 +13,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2Environment5, ICoreWebView2Environment9,
-    ICoreWebView2Profile7, ICoreWebView2Settings2, ICoreWebView2Settings4, ICoreWebView2_11,
+    ICoreWebView2Profile7, ICoreWebView2Settings, ICoreWebView2Settings2, ICoreWebView2Settings4,
+    ICoreWebView2Settings8, ICoreWebView2_11,
     ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_2, ICoreWebView2_3,
     ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL, COREWEBVIEW2_COLOR,
@@ -249,7 +250,7 @@ pub fn build_webview_args(doh_template_url: Option<&str>) -> String {
          --disable-domain-reliability \
          --disable-sync \
          --no-default-browser-check \
-         --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI",
+         --disable-features=msEdgeAutofillServerCommunication,msEdgePasswordManagerUI",
     );
     if let Some(tpl) = doh_template_url {
         args.push_str(&format!(
@@ -1932,6 +1933,17 @@ pub fn cancel_download_op(op: &ICoreWebView2DownloadOperation) {
     }
 }
 
+/// Turns SmartScreen off, so that no addresses go to Microsoft. A company policy can overrule it.
+/// Don't use the browser switch that disables `msSmartScreenProtection` for this: with that,
+/// WebView2 waits forever for a verdict on every program, and the download never finishes.
+fn skip_reputation_check(settings: &ICoreWebView2Settings) {
+    if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
+        unsafe {
+            let _ = s8.SetIsReputationCheckingRequired(false);
+        }
+    }
+}
+
 fn configure_content_settings(webview: &ICoreWebView2) {
     unsafe {
         if let Ok(settings) = webview.Settings() {
@@ -1942,6 +1954,7 @@ fn configure_content_settings(webview: &ICoreWebView2) {
                 let _ = s4.SetIsGeneralAutofillEnabled(false);
                 let _ = s4.SetIsPasswordAutosaveEnabled(false);
             }
+            skip_reputation_check(&settings);
         }
     }
 }
@@ -4173,6 +4186,9 @@ pub fn create_extension_popup_webview(
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(popup, &mut rc);
                 let _ = controller.SetBounds(rc);
                 let _ = controller.SetIsVisible(show_visible);
+                if let Ok(settings) = webview.Settings() {
+                    skip_reputation_check(&settings);
+                }
                 let shim_h = HSTRING::from(crate::extensions::EXT_COMPAT_SHIM_JS);
                 let _ = webview.AddScriptToExecuteOnDocumentCreated(&shim_h, None);
                 let resize_h = HSTRING::from(EXT_POPUP_RESIZE_JS);
@@ -4746,7 +4762,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
 
-        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
         let env_ext = create_env_sync(&temp_dir, args, true);
         println!("[diag] env(enable_ext=true, args): {:?}", env_ext.as_ref().map(|_| "OK"));
         let env = match env_ext {
@@ -4931,7 +4947,7 @@ mod tests {
             .unwrap()
         };
 
-        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
         let options = CoreWebView2EnvironmentOptions::default();
         unsafe {
             options.set_additional_browser_arguments(args.to_string());
@@ -5204,7 +5220,7 @@ mod tests {
             .unwrap()
         };
 
-        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
 
         // 1) Process B attempts enable_extensions=true while Process A holds UDF with false
         let env_true = create_env_detailed(&udf, args, true);
@@ -5467,7 +5483,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msSmartScreenProtection,msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
+        let args = "--disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-sync --no-default-browser-check --disable-features=msEdgeAutofillServerCommunication,msEdgePasswordManagerUI";
 
         let hinst = unsafe { GetModuleHandleW(None).unwrap() };
         let cls = w!("EdgeyDiagMWClass");

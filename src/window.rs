@@ -40,7 +40,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
     TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V,
 };
@@ -96,6 +96,16 @@ const PDF_GESTURE_DEADZONE: f64 = 18.0;
 const CARBON_MATTE_BG: COLORREF = COLORREF(0x0013_0E0C);
 // Tab strip #101217 in Win32 COLORREF 0x00BBGGRR order
 const TAB_STRIP_BG: COLORREF = COLORREF(0x0017_1210);
+
+/// Lets go of the mouse. While `hwnd` holds it, the web page gets no mouse input at all, so it seems
+/// frozen until something else lets go, such as a click on a tab.
+fn release_mouse(hwnd: HWND) {
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
 
 pub fn start_chrome_vsync(hwnd: HWND) {
     CHROME_VSYNC_MAP.with(|m| {
@@ -2196,12 +2206,17 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
             if handled {
                 return LRESULT(0);
             }
+            release_mouse(hwnd);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            // Only a held button needs the mouse. Letting go of it may have been missed.
+            if wparam.0 & 0x0003 == 0 {
+                release_mouse(hwnd);
+            }
             if SPLIT_DRAG_HWND.with(|c| c.get() == hwnd.0 as isize) {
                 let mut rc = RECT::default();
                 if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
@@ -2736,6 +2751,9 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESUL
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 return LRESULT(0);
+            }
+            if msg == WM_LBUTTONUP {
+                release_mouse(hwnd);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
