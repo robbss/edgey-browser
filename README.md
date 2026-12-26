@@ -9,7 +9,7 @@
 Native GPU-rendered browser chrome with zero HTML UI overhead, power-user tools out of the box, zero-account encrypted sync, built-in BitTorrent & P2P file sharing, and a first-class MCP server for AI agents.
 
 [![Latest Release](https://img.shields.io/github/v/release/robbss/edgey-browser?style=flat-square&color=10b981)](https://github.com/robbss/edgey-browser/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/robbss/edgey-browser/total?style=flat-square&color=3b82f6)](https://github.com/robbss/edgey-browser/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/robbss/edgey-browser/release.yml?branch=main&style=flat-square)](https://github.com/robbss/edgey-browser/actions/workflows/release.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011-0078d4?style=flat-square)](https://github.com/robbss/edgey-browser/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](LICENSE)
