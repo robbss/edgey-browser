@@ -148,6 +148,13 @@ pub fn list(clients: &[String]) -> Vec<AiApp> {
         .collect()
 }
 
+/// The name of an app that uses Edgey, for telling the user who asks.
+pub fn name_of(client: Option<&str>) -> String {
+    let client = client.map(str::trim).filter(|c| !c.is_empty());
+    let known = APPS.iter().find(|a| Some(a.client) == client).map(|a| a.name);
+    known.or(client).unwrap_or("An AI app").to_string()
+}
+
 /// The names of connected apps that are not in the list.
 pub fn other_clients(clients: &[String]) -> Vec<String> {
     let mut names: Vec<String> =

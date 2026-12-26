@@ -125,6 +125,8 @@ pub struct Config {
     pub agent_read_only: bool,
     pub agent_allow_eval: bool,
     pub agent_allow_file_urls: bool,
+    /// Sites, with their subdomains, that AI apps may not open, see or use.
+    pub agent_blocked_sites: Vec<String>,
     #[serde(default = "default_true")]
     pub auto_format_json_md: bool,
     #[serde(default)]
@@ -168,6 +170,7 @@ impl Default for Config {
             agent_read_only: false,
             agent_allow_eval: true,
             agent_allow_file_urls: false,
+            agent_blocked_sites: Vec::new(),
             auto_format_json_md: true,
             adblock_paused_hosts: Vec::new(),
             adblock_block_cookie_banners: false,

@@ -619,6 +619,8 @@ mod tests {
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
+            agent_tab: None,
+            agent_told: false,
             share: None,
         }
     }

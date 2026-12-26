@@ -669,6 +669,17 @@
                 <div class="form-end"><button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Stop sharing all</button></div>
               </div>
             </details>
+            <details class="setting" data-setting="blocked-sites" data-kw="ai agents block bank domain limit private">
+              <summary><div class="text"><span class="label">Sites to stay away from</span><span class="hint">AI apps can't open, see or use these.</span></div><span class="count" id="agentSitesCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="fold">
+                <div class="list" id="agentSitesList"></div>
+                <form class="inline-form" id="agentSiteForm">
+                  <input type="text" id="agentSiteInput" placeholder="bank.com" aria-label="Site to add" autocomplete="off" spellcheck="false" />
+                  <button class="btn btn-ghost btn-sm" type="submit">Add</button>
+                </form>
+                <p class="status-msg" id="agentSiteStatus" role="status"></p>
+              </div>
+            </details>
             <details class="setting" data-setting="advanced" data-kw="ai agents eval_js file:// urls mcp">
               <summary><div class="text"><span class="label">Advanced</span><span class="hint">Run JavaScript, open local files.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
               <div class="row">
@@ -1166,11 +1177,15 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
         renderList("agentTabs", s.agentTabs, "No tabs.", (t) =>
           item(
             `${t.title || t.url} (${t.workspaceName})`,
-            `${t.url} · ${t.owned ? "opened by an app" : "shared by you"}`,
+            `${t.url} · ${t.owned ? "opened by an app" : "shared by you"}${t.viewOnly ? " · only look" : ""}`,
+            button(t.viewOnly ? "Let it click" : "Only look", () => send({ type: "settings_agent_view_only", tabId: t.id })),
             button("Stop sharing", () => send({ type: "settings_revoke_agent_tab", tabId: t.id }))
           )
         );
         $("revokeAllAgentBtn").hidden = !(s.agentTabs || []).length;
+        renderList("agentSites", c.agent_blocked_sites, "No sites.", (site) =>
+          item(site, "", button("Remove", () => send({ type: "settings_block_agent_site", host: site, enabled: false })))
+        );
 
         // Import and backup
         renderList("browsers", s.detectedBrowsers, "No bookmarks from Chrome, Edge or Opera found on this PC.", (b) =>
@@ -1386,6 +1401,13 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
       onClick("copyAiSetupBtn", () => {
         send({ type: "settings_copy_ai_setup" });
         toast("Setup copied");
+      });
+      $("agentSiteForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const site = $("agentSiteInput").value.trim();
+        if (!site) return;
+        send({ type: "settings_block_agent_site", host: site, enabled: true });
+        $("agentSiteInput").value = "";
       });
       onClick("revokeAllAgentBtn", () => send({ type: "settings_revoke_all_agent_tabs" }));
       onClick("exportBackupBtn", () => {

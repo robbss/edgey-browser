@@ -66,6 +66,7 @@ const LOCAL_SETTINGS: &[&str] = &[
     "agent_read_only",
     "agent_allow_eval",
     "agent_allow_file_urls",
+    "agent_blocked_sites",
     "download_dir",
     "download_ask",
     "torrent_dir",

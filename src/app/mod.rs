@@ -189,6 +189,12 @@ pub struct DownloadItem {
     pub last_speed_bytes: u64,
     #[serde(skip)]
     pub last_speed_at: Option<Instant>,
+    /// The agent's tab that it came from, and the tab that opened that one.
+    #[serde(skip)]
+    pub agent_tab: Option<(u64, Option<u64>)>,
+    /// Whether the agent knows that it is over.
+    #[serde(skip)]
+    pub agent_told: bool,
     /// Set while the file is shared.
     pub share: Option<ShareInfo>,
 }
@@ -283,6 +289,8 @@ pub enum OverlayAction {
     RegisterDefaultBrowser,
     // AI Agents
     ToggleShareTabWithAgent(u64),
+    ToggleAgentViewOnly(u64),
+    ShowAgentHandover(u64),
     ToggleAgentPaused,
     RevokeAllAgentTabs,
     CheckForUpdates,
@@ -625,6 +633,7 @@ pub enum AppEvent {
         op: ICoreWebView2DownloadOperation,
         path: String,
         source_url: String,
+        tab_id: u64,
     },
     DownloadStarted {
         id: u64,
@@ -633,6 +642,7 @@ pub enum AppEvent {
         total_bytes: u64,
         mime: String,
         op: ICoreWebView2DownloadOperation,
+        tab_id: u64,
     },
     DownloadUpdated {
         id: u64,
@@ -811,11 +821,20 @@ pub enum AppEvent {
     },
     TabNavigationStarting {
         tab_id: u64,
+        nav_id: u64,
+        url: String,
     },
     TabNavigationCompleted {
         tab_id: u64,
         success: bool,
+        end: crate::webview::NavEnd,
     },
+    /// The events that an agent's click or key caused have been handled.
+    AgentInputSettled {
+        id: u64,
+    },
+    /// The user dropped something on one of Edgey's pages.
+    DroppedOnPage,
     TabSourceChanged {
         tab_id: u64,
         url: String,
@@ -936,6 +955,12 @@ pub enum AppEvent {
         y: f32,
     },
     ToggleShareTabWithAgent(u64),
+    /// Shares the tab for looking only, or switches a shared tab between looking and using.
+    ToggleAgentViewOnly(u64),
+    /// The user is done with what an agent asked for, or not willing to do it.
+    AnswerAgent { tab_id: u64, done: bool },
+    /// Keeps AI apps off a site, or lets them on it again.
+    SettingsBlockAgentSite { site: String, block: bool },
     ToggleAgentPaused,
     RevokeAgentTab(u64),
     RevokeAllAgentTabs,
@@ -1210,7 +1235,28 @@ pub struct Tab {
     pub agent_cdp_attached: bool,
     pub agent_console_logs: VecDeque<crate::agent::AgentConsoleEntry>,
     pub agent_network_requests: VecDeque<crate::agent::AgentNetworkEntry>,
-    pub agent_inflight_requests: usize,
+    /// Requests without an answer yet, and when they started.
+    pub agent_inflight_requests: std::collections::HashMap<String, Instant>,
+    /// The alert, confirm or prompt that holds up the page.
+    pub agent_dialog: Option<AgentDialog>,
+    /// When an agent last clicked, typed or ran a script in the tab.
+    pub agent_acted_at: Option<Instant>,
+    /// Tabs and blocked pop-ups that came from the agent's last action.
+    pub agent_opened: Vec<serde_json::Value>,
+    /// The tab whose page opened this one for the agent.
+    pub agent_opener: Option<u64>,
+    /// AI apps may look at the tab but not use it.
+    pub agent_view_only: bool,
+    /// Set while the user has the tab because an agent asked them for something.
+    pub agent_handover: Option<AgentHandover>,
+    /// The message and the user's answer, if no call was waiting for it.
+    pub agent_user_answer: Option<(String, &'static str)>,
+    /// The first ref number that no page in the tab has used yet.
+    pub agent_next_ref: u64,
+    /// What the agent's drag carries, once the page has started it.
+    pub agent_drag: Option<serde_json::Value>,
+    /// Whether that action has reached the page.
+    pub agent_input_sent: bool,
     pub agent_last_network_activity: Instant,
     /// Where the agent's cursor is on the page, and when it last did something there.
     pub agent_cursor: Option<(f64, f64)>,
@@ -1283,6 +1329,7 @@ struct AgentTabDto {
     url: String,
     workspace_name: String,
     owned: bool,
+    view_only: bool,
 }
 
 #[derive(Serialize)]
@@ -1586,6 +1633,14 @@ pub struct AppState {
     pub agent_last_tab: Option<(u64, Instant)>,
     pub pending_agent_tab_waits: Vec<PendingAgentTabWait>,
     pub pending_agent_nav_waits: Vec<PendingAgentNavWait>,
+    pub agent_page_waits: Vec<AgentPageWait>,
+    pub agent_user_calls: Vec<AgentUserCall>,
+    /// Calls that work in a page and have no answer yet.
+    pub agent_open_calls: Vec<AgentOpenCall>,
+    pub agent_settling: Vec<AgentSettling>,
+    pub agent_next_id: u64,
+    /// Workspaces that agents made since Edgey started. Only these may they delete.
+    pub agent_workspaces: std::collections::HashSet<i64>,
     pub html_fullscreen_tab_id: Option<u64>,
     pub browser_fullscreen: bool,
     pub pre_fullscreen_state: Option<crate::window::SavedFullscreenState>,
@@ -2324,20 +2379,21 @@ pub fn hide_overlay_without_focus(state_rc: &Rc<RefCell<AppState>>) {
     hide_overlay_inner(state_rc, false);
 }
 
+/// The height of the bar that tells what an agent asks the user to do.
+pub const HANDOVER_BAR_DIP: f32 = 44.0;
+
 pub fn effective_chrome_height_dip(st: &AppState) -> f32 {
     if st.browser_fullscreen || st.html_fullscreen_tab_id == Some(st.active_tab_id) {
         return 0.0;
     }
-    let has_viewport = st
-        .tabs
-        .iter()
-        .find(|t| t.id == st.active_tab_id)
-        .is_some_and(|t| t.dev_state.viewport.is_some());
-    if has_viewport {
+    let active = st.tabs.iter().find(|t| t.id == st.active_tab_id);
+    let toolbar = if active.is_some_and(|t| t.dev_state.viewport.is_some()) {
         CHROME_STUDIO_HEIGHT_DIP
     } else {
         CHROME_HEIGHT_DIP
-    }
+    };
+    let asked = active.is_some_and(|t| t.agent_handover.is_some());
+    toolbar + if asked { HANDOVER_BAR_DIP } else { 0.0 }
 }
 
 pub fn active_split_layout(
@@ -2420,6 +2476,13 @@ pub fn active_device_stage_layout(
         scale,
         &tab.dev_state,
     )
+}
+
+/// The agent asks for a size in CSS pixels, so scaling and zoom come on top.
+fn agent_viewport_px(ctrl: &ICoreWebView2Controller, (w, h): (i32, i32)) -> (i32, i32) {
+    let scale = crate::webview::page_scale(ctrl);
+    let px = |css: i32| (f64::from(css) * scale).round() as i32;
+    (px(w), px(h))
 }
 
 pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
@@ -2549,7 +2612,7 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                     } else if tab.agent_awake.is_some() {
                         // Out of view, but drawing: hidden pages drop the agent's clicks.
                         let (vw, vh) = if tab.agent_accessible {
-                            tab.agent_viewport
+                            agent_viewport_px(ctrl, tab.agent_viewport)
                         } else {
                             (content_rect.right - content_rect.left, content_rect.bottom - content_rect.top)
                         };
@@ -2561,7 +2624,7 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                         let ok_v = set_controller_visible(ctrl, true);
                         is_dead = !ok_b || !ok_v;
                     } else if tab.agent_accessible {
-                        let (vw, vh) = tab.agent_viewport;
+                        let (vw, vh) = agent_viewport_px(ctrl, tab.agent_viewport);
                         let ok_b = set_controller_bounds(
                             ctrl,
                             RECT {
@@ -2858,20 +2921,19 @@ fn shell_open_path(path: &str) {
 }
 
 /// The unfinished download that `op` is the rest of: same address and size, starting exactly
-/// where that one stopped. Returns its id and path.
+/// where that one stopped. One that got nothing yet also has to be for the same file, since a
+/// second download of the user gets a name of its own. Returns its id and path.
 pub fn continued_download(
     source_url: &str,
+    path: &str,
     op: &ICoreWebView2DownloadOperation,
 ) -> Option<(u64, String)> {
     let bytes = crate::webview::download_op_bytes(op);
-    if bytes.0 <= 0 {
-        return None;
-    }
     with_app_state(|st| {
         let st = st.try_borrow().ok()?;
         st.downloads
             .iter()
-            .filter(|d| d.source_url == source_url)
+            .filter(|d| d.source_url == source_url && (bytes.0 > 0 || d.path == path))
             .filter(|d| matches!(d.status.as_str(), "Downloading" | "Paused" | "Interrupted"))
             .find(|d| {
                 st.download_ops
@@ -2927,6 +2989,8 @@ fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
+            agent_tab: None,
+            agent_told: false,
             share: None,
         });
     }
@@ -2973,6 +3037,8 @@ fn list_downloads(st: &AppState) -> Vec<DownloadItem> {
                 finished_at: rec.completed_at,
                 last_speed_bytes: 0,
                 last_speed_at: None,
+                agent_tab: None,
+                agent_told: false,
                 share: None,
             });
         }
@@ -3019,6 +3085,8 @@ fn add_shares(items: &mut Vec<DownloadItem>, shares: &[crate::share::ShareSnapsh
             finished_at: 0,
             last_speed_bytes: 0,
             last_speed_at: None,
+            agent_tab: None,
+            agent_told: false,
             share,
         });
     }
@@ -3266,6 +3334,9 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             .filter(|t| t.url == SETTINGS_URL)
             .filter_map(|t| t.webview.clone())
             .collect();
+        if targets.is_empty() {
+            return;
+        }
         let agent_tabs: Vec<AgentTabDto> = st
             .tabs
             .iter()
@@ -3283,6 +3354,7 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
                     url: t.url.clone(),
                     workspace_name: ws_name,
                     owned: t.agent_owned,
+                    view_only: t.agent_view_only,
                 }
             })
             .collect();
@@ -4284,7 +4356,17 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         agent_cdp_attached: false,
         agent_console_logs: VecDeque::new(),
         agent_network_requests: VecDeque::new(),
-        agent_inflight_requests: 0,
+        agent_inflight_requests: Default::default(),
+        agent_dialog: None,
+        agent_acted_at: None,
+        agent_opened: Vec::new(),
+        agent_opener: None,
+        agent_view_only: false,
+        agent_handover: None,
+        agent_user_answer: None,
+        agent_next_ref: 1,
+        agent_drag: None,
+        agent_input_sent: false,
         agent_last_network_activity: Instant::now(),
         agent_cursor: None,
         agent_visual_at: None,

@@ -529,7 +529,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 }
                 apply_tab_dev_overrides(&wv_for_nav, &dev, scale);
             }
-            resolve_pending_agent_tab_waits(state_rc, tab_id, false);
+            resolve_pending_agent_tab_waits(state_rc, tab_id, None);
             let popup_attached = popup.as_ref().is_some_and(|p| p.attach(&wv_for_nav));
             let nav_url = popup
                 .as_ref()
@@ -645,15 +645,18 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         } => {
             let (tab_id, activate, outgoing_id) = {
                 let mut st = state_rc.borrow_mut();
-                let Some((ws_id, session_override)) = st
+                let Some((ws_id, session_override, for_agent, (viewport, view_only))) = st
                     .tabs
                     .iter()
                     .find(|t| t.id == opener_tab_id)
-                    .map(|t| (t.workspace_id, t.session_override.clone()))
+                    .map(|t| (t.workspace_id, t.session_override.clone(), opens_tabs_for_agent(t), (t.agent_viewport, t.agent_view_only)))
                 else {
                     return;
                 };
-                let activate = activate && ws_id == st.active_workspace_id;
+                let activate = activate
+                    && ws_id == st.active_workspace_id
+                    // The user went elsewhere while the agent works on.
+                    && (!for_agent || is_tab_on_screen(&st, opener_tab_id));
                 let prev_id = (activate && st.active_tab_id > 0).then_some(st.active_tab_id);
                 let id = next_tab_id_global();
                 // The address stays blank until the page itself commits.
@@ -663,6 +666,21 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 tab.session_override = session_override;
                 tab.pending_popup = Some(popup);
                 tab.opened_as_popup = true;
+                if for_agent {
+                    tab.agent_accessible = true;
+                    tab.agent_owned = true;
+                    tab.agent_viewport = viewport;
+                    tab.agent_view_only = view_only;
+                    tab.agent_opener = Some(opener_tab_id);
+                    let opened = serde_json::json!({ "tab_id": id, "url": tab.pending_popup.as_ref().map(|p| p.uri.clone()) });
+                    if let Some(opener) = st.tabs.iter_mut().find(|t| t.id == opener_tab_id) {
+                        opener.agent_opened.push(opened);
+                    }
+                    if activate {
+                        // The user keeps watching the agent.
+                        st.agent_last_tab = Some((id, Instant::now()));
+                    }
+                }
                 st.tabs.push(tab);
                 if activate {
                     st.active_tab_id = id;
@@ -3753,6 +3771,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             op,
             path,
             source_url,
+            tab_id,
         } => {
             let owner = state_rc.borrow().hwnd;
             unsafe {
@@ -3760,7 +3779,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     Some(picked) => {
                         let _ = args.SetResultFilePath(&windows_core::HSTRING::from(picked.as_path()));
                         let picked = picked.to_string_lossy().into_owned();
-                        crate::webview::track_download(owner, op, picked, source_url, None);
+                        crate::webview::track_download((owner, tab_id), op, picked, source_url, None);
                     }
                     None => {
                         let _ = args.SetCancel(true);
@@ -3777,6 +3796,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             total_bytes,
             mime,
             op,
+            tab_id,
         } => {
             let filename = std::path::Path::new(&path)
                 .file_name()
@@ -3826,6 +3846,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     None
                 };
                 st.download_ops.insert(id, op);
+                let source = st.tabs.iter().find(|t| t.id == tab_id);
+                let agent_tab = source.filter(|t| opens_tabs_for_agent(t)).map(|t| (t.id, t.agent_opener));
                 st.downloads.insert(
                     0,
                     DownloadItem {
@@ -3849,6 +3871,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                         finished_at: 0,
                         last_speed_bytes: 0,
                         last_speed_at: Some(Instant::now()),
+                        agent_tab,
+                        agent_told: false,
                         share: None,
                     },
                 );
@@ -4173,6 +4197,14 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 open_downloads_menu_briefly(state_rc);
             }
         }
+
+        AppEvent::DroppedOnPage => {
+            // The program that the file came from is still in front.
+            crate::window::bring_to_front(state_rc.borrow().hwnd);
+            focus_active_webview(state_rc);
+        }
+
+        AppEvent::AgentInputSettled { id } => agent_input_settled(state_rc, id),
 
         AppEvent::ShareOffer { tab_id, path } => {
             let (hwnd, is_private) = {
@@ -4606,6 +4638,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             original_http,
             https_url,
         } => {
+            retarget_agent_navigation(state_rc, tab_id, &original_http, &https_url);
             let wv = {
                 let mut st = state_rc.borrow_mut();
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
@@ -5604,7 +5637,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             resume_agent_visual(state_rc, tab_id);
         }
 
-        AppEvent::TabNavigationStarting { tab_id } => {
+        AppEvent::TabNavigationStarting { tab_id, nav_id, url } => {
+            agent_navigation_started(state_rc, tab_id, nav_id, &url);
             {
                 let mut st = state_rc.borrow_mut();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -5618,7 +5652,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             push_chrome_state(state_rc);
         }
 
-        AppEvent::TabNavigationCompleted { tab_id, success } => {
+        AppEvent::TabNavigationCompleted { tab_id, success, end } => {
             let mut zoom_reset: Option<ICoreWebView2Controller> = None;
             let (
                 inject,
@@ -5800,8 +5834,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     set_script_enabled(&wv, !disable_js);
                 }
             }
-            resolve_pending_agent_tab_waits(state_rc, tab_id, true);
-            resolve_pending_agent_nav_waits(state_rc, tab_id);
+            resolve_pending_agent_tab_waits(state_rc, tab_id, Some(&end));
+            resolve_pending_agent_nav_waits(state_rc, tab_id, &end);
             {
                 let mut st = state_rc.borrow_mut();
                 st.blocked_chrome_dirty = false;
@@ -6178,6 +6212,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             tab_id,
             cleaned_url,
         } => {
+            retarget_agent_navigation(state_rc, tab_id, &cleaned_url, &cleaned_url);
             // `Tab::url` follows once the navigation commits; until then the old page is on screen.
             let wv = state_rc
                 .borrow()
@@ -6550,6 +6585,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     (false, None, true)
                 } else {
                     tab.agent_accessible = !tab.agent_accessible;
+                    if !tab.agent_accessible {
+                        stop_sharing(tab);
+                    }
                     let attach = if tab.agent_accessible && !tab.agent_cdp_attached {
                         tab.agent_cdp_attached = true;
                         tab.webview.clone()
@@ -6582,6 +6620,57 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             );
         }
 
+        AppEvent::ToggleAgentViewOnly(tab_id) => {
+            let shared = |st: &AppState| st.tabs.iter().any(|t| t.id == tab_id && t.agent_accessible);
+            if !shared(&state_rc.borrow()) {
+                handle_event(state_rc, AppEvent::ToggleShareTabWithAgent(tab_id));
+                if !shared(&state_rc.borrow()) {
+                    return;
+                }
+            }
+            let view_only = {
+                let mut st = state_rc.borrow_mut();
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    return;
+                };
+                tab.agent_view_only = !tab.agent_view_only;
+                tab.agent_view_only
+            };
+            push_chrome_state(state_rc);
+            broadcast_settings_state(state_rc);
+            push_toast(
+                state_rc,
+                if view_only {
+                    "AI Agent can only look at this tab"
+                } else {
+                    "AI Agent can browse and click in this tab"
+                },
+            );
+        }
+
+        AppEvent::AnswerAgent { tab_id, done } => {
+            end_agent_handover(state_rc, tab_id, if done { "done" } else { "cancelled" });
+        }
+
+        AppEvent::SettingsBlockAgentSite { site, block } => {
+            let Some(site) = crate::agent::clean_site(&site) else {
+                broadcast_settings_status(state_rc, "agentSiteStatus", "That is not a site. Use a form such as bank.com.");
+                return;
+            };
+            {
+                let mut st = state_rc.borrow_mut();
+                st.config.agent_blocked_sites.retain(|s| *s != site);
+                if block {
+                    st.config.agent_blocked_sites.push(site);
+                    st.config.agent_blocked_sites.sort();
+                }
+                st.config.save(&st.config_path);
+            }
+            sync_settings_across_windows(state_rc);
+            broadcast_settings_state(state_rc);
+            broadcast_settings_status(state_rc, "agentSiteStatus", "");
+        }
+
         AppEvent::ToggleAgentPaused => {
             let paused = {
                 let mut st = state_rc.borrow_mut();
@@ -6606,7 +6695,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         AppEvent::RevokeAgentTab(tab_id) => {
             if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.agent_accessible = false;
+                stop_sharing(tab);
             }
             release_agent_tab(state_rc, tab_id);
             layout_webviews(state_rc);
@@ -6615,9 +6704,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::RevokeAllAgentTabs => {
-            for tab in &mut state_rc.borrow_mut().tabs {
-                tab.agent_accessible = false;
-            }
+            state_rc.borrow_mut().tabs.iter_mut().for_each(stop_sharing);
             release_agent_tabs(state_rc);
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -6763,6 +6850,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
 
         // --- Anti-Popunder Defense ---
         AppEvent::PopupBlocked { tab_id, url } => {
+            agent_popup_blocked(state_rc, tab_id, &url);
             let toast_info = {
                 let mut st = state_rc.borrow_mut();
                 let is_active = st.active_tab_id == tab_id;

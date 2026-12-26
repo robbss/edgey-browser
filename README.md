@@ -82,4 +82,6 @@ Edgey includes a stdio MCP server that lets AI apps inspect and control browser 
 edgey.exe --mcp
 ```
 
-You can follow along: Edgey shows the agent's tab when it starts working, moves a labelled cursor to each element and highlights it before clicking or typing. Go to another tab and the agent carries on in the background.
+You can follow along: Edgey shows the agent's tab when it starts working, moves a labelled cursor to each element and highlights it before clicking or typing. Go to another tab and the agent carries on in the background. Tabs that its pages open belong to it too, and it can answer alerts and other dialogs. An action that can't work, such as clicking a covered button, is reported as an error.
+
+You stay in charge. When a login or a payment comes up, the agent can hand you the tab: a bar shows what it needs, and it can't see the tab until you press Done or Cancel. Right-click a tab to let agents only look at it, and list sites they must stay away from in **Settings > AI apps**.

@@ -38,6 +38,8 @@ pub enum ChromeHitAction {
     RecPill,
     Downloads,
     AgentPill,
+    AgentDone(u64),
+    AgentCancel(u64),
     DevHudPill,
     SplitSyncPill,
     Shield,
@@ -445,6 +447,13 @@ pub fn paint_window_d2d(
         let agent_tabs = st.tabs.iter().filter(|t| t.agent_accessible).count();
         let agent_paused = st.agent_paused;
         let agent_status = st.agent_status_text.clone();
+        let agent_needs_user = st.tabs.iter().any(|t| t.agent_handover.is_some());
+        let handover = st
+            .tabs
+            .iter()
+            .find(|t| t.id == st.active_tab_id)
+            .and_then(|t| Some((t.id, t.agent_handover.clone()?)))
+            .filter(|_| !is_fs);
         let rec_steps = st.recording.as_ref().map(|r| r.steps.len());
 
         let active_tab_ref = ws_tabs.iter().find(|t| t.0 == active_id).or_else(|| ws_tabs.first());
@@ -1122,7 +1131,9 @@ pub fn paint_window_d2d(
                 );
             }
             if agent_conn > 0 || agent_tabs > 0 || agent_paused {
-                let label = if agent_paused {
+                let label = if agent_needs_user {
+                    "Agent needs you".to_string()
+                } else if agent_paused {
                     "Agent Paused".to_string()
                 } else if !agent_status.is_empty() {
                     agent_status
@@ -1133,9 +1144,9 @@ pub fn paint_window_d2d(
                     &mut rx,
                     &label,
                     ChromeHitAction::AgentPill,
-                    if agent_paused { rgba(251, 191, 36, 0.14) } else { rgba(56, 189, 248, 0.14) },
-                    if agent_paused { rgba(251, 191, 36, 0.45) } else { rgba(56, 189, 248, 0.45) },
-                    if agent_paused { rgb_f(252, 211, 77) } else { rgb_f(125, 211, 252) },
+                    if agent_paused || agent_needs_user { rgba(251, 191, 36, 0.14) } else { rgba(56, 189, 248, 0.14) },
+                    if agent_paused || agent_needs_user { rgba(251, 191, 36, 0.45) } else { rgba(56, 189, 248, 0.45) },
+                    if agent_paused || agent_needs_user { rgb_f(252, 211, 77) } else { rgb_f(125, 211, 252) },
                     &mut ui.hit_boxes,
                 );
             }
@@ -1386,6 +1397,40 @@ pub fn paint_window_d2d(
                     ctx.stroke_rounded(br.0, br.1, br.2, br.3, 4.0, rgb_f(77, 58, 32), 1.0);
                     ctx.draw_text(&lbl, &shared.formats.ui_10_semi, br.0, br.1, br.2, br.3, rgb_f(246, 196, 109));
                 }
+            }
+        }
+
+        // What an agent asks the user to do in this tab
+        if let Some((tab_id, asked)) = &handover {
+            let (top, bottom) = (chrome_h_dip - crate::app::HANDOVER_BAR_DIP, chrome_h_dip);
+            ctx.fill_rect(0.0, top, width_dip, bottom, rgb_f(43, 34, 22));
+            ctx.fill_rect(0.0, bottom - 1.0, width_dip, bottom, rgb_f(77, 58, 32));
+            let mut right = width_dip - 12.0;
+            for (label, act, main) in [
+                ("Done", ChromeHitAction::AgentDone(*tab_id), true),
+                ("Cancel", ChromeHitAction::AgentCancel(*tab_id), false),
+            ] {
+                let w = ctx.measure_text_width(label, &shared.formats.ui_12_semi) + 28.0;
+                let br = (right - w, top + 8.0, right, top + 36.0);
+                let hov = ui.hover_action.as_ref() == Some(&act);
+                let (bg, fg) = match (main, hov) {
+                    (true, false) => (rgb_f(246, 196, 109), rgb_f(28, 22, 12)),
+                    (true, true) => (rgb_f(252, 211, 138), rgb_f(28, 22, 12)),
+                    (false, false) => (rgba(255, 255, 255, 0.06), rgb_f(240, 226, 202)),
+                    (false, true) => (rgba(255, 255, 255, 0.14), rgb_f(240, 226, 202)),
+                };
+                ctx.fill_rounded(br.0, br.1, br.2, br.3, 5.0, bg);
+                let text_w = ctx.measure_text_width(label, &shared.formats.ui_12_semi);
+                let tx = br.0 + (w - text_w) * 0.5;
+                ctx.draw_text(label, &shared.formats.ui_12_semi, tx, br.1, br.2, br.3, fg);
+                ui.hit_boxes.push(ChromeHitBox { rect: br, action: act });
+                right = br.0 - 8.0;
+            }
+            let who = format!("{} asks you:", asked.app);
+            let who_w = ctx.measure_text_width(&who, &shared.formats.ui_13_semi);
+            ctx.draw_text(&who, &shared.formats.ui_13_semi, 16.0, top, (16.0 + who_w + 2.0).min(right), bottom, rgb_f(246, 196, 109));
+            if 16.0 + who_w + 8.0 < right {
+                ctx.draw_text(&asked.message, &shared.formats.ui_13, 16.0 + who_w + 8.0, top, right - 8.0, bottom, rgb_f(240, 226, 202));
             }
         }
 
@@ -1669,6 +1714,8 @@ pub fn handle_chrome_click(action: ChromeHitAction, x_dip: f32, y_dip: f32, rect
             x: rect.0,
             y: rect.3 + 4.0,
         }),
+        ChromeHitAction::AgentDone(tab_id) => enqueue_event(AppEvent::AnswerAgent { tab_id, done: true }),
+        ChromeHitAction::AgentCancel(tab_id) => enqueue_event(AppEvent::AnswerAgent { tab_id, done: false }),
         ChromeHitAction::DevHudPill => enqueue_event(AppEvent::OpenDevHudMenu {
             x: rect.0,
             y: rect.3 + 4.0,

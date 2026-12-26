@@ -76,6 +76,10 @@ pub struct AgentRpcRequest {
 }
 
 impl AgentRpcRequest {
+    pub fn is_answered(&self) -> bool {
+        self.reply.lock().map(|g| g.is_none()).unwrap_or(true)
+    }
+
     pub fn reply_ok(&self, result: Value) {
         if let Ok(mut g) = self.reply.lock() {
             if let Some(tx) = g.take() {
@@ -108,7 +112,12 @@ impl AgentRpcRequest {
 pub struct AgentConsoleEntry {
     pub level: String,
     pub text: String,
+    /// The page the entry came from.
+    pub page: String,
     pub timestamp_ms: u64,
+    /// Finds the entry again once its objects are read.
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +125,8 @@ pub struct AgentConsoleEntry {
 pub struct AgentNetworkEntry {
     pub request_id: String,
     pub url: String,
+    /// The page that made the request.
+    pub page: String,
     pub method: String,
     pub resource_type: String,
     pub status: Option<u16>,
@@ -629,6 +640,86 @@ async fn send_pipe_request_with_retry(
     Err("Failed to communicate with Edgey.".to_string())
 }
 
+fn act_properties() -> Value {
+    json!({
+        "action": {
+            "type": "string",
+            "enum": ["click", "dblclick", "right_click", "hover", "drag", "fill", "type", "press_key", "scroll", "select", "set_viewport"]
+        },
+        "ref": { "type": "string", "description": "Target from snapshot or find, such as e5." },
+        "selector": { "type": "string", "description": "CSS selector of the target, if there is no ref. For type and press_key it gets the keyboard focus first; without a target the keys go to what has the focus. For scroll it is what to scroll, or something in it; without a target the page scrolls." },
+        "text": { "type": "string", "description": "Text for fill (replaces the field's value) and type (adds to it with key presses; text over 300 characters is inserted at once), or the option's value or label for select." },
+        "key": { "type": "string", "description": "For press_key: a character, a name such as Enter, Escape, ArrowDown or F5, or a combination such as Control+A." },
+        "submit": { "type": "boolean", "description": "Press Enter after fill or type." },
+        "x": { "type": "number", "description": "For the mouse actions and scroll, without a ref or selector: the point in the visible page." },
+        "y": { "type": "number" },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] }, "description": "Keys held during click, dblclick or right_click." },
+        "to_ref": { "type": "string", "description": "For drag: where to drop, as a ref, a selector or a point. Both places must fit on screen together." },
+        "to_selector": { "type": "string" },
+        "to_x": { "type": "number" },
+        "to_y": { "type": "number" },
+        "dx": { "type": "number", "description": "For scroll: pixels to the right." },
+        "dy": { "type": "number", "description": "For scroll: pixels down (default 500)." },
+        "width": { "type": "integer", "description": "For set_viewport. Without width and height the page gets the window's own size." },
+        "height": { "type": "integer" }
+    })
+}
+
+/// What one condition of `wait_for` can hold.
+fn condition_properties() -> Value {
+    json!({
+        "selector": { "type": "string", "description": "This CSS selector matches something." },
+        "state": { "type": "string", "enum": ["visible", "hidden", "enabled"], "description": "What the selector's element has to be. hidden also means gone." },
+        "text": { "type": "string", "description": "The page shows this text." },
+        "text_gone": { "type": "string", "description": "The page no longer shows this text, such as Loading." },
+        "url": { "type": "string", "description": "The address contains this." },
+        "network_idle_ms": { "type": "integer", "minimum": 100, "maximum": 10000, "description": "No requests for this long." },
+        "download": { "type": "boolean", "description": "A download from this tab is finished; returns its path." },
+        "new_tab": { "type": "boolean", "description": "The page opened a tab that no result has listed yet." },
+        "dialog": { "type": "boolean", "description": "The page shows an alert, confirm or prompt." }
+    })
+}
+
+fn wait_properties() -> Value {
+    let mut all = condition_properties();
+    all["any_of"] = json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 10,
+        "items": { "type": "object", "properties": short(condition_properties()) },
+        "description": "Conditions, each with the fields above. Ends at the first one that is met; matched tells which, counted from 0."
+    });
+    all["timeout_ms"] = json!({ "type": "integer", "minimum": 200, "maximum": 45000 });
+    all
+}
+
+/// The same fields without their descriptions, for a place where they were already given.
+fn short(mut properties: Value) -> Value {
+    for (_, field) in properties.as_object_mut().into_iter().flatten() {
+        if let Some(f) = field.as_object_mut() {
+            f.remove("description");
+        }
+    }
+    properties
+}
+
+fn with_tab_id(mut properties: Value) -> Value {
+    properties["tab_id"] = json!({ "type": "integer" });
+    properties
+}
+
+/// A step of `batch`: the fields of `act` and those of `wait_for`.
+fn step_properties() -> Value {
+    let mut all = short(act_properties());
+    for (name, field) in short(wait_properties()).as_object().into_iter().flatten() {
+        all[name] = field.clone();
+    }
+    if let Some(actions) = all["action"]["enum"].as_array_mut() {
+        actions.push("wait_for".into());
+    }
+    all
+}
+
 pub fn mcp_tool_definitions() -> Value {
     json!([
         {
@@ -646,14 +737,26 @@ pub fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Workspace name." }
+                    "name": { "type": "string", "description": "Workspace name." },
+                    "isolated": { "type": "boolean", "description": "Give it its own cookies and logins, so its tabs start logged out." }
                 },
                 "required": ["name"]
             }
         },
         {
+            "name": "delete_workspace",
+            "description": "Delete a workspace that an AI app made since Edgey started, and close the agent's tabs in it. Refused if it holds tabs of the user.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Workspace name or ID." }
+                },
+                "required": ["workspace"]
+            }
+        },
+        {
             "name": "list_tabs",
-            "description": "List agent-accessible tabs (tabs opened by the agent or explicitly shared by the user).",
+            "description": "List agent-accessible tabs: opened by the agent, opened by a page the agent works in, or shared by the user. access tells what you may do: full, read_only, user (the user has it because of request_user) or blocked (the user keeps AI apps off this site). A tab with an open alert or other dialog shows it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -663,11 +766,11 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "open_tab",
-            "description": "Open a new agent-scoped tab, optionally targeting or creating a workspace.",
+            "description": "Open a new agent-scoped tab, optionally targeting or creating a workspace. Returns the HTTP status, or load_error if the page did not load.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "URL to open (http/https/localhost/about:blank)." },
+                    "url": { "type": "string", "description": "URL to open (http, https, localhost or about:blank; local files only if the user allowed them in Edgey's settings)." },
                     "workspace": { "type": "string", "description": "Target workspace name or ID." },
                     "create_workspace": { "type": "boolean", "description": "Create the workspace if it does not exist." },
                     "activate": { "type": "boolean", "description": "Whether to show the tab in the window. By default it is shown when you start working and while the user is watching your tab. Pass false to keep it in the background, where it uses the viewport size." },
@@ -681,6 +784,30 @@ pub fn mcp_tool_definitions() -> Value {
                     }
                 },
                 "required": ["url"]
+            }
+        },
+        {
+            "name": "activate_tab",
+            "description": "Show one of your tabs to the user, in the window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer" }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "request_user",
+            "description": "Hand a tab to the user for something only they can do, such as a login, a CAPTCHA, a payment or an approval. Shows the tab with your message and the buttons Done and Cancel; until they press one, other tools refuse the tab. Returns status done or cancelled, or waiting when timeout_ms is over: then call it again without a message to keep waiting.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer" },
+                    "message": { "type": "string", "description": "What the user should do, in one short sentence." },
+                    "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 50000, "description": "How long this call waits (default 45000)." }
+                },
+                "required": ["tab_id"]
             }
         },
         {
@@ -708,41 +835,55 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "navigate",
-            "description": "Navigate an agent-accessible tab to a URL and wait for load completion.",
+            "description": "Navigate an agent-accessible tab to a URL, or back, forward or again, and wait for load completion. Returns the final URL, title and HTTP status (also for pages such as 404 and 500), and fails if the page did not load.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
                     "url": { "type": "string" },
+                    "action": { "type": "string", "enum": ["back", "forward", "reload"], "description": "Instead of a URL." },
+                    "skip_cache": { "type": "boolean", "description": "For reload: load everything from the server again." },
                     "wait_until": { "type": "string", "enum": ["load", "none"] },
                     "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 45000 }
                 },
-                "required": ["tab_id", "url"]
+                "required": ["tab_id"]
             }
         },
         {
             "name": "wait_for",
-            "description": "Wait for a CSS selector, visible text, or network idle inside an agent-accessible tab.",
+            "description": "Wait until something is true of a tab. selector, state, text, text_gone and url can be combined and then all have to be true; the other conditions stand alone. Use any_of to wait for one of several, such as a result or an error message. Keeps waiting if the tab goes to another page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": with_tab_id(wait_properties()),
+                "required": ["tab_id"]
+            }
+        },
+        {
+            "name": "find",
+            "description": "Find elements by text or role, without a full snapshot. Returns the best matches with refs, controls before plain text, and how many there are.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
-                    "selector": { "type": "string" },
-                    "text": { "type": "string" },
-                    "network_idle_ms": { "type": "integer", "minimum": 100, "maximum": 10000 },
-                    "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 45000 }
+                    "text": { "type": "string", "description": "Part of the name, visible text, value, placeholder or label, in any case." },
+                    "role": { "type": "string", "description": "Such as button, link, textbox, checkbox, heading or text." },
+                    "within": { "type": "string", "description": "Only look inside this ref or CSS selector." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Default 10." }
                 },
                 "required": ["tab_id"]
             }
         },
         {
             "name": "snapshot",
-            "description": "Capture a compact interactive DOM/accessibility tree with @e1, @e2 ref IDs for fast low-token navigation and actions.",
+            "description": "Capture a compact interactive DOM/accessibility tree with @e1, @e2 ref IDs for fast low-token navigation and actions. Includes open shadow DOM and frames from the same site; a frame from another site is listed as one item. An element keeps its ref until the page removes it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
-                    "interactive_only": { "type": "boolean", "description": "Default true." },
+                    "interactive_only": { "type": "boolean", "description": "Default true. Pass false to also get the page's headings and text." },
+                    "within": { "type": "string", "description": "Only what is inside this ref or CSS selector." },
+                    "on_screen": { "type": "boolean", "description": "Only what is in the visible part of the page." },
+                    "start": { "type": "integer", "minimum": 0, "description": "Where to go on after a truncated snapshot, as it says at its end." },
                     "max_chars": { "type": "integer", "minimum": 500, "maximum": 60000 }
                 },
                 "required": ["tab_id"]
@@ -762,12 +903,23 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "screenshot",
-            "description": "Capture a JPEG screenshot of an agent-accessible tab (works in background tabs). Optionally draws @eN ref badges.",
+            "description": "Capture a JPEG screenshot of an agent-accessible tab (works in background tabs), or of one part of it. Optionally draws the refs of the last snapshot or find.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
                     "full_page": { "type": "boolean" },
+                    "target": { "type": "string", "description": "Only this ref or CSS selector. The page scrolls to it if it is not on screen." },
+                    "region": {
+                        "type": "object",
+                        "description": "Only this part of the visible page.",
+                        "properties": {
+                            "x": { "type": "number" }, "y": { "type": "number" },
+                            "width": { "type": "number" }, "height": { "type": "number" }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "scale": { "type": "number", "minimum": 0.1, "maximum": 1, "description": "Below 1 for a smaller picture that costs fewer tokens." },
                     "quality": { "type": "integer", "minimum": 20, "maximum": 100 },
                     "annotate_refs": { "type": "boolean" }
                 },
@@ -776,40 +928,36 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Perform a trusted input action (click, dblclick, hover, fill, type, press_key, scroll, select, set_viewport) using @eN ref or CSS selector.",
+            "description": "Act on the page with real mouse and keyboard input, except that fill and select set the value directly and fire input and change events. Actions fail if the target is missing, disabled, read-only or covered. The result has url if the address changed, focused if the keyboard focus moved, opened_tabs if the action opened any, and dialog if the page now shows an alert, confirm or prompt.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "tab_id": { "type": "integer" },
-                    "action": {
-                        "type": "string",
-                        "enum": ["click", "dblclick", "hover", "fill", "type", "press_key", "scroll", "select", "set_viewport"]
-                    },
-                    "ref": { "type": "string" },
-                    "selector": { "type": "string" },
-                    "text": { "type": "string" },
-                    "key": { "type": "string" },
-                    "submit": { "type": "boolean" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "dx": { "type": "number" },
-                    "dy": { "type": "number" },
-                    "width": { "type": "integer" },
-                    "height": { "type": "integer" }
-                },
+                "properties": with_tab_id(act_properties()),
                 "required": ["tab_id", "action"]
             }
         },
         {
+            "name": "handle_dialog",
+            "description": "Answer the alert, confirm, prompt or 'leave this page?' dialog that a tab shows. The page stands still until then, so other tools refuse the tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer" },
+                    "accept": { "type": "boolean", "description": "true for OK (default), false for Cancel." },
+                    "text": { "type": "string", "description": "What to enter in a prompt." }
+                },
+                "required": ["tab_id"]
+            }
+        },
+        {
             "name": "batch",
-            "description": "Execute multiple act/wait_for steps sequentially in a single round-trip and optionally return a fresh snapshot.",
+            "description": "Execute multiple act/wait_for steps sequentially in a single round-trip and optionally return a fresh snapshot. Steps take the fields of act, or action wait_for with those of wait_for. Stops at the first step that fails (counted from 0) and returns the results of the steps before it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
                     "steps": {
                         "type": "array",
-                        "items": { "type": "object" },
+                        "items": { "type": "object", "properties": step_properties(), "required": ["action"] },
                         "minItems": 1,
                         "maxItems": 30
                     },
@@ -820,7 +968,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "eval_js",
-            "description": "Evaluate JavaScript inside an agent-accessible tab (supports async/await promises).",
+            "description": "Evaluate JavaScript inside an agent-accessible tab and return the value of the last expression. Top-level await works. Elements come back as HTML.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -831,8 +979,18 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_downloads",
+            "description": "List the files that agent tabs downloaded since Edgey started, with their path and status. A file with status needs_user is held back as possibly unsafe until the user keeps it. Use wait_for with download to wait for one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer", "description": "Only downloads from this tab." }
+                }
+            }
+        },
+        {
             "name": "get_console_logs",
-            "description": "Read captured console logs and uncaught exceptions for an agent-accessible tab (last 200 entries).",
+            "description": "Read captured console logs and uncaught exceptions for an agent-accessible tab (last 200 entries, kept across pages; page tells where each came from).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -845,7 +1003,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "get_network_requests",
-            "description": "Read captured network requests/responses/failures for an agent-accessible tab (last 200 entries).",
+            "description": "Read captured network requests/responses/failures for an agent-accessible tab (last 200 entries, kept across pages; page tells where each came from).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -860,335 +1018,458 @@ pub fn mcp_tool_definitions() -> Value {
     ])
 }
 
-pub fn build_snapshot_js(interactive_only: bool) -> String {
-    let only = if interactive_only { "true" } else { "false" };
-    format!(
-        r#"(() => {{
-  const INTERACTIVE_ONLY = {only};
-  const refs = {{}};
-  window.__edgeyRefs = refs;
-  const items = [];
-  let nextId = 1;
-  const seen = new Set();
+fn is_empty(v: &Value) -> bool {
+    v.is_null() || v.as_str() == Some("")
+}
 
-  function isVisible(el) {{
-    const s = getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
-    const r = el.getBoundingClientRect();
-    return r.width > 1 && r.height > 1;
-  }}
+/// Checks a value against the part of a tool's schema that describes it.
+fn check_value(schema: &Value, value: &Value, what: &str, name: &str) -> Result<(), String> {
+    let (fits, kind) = match schema.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        "string" => (value.is_string(), "text"),
+        "integer" => (value.is_i64() || value.is_u64(), "a whole number"),
+        "number" => (value.is_number(), "a number"),
+        "boolean" => (value.is_boolean(), "true or false"),
+        "array" => (value.is_array(), "a list"),
+        "object" => (value.is_object(), "an object"),
+        _ => (true, ""),
+    };
+    if !fits {
+        return Err(format!("{what}: {name} has to be {kind}."));
+    }
+    if let Some(allowed) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !allowed.contains(value) {
+            let list: Vec<&str> = allowed.iter().filter_map(|a| a.as_str()).collect();
+            return Err(format!("{what}: {name} can't be {value}. It has to be one of: {}.", list.join(", ")));
+        }
+    }
+    if let (Some(items), Some(list)) = (schema.get("items"), value.as_array()) {
+        for item in list {
+            check_value(items, item, what, name)?;
+        }
+    }
+    if schema.get("properties").is_some() {
+        check_fields(schema, value, what)?;
+    }
+    Ok(())
+}
 
-  function roleOf(el) {{
-    const r = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (r) return r;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'a' && el.hasAttribute('href')) return 'link';
-    if (tag === 'button') return 'button';
-    if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') return 'combobox';
-    if (tag === 'input') {{
-      const t = (el.getAttribute('type') || 'text').toLowerCase();
-      if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
-      if (t === 'checkbox') return 'checkbox';
-      if (t === 'radio') return 'radio';
-      if (t === 'hidden') return '';
-      return 'textbox';
-    }}
-    if (el.isContentEditable) return 'textbox';
-    if (/^h[1-6]$/.test(tag)) return 'heading';
-    return '';
-  }}
+/// Checks the fields of an object. Nothing is left out quietly: a field that does not exist is an error.
+fn check_fields(schema: &Value, value: &Value, what: &str) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let known = schema.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty);
+    let given = value.as_object().unwrap_or(&empty);
+    for (name, v) in given.iter().filter(|(_, v)| !v.is_null()) {
+        match known.get(name) {
+            Some(field) => check_value(field, v, what, name)?,
+            None if is_empty(v) => {}
+            None => {
+                let list: Vec<&str> = known.keys().map(String::as_str).collect();
+                let list = if list.is_empty() { "nothing".to_string() } else { list.join(", ") };
+                return Err(format!("{what} has no '{name}'. It takes: {list}."));
+            }
+        }
+    }
+    for name in schema.get("required").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|n| n.as_str()) {
+        if given.get(name).is_none_or(Value::is_null) {
+            return Err(format!("{what} needs {name}."));
+        }
+    }
+    Ok(())
+}
 
-  function isInteractive(el, role) {{
-    if (['link','button','textbox','checkbox','radio','combobox','tab','menuitem','switch','option'].includes(role)) return true;
-    const ti = el.getAttribute('tabindex');
-    return ti !== null && ti !== '-1';
-  }}
+/// Checks that an action has what it needs and nothing that it would leave out.
+fn check_action(params: &Value) -> Result<(), String> {
+    let action = params.get("action").and_then(|a| a.as_str()).unwrap_or("");
+    let target = ["ref", "selector", "x", "y"].as_slice();
+    let (own, needed): (&[&str], &[&str]) = match action {
+        "click" | "dblclick" | "right_click" => (&["modifiers"], &[]),
+        "hover" => (&[], &[]),
+        "drag" => (&["to_ref", "to_selector", "to_x", "to_y"], &[]),
+        "fill" | "type" => (&["text", "submit"], &["text"]),
+        "press_key" => (&["key"], &["key"]),
+        "scroll" => (&["dx", "dy"], &[]),
+        "select" => (&["text"], &["text"]),
+        "set_viewport" => (&["width", "height"], &[]),
+        _ => return Ok(()),
+    };
+    let targets = match action {
+        "set_viewport" => &[],
+        "fill" | "type" | "press_key" | "select" => &target[..2],
+        _ => target,
+    };
+    let given = |name: &str| params.get(name).is_some_and(|v| !is_empty(v));
+    for (name, v) in params.as_object().into_iter().flatten() {
+        let fits = matches!(name.as_str(), "action" | "tab_id") || own.contains(&name.as_str()) || targets.contains(&name.as_str());
+        if !fits && !is_empty(v) {
+            let list: Vec<&str> = targets.iter().chain(own).copied().collect();
+            return Err(format!("{action} does not use {name}. It takes: {}.", list.join(", ")));
+        }
+    }
+    for name in needed {
+        if params.get(*name).is_none_or(Value::is_null) {
+            return Err(format!("{action} needs {name}."));
+        }
+    }
+    for (x, y) in [("x", "y"), ("to_x", "to_y"), ("width", "height")] {
+        if given(x) != given(y) {
+            return Err(format!("{action} needs both {x} and {y}, or neither."));
+        }
+    }
+    if given("x") && (given("ref") || given("selector")) {
+        return Err(format!("{action} takes a ref or selector, or a point, not both."));
+    }
+    if action == "drag" {
+        if !given("ref") && !given("selector") && !given("x") {
+            return Err("drag needs what to drag: ref, selector, or x and y.".to_string());
+        }
+        let ends = [given("to_ref") || given("to_selector"), given("to_x")];
+        if ends[0] == ends[1] {
+            return Err("drag needs one place to drop: to_ref, to_selector, or to_x and to_y.".to_string());
+        }
+    }
+    Ok(())
+}
 
-  function labelOf(el) {{
-    const aria = el.getAttribute('aria-label');
-    if (aria && aria.trim()) return aria.trim().slice(0, 120);
-    const lblBy = el.getAttribute('aria-labelledby');
-    if (lblBy) {{
-      const txt = lblBy.split(/\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ').trim();
-      if (txt) return txt.slice(0, 120);
-    }}
-    if (el.labels && el.labels.length) {{
-      const txt = Array.from(el.labels).map(l => l.innerText).join(' ').trim();
-      if (txt) return txt.slice(0, 120);
-    }}
-    const ph = el.getAttribute('placeholder');
-    if (ph && ph.trim()) return ph.trim().slice(0, 120);
-    const title = el.getAttribute('title');
-    if (title && title.trim()) return title.trim().slice(0, 120);
-    const alt = el.getAttribute('alt');
-    if (alt && alt.trim()) return alt.trim().slice(0, 120);
-    const inner = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
-    return inner.slice(0, 120);
-  }}
+/// Checks one condition of a `wait_for`, or the whole of it if it has no `any_of`.
+fn check_condition(params: &Value) -> Result<(), String> {
+    let given = |name: &str| params.get(name).is_some_and(|v| !is_empty(v) && v.as_bool() != Some(false));
+    let page: Vec<&str> = ["selector", "text", "text_gone", "url"].into_iter().filter(|n| given(n)).collect();
+    let alone: Vec<&str> = ["network_idle_ms", "download", "new_tab", "dialog"].into_iter().filter(|n| given(n)).collect();
+    if given("state") && !given("selector") {
+        return Err("wait_for: state needs a selector.".to_string());
+    }
+    match (page.len(), alone.len()) {
+        (0, 0) => Err("wait_for needs a condition, such as text, selector, url or any_of.".to_string()),
+        (_, 0) | (0, 1) => Ok(()),
+        _ => Err(format!("wait_for can't combine {} with other conditions. Use any_of to wait for one of several.", alone[0])),
+    }
+}
 
-  function walk(root) {{
-    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (const el of nodes) {{
-      if (items.length >= 250) break;
-      if (seen.has(el)) continue;
-      seen.add(el);
-      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE' || el.tagName === 'NOSCRIPT') continue;
-      const role = roleOf(el);
-      const inter = isInteractive(el, role);
-      if (inter && isVisible(el)) {{
-        const id = 'e' + (nextId++);
-        refs[id] = el;
-        const r = el.getBoundingClientRect();
-        const entry = {{
-          ref: id,
-          role: role || el.tagName.toLowerCase(),
-          name: labelOf(el),
-          rect: {{ x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }}
-        }};
-        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {{
-          if ((el.type || '').toLowerCase() === 'password') entry.value = '***';
-          else if (el.value) entry.value = String(el.value).slice(0, 80);
-          if (el.type === 'checkbox' || el.type === 'radio') entry.checked = !!el.checked;
-        }}
-        if (el.disabled) entry.disabled = true;
-        if (document.activeElement === el) entry.focused = true;
-        if (el.tagName === 'A' && el.href) entry.href = String(el.href).slice(0, 160);
-        items.push(entry);
-      }} else if (!INTERACTIVE_ONLY && role === 'heading' && isVisible(el)) {{
-        const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-        if (txt) items.push({{ role: el.tagName.toLowerCase(), name: txt }});
-      }} else if (!INTERACTIVE_ONLY && (el.tagName === 'P' || el.tagName === 'LI') && el.children.length === 0 && isVisible(el)) {{
-        const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-        if (txt.length > 3) items.push({{ role: 'text', name: txt }});
-      }}
-      if (el.shadowRoot) walk(el.shadowRoot);
-    }}
-  }}
-  walk(document);
-  return {{
-    title: document.title || '',
-    url: location.href || '',
-    viewport: {{ w: window.innerWidth, h: window.innerHeight }},
-    items
-  }};
-}})()"#
-    )
+fn check_wait(params: &Value) -> Result<(), String> {
+    let Some(list) = params.get("any_of").and_then(|a| a.as_array()) else {
+        return check_condition(params);
+    };
+    if list.is_empty() {
+        return Err("wait_for: any_of is empty.".to_string());
+    }
+    let mut rest = params.clone();
+    if let Some(rest) = rest.as_object_mut() {
+        rest.retain(|k, v| !matches!(k.as_str(), "any_of" | "timeout_ms" | "tab_id" | "action") && !is_empty(v));
+        if let Some(name) = rest.keys().next() {
+            return Err(format!("wait_for: put {name} inside any_of."));
+        }
+    }
+    list.iter().try_for_each(check_condition)
+}
+
+/// Checks the arguments of a tool before anything is done.
+pub fn check_arguments(tool: &str, args: &Value) -> Result<(), String> {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    let tools = TOOLS.get_or_init(mcp_tool_definitions);
+    let Some(def) = tools.as_array().into_iter().flatten().find(|t| t["name"] == tool) else {
+        return Ok(());
+    };
+    let given = |name: &str| args.get(name).is_some_and(|v| !is_empty(v));
+    if tool == "batch" {
+        // Checked one by one below, to tell which step is wrong.
+        let mut schema = def["inputSchema"].clone();
+        schema["properties"]["steps"]["items"] = json!({ "type": "object" });
+        check_fields(&schema, args, tool)?;
+        for (i, step) in args["steps"].as_array().into_iter().flatten().enumerate() {
+            check_step(&def["inputSchema"]["properties"]["steps"]["items"], step, args.get("tab_id"))
+                .map_err(|e| format!("Batch step {i}: {e}"))?;
+        }
+        return Ok(());
+    }
+    check_fields(&def["inputSchema"], args, tool)?;
+    match tool {
+        "act" => check_action(args),
+        "wait_for" => check_wait(args),
+        "navigate" if given("url") == given("action") => Err("navigate needs a url or an action, and not both.".to_string()),
+        "navigate" if given("skip_cache") && args["action"] != "reload" => Err("navigate: skip_cache is only for reload.".to_string()),
+        "find" if !given("text") && !given("role") => Err("find needs text or role.".to_string()),
+        "screenshot" if [given("target"), given("region"), args["full_page"] == true].iter().filter(|g| **g).count() > 1 => {
+            Err("screenshot takes only one of target, region and full_page.".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_step(schema: &Value, step: &Value, tab_id: Option<&Value>) -> Result<(), String> {
+    let mut step = step.clone();
+    if let Some(fields) = step.as_object_mut() {
+        if fields.get("tab_id").is_some_and(|id| Some(id) != tab_id) {
+            return Err("all steps work in the tab of the batch.".to_string());
+        }
+        fields.remove("tab_id");
+        // Also accepted: { "wait_for": { ... } }
+        if let Some(inner) = fields.remove("wait_for").filter(Value::is_object) {
+            step = inner;
+            step["action"] = "wait_for".into();
+        }
+    }
+    let what = step.get("action").and_then(|a| a.as_str()).unwrap_or("The step").to_string();
+    check_fields(schema, &step, &what)?;
+    if what != "wait_for" {
+        return check_action(&step);
+    }
+    let known = wait_properties();
+    if let Some(name) = step.as_object().into_iter().flatten().find(|(k, v)| *k != "action" && known.get(k).is_none() && !is_empty(v)) {
+        return Err(format!("wait_for does not use {}.", name.0));
+    }
+    check_wait(&step)
+}
+
+/// The site as it is stored in the list of sites that AI apps stay away from.
+pub fn clean_site(raw: &str) -> Option<String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    let raw = raw.strip_prefix("*.").unwrap_or(&raw);
+    let url = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
+    let host = Url::parse(&url).ok()?.host_str()?.trim_end_matches('.').to_string();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the address is on one of the sites, or on a subdomain of one.
+pub fn is_site_blocked(url: &str, sites: &[String]) -> bool {
+    if sites.is_empty() {
+        return false;
+    }
+    let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())) else {
+        return false;
+    };
+    sites.iter().any(|s| host == *s || host.strip_suffix(s.as_str()).is_some_and(|rest| rest.ends_with('.')))
+}
+
+/// Tabs whose next right click comes from an agent. Edgey's own menu would open on the user's screen.
+static RIGHT_CLICKS: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+
+pub fn expect_right_click(tab_id: u64) {
+    if let Ok(mut c) = RIGHT_CLICKS.lock() {
+        c.retain(|(id, at)| *id != tab_id && at.elapsed() < Duration::from_secs(5));
+        c.push((tab_id, Instant::now()));
+    }
+}
+
+/// Whether the menu that is about to open is the agent's, so that it should stay closed.
+pub fn is_agent_menu(tab_id: u64) -> bool {
+    let fresh = |(id, at): &(u64, Instant)| *id == tab_id && at.elapsed() < Duration::from_secs(3);
+    RIGHT_CLICKS.lock().is_ok_and(|c| c.iter().any(fresh))
+}
+
+const PAGE_JS: &str = include_str!("../assets/agent.js");
+
+/// Calls one of the functions in `assets/agent.js` in the page.
+fn page_call(name: &str, args: &[Value]) -> String {
+    let args = args.iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+    format!("(\n{PAGE_JS}).{name}({args})")
+}
+
+fn clean_ref(ref_id: Option<&str>) -> &str {
+    ref_id.unwrap_or("").trim().trim_start_matches('@')
+}
+
+fn clean_selector(selector: Option<&str>) -> &str {
+    selector.unwrap_or("").trim()
+}
+
+/// `base` is the first ref number that no page in the tab has used yet.
+pub fn build_snapshot_js(controls: bool, within: &str, on_screen: bool, start: u64, base: u64) -> String {
+    page_call("snapshot", &[json!({
+        "controls": controls, "within": within.trim(), "onScreen": on_screen, "start": start, "base": base,
+    })])
+}
+
+pub fn build_find_js(text: &str, role: &str, within: &str, limit: u64, base: u64) -> String {
+    page_call("search", &[json!({
+        "text": text, "role": role, "within": within.trim(), "limit": limit, "base": base,
+    })])
+}
+
+/// Tells what an action left behind, once the page had a moment to react.
+pub fn build_settled_js() -> String {
+    page_call("settled", &[])
+}
+
+pub fn build_picture_area_js(target: &str, region: &Value, full_page: bool) -> String {
+    page_call("pictureArea", &[json!(target.trim()), region.clone(), json!(full_page)])
+}
+
+/// Where to pick up and drop something, from the arguments of `act`.
+pub fn build_drag_points_js(params: &Value) -> String {
+    let end = |prefix: &str| {
+        let text = |k: &str| params.get(format!("{prefix}{k}")).and_then(|v| v.as_str());
+        let num = |k: &str| params.get(format!("{prefix}{k}")).and_then(|v| v.as_f64());
+        json!({ "ref": clean_ref(text("ref")), "sel": clean_selector(text("selector")), "x": num("x"), "y": num("y") })
+    };
+    page_call("dragPoints", &[end(""), end("to_")])
+}
+
+pub fn build_menu_watch_js(start: bool) -> String {
+    page_call("menuWatch", &[json!(start)])
+}
+
+pub fn build_drop_watch_js(start: bool) -> String {
+    page_call("dropWatch", &[json!(start)])
+}
+
+/// A function for the value it is called on: a copy that survives as JSON. `safe` is for logged
+/// values, see `plain` in `assets/agent.js`.
+pub fn build_plain_value_js(safe: bool) -> String {
+    format!("function() {{ return (\n{PAGE_JS}).plain(this, {safe}); }}")
+}
+
+pub fn build_tall_page_js() -> String {
+    page_call("tallPage", &[])
+}
+
+fn snapshot_line(item: &Value) -> String {
+    use std::fmt::Write;
+    let text = |v: &Value, k: &str| v.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let level = item.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let mut line = "  ".repeat(level);
+    let (role, name) = (text(item, "role"), text(item, "name"));
+    if let Some(r) = item.get("ref").and_then(|v| v.as_str()) {
+        let _ = write!(line, "[{r}] {role}");
+        if !name.is_empty() {
+            let _ = write!(line, " \"{name}\"");
+        }
+        if let Some(t) = item.get("type").and_then(|v| v.as_str()) {
+            let _ = write!(line, " type={t}");
+        }
+        if let Some(v) = item.get("value").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+            let _ = write!(line, " value=\"{v}\"");
+        }
+        for (key, yes, no) in [
+            ("checked", " checked", " unchecked"),
+            ("expanded", " expanded", " collapsed"),
+            ("selected", " selected", ""),
+            ("focused", " focused", ""),
+            ("disabled", " disabled", ""),
+            ("readonly", " read-only", ""),
+            ("transparent", " see-through", ""),
+            ("off", " off-screen", ""),
+        ] {
+            if let Some(on) = item.get(key).and_then(|v| v.as_bool()) {
+                line.push_str(if on { yes } else { no });
+            }
+        }
+        let href = text(item, "href");
+        if !href.is_empty() {
+            let _ = write!(line, " -> {href}");
+        }
+        if let Some(area) = item.get("area").and_then(|v| v.as_str()) {
+            let _ = write!(line, " (from another site, so its contents aren't listed: take a screenshot and use x/y; it is at {area})");
+        }
+    } else {
+        let _ = write!(line, "{role}: {name}");
+    }
+    line
+}
+
+/// The answer of `find`.
+pub fn format_find_text(val: &Value) -> String {
+    let empty = Vec::new();
+    let items = val.get("items").and_then(|v| v.as_array()).unwrap_or(&empty);
+    let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut out = match total {
+        0 => "No matches.".to_string(),
+        n if n as usize > items.len() => format!("{n} matches, the best {}:", items.len()),
+        1 => "1 match:".to_string(),
+        n => format!("{n} matches:"),
+    };
+    for item in items {
+        out.push('\n');
+        out.push_str(&snapshot_line(item));
+    }
+    out
 }
 
 pub fn format_snapshot_text(val: &Value, max_chars: usize) -> String {
     use std::fmt::Write;
-    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let mut out = format!("Page: {title} ({url})\n");
-    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-        if items.is_empty() {
-            out.push_str("(no interactive elements found)\n");
+    let text = |v: &Value, k: &str| v.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut out = format!("Page: {} ({})\n", text(val, "title"), text(val, "url"));
+    let empty = Vec::new();
+    let items = val.get("items").and_then(|v| v.as_array()).unwrap_or(&empty);
+    let start = val.get("start").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if items.is_empty() {
+        out.push_str(if start > 0 { "(nothing more)\n" } else { "(no interactive elements found)\n" });
+    }
+    for (i, item) in items.iter().enumerate() {
+        let mut line = snapshot_line(item);
+        line.push('\n');
+        if out.len() + line.len() > max_chars {
+            let _ = writeln!(out, "... (truncated: {} more items; pass start: {} for the rest)", items.len() - i, start + i);
+            return out;
         }
-        for item in items {
-            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("node");
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(r) = item.get("ref").and_then(|v| v.as_str()) {
-                let mut line = format!("[{r}] {role}");
-                if !name.is_empty() {
-                    let _ = write!(line, " \"{name}\"");
-                }
-                if let Some(val_s) = item.get("value").and_then(|v| v.as_str()) {
-                    let _ = write!(line, " value=\"{val_s}\"");
-                }
-                if item.get("checked").and_then(|v| v.as_bool()) == Some(true) {
-                    line.push_str(" checked");
-                }
-                if item.get("focused").and_then(|v| v.as_bool()) == Some(true) {
-                    line.push_str(" focused");
-                }
-                if item.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
-                    line.push_str(" disabled");
-                }
-                if let Some(href) = item.get("href").and_then(|v| v.as_str()) {
-                    let _ = write!(line, " -> {href}");
-                }
-                line.push('\n');
-                if out.len() + line.len() > max_chars {
-                    out.push_str("... (truncated)\n");
-                    break;
-                }
-                out.push_str(&line);
-            } else {
-                let line = format!("{role}: {name}\n");
-                if out.len() + line.len() > max_chars {
-                    out.push_str("... (truncated)\n");
-                    break;
-                }
-                out.push_str(&line);
-            }
-        }
+        out.push_str(&line);
+    }
+    if val.get("more").and_then(|v| v.as_bool()) == Some(true) {
+        let _ = writeln!(out, "... (the page has more; pass start: {} for the rest)", start + items.len());
     }
     out
 }
 
 pub fn build_extract_markdown_js(max_chars: usize) -> String {
-    format!(
-        r#"(() => {{
-  const root = document.querySelector('article, main, [role="main"]') || document.body;
-  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','IFRAME','NAV','FOOTER','ASIDE']);
-  function walk(node) {{
-    if (!node) return '';
-    if (node.nodeType === 3) return node.nodeValue || '';
-    if (node.nodeType !== 1) return '';
-    const tag = node.tagName;
-    if (SKIP.has(tag)) return '';
-    const children = () => Array.from(node.childNodes).map(walk).join('');
-    if (/^H[1-6]$/.test(tag)) {{
-      const lvl = parseInt(tag[1], 10);
-      return '\n' + '#'.repeat(lvl) + ' ' + children().trim() + '\n\n';
-    }}
-    if (tag === 'P' || tag === 'DIV' || tag === 'SECTION') {{
-      const inner = children().trim();
-      return inner ? inner + '\n\n' : '';
-    }}
-    if (tag === 'BR') return '\n';
-    if (tag === 'LI') return '- ' + children().trim() + '\n';
-    if (tag === 'UL' || tag === 'OL') return children() + '\n';
-    if (tag === 'PRE') return '\n```\n' + (node.innerText || '').trim() + '\n```\n\n';
-    if (tag === 'CODE') return '`' + (node.innerText || '') + '`';
-    if (tag === 'A' && node.href) {{
-      const txt = children().trim() || node.href;
-      return '[' + txt + '](' + node.href + ')';
-    }}
-    return children();
-  }}
-  const md = ('# ' + (document.title || '') + '\nURL: ' + location.href + '\n\n' + walk(root))
-    .replace(/\n{{3,}}/g, '\n\n')
-    .trim();
-  const limit = {max_chars};
-  return md.length > limit ? md.slice(0, limit) + '\n\n... (truncated)' : md;
-}})()"#
-    )
+    page_call("markdown", &[json!(max_chars)])
 }
 
 pub fn build_annotate_refs_js(show: bool) -> String {
-    if !show {
-        return "(() => { const el = document.getElementById('__edgey-som-overlay'); if (el) el.remove(); return true; })()".to_string();
-    }
-    r#"(() => {
-  const existing = document.getElementById('__edgey-som-overlay');
-  if (existing) existing.remove();
-  const box = document.createElement('div');
-  box.id = '__edgey-som-overlay';
-  box.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-  const refs = window.__edgeyRefs || {};
-  for (const [id, el] of Object.entries(refs)) {
-    if (!el || !el.getBoundingClientRect) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > window.innerHeight) continue;
-    const badge = document.createElement('div');
-    badge.textContent = '@' + id;
-    badge.style.cssText = `position:fixed;left:${Math.max(0, r.left)}px;top:${Math.max(0, r.top)}px;padding:1px 4px;background:#0f172a;color:#f8fafc;border:1px solid #cbd5e1;border-radius:3px;font:600 10px/12px monospace;`;
-    box.appendChild(badge);
-  }
-  document.documentElement.appendChild(box);
-  return true;
-})()"#
-        .to_string()
+    page_call("annotate", &[json!(show)])
 }
 
-pub fn build_resolve_target_js(ref_id: Option<&str>, selector: Option<&str>) -> String {
-    let ref_json = serde_json::to_string(ref_id.unwrap_or("").trim().trim_start_matches('@')).unwrap_or_else(|_| "\"\"".to_string());
-    let sel_json = serde_json::to_string(selector.unwrap_or("").trim()).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(() => {{
-  const refKey = {ref_json};
-  const sel = {sel_json};
-  let el = null;
-  if (refKey) el = (window.__edgeyRefs || {{}})[refKey] || null;
-  if (!el && sel) el = document.querySelector(sel);
-  if (!el) return {{ ok: false, error: refKey ? ('Ref @' + refKey + ' not found. Run snapshot again.') : ('Selector not found: ' + sel) }};
-  try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
-  const r = el.getBoundingClientRect();
-  const rawLbl = (el.getAttribute('aria-label') || (el.tagName === 'SELECT' ? '' : el.innerText) || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
-  const label = rawLbl.slice(0, 36);
-  return {{
-    ok: true,
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
-    rx: Math.round(r.left),
-    ry: Math.round(r.top),
-    rw: Math.round(r.width),
-    rh: Math.round(r.height),
-    label,
-    tag: el.tagName.toLowerCase(),
-    isInput: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
-  }};
-}})()"#
-    )
+/// How an action uses its target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TargetUse {
+    /// The mouse must reach it, and it must be enabled.
+    Click,
+    /// The mouse must reach it.
+    Hover,
+    /// A script uses it, so it only has to exist.
+    Script,
+}
+
+pub fn build_resolve_target_js(ref_id: Option<&str>, selector: Option<&str>, target_use: TargetUse) -> String {
+    let mode = match target_use {
+        TargetUse::Click => "click",
+        TargetUse::Hover => "hover",
+        TargetUse::Script => "any",
+    };
+    page_call("locate", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(mode)])
+}
+
+pub fn build_point_in_view_js(x: f64, y: f64) -> String {
+    page_call("pointInView", &[json!(x), json!(y)])
+}
+
+/// Gives the target the keyboard. Without a target it only tells whether a field has it.
+pub fn build_focus_js(ref_id: Option<&str>, selector: Option<&str>, typing: bool) -> String {
+    page_call("focus", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(typing)])
+}
+
+pub fn build_scroll_js(
+    ref_id: Option<&str>,
+    selector: Option<&str>,
+    point: Option<(f64, f64)>,
+    (dx, dy): (f64, f64),
+) -> String {
+    page_call("scroll", &[
+        json!(clean_ref(ref_id)),
+        json!(clean_selector(selector)),
+        json!(point.map(|p| p.0)),
+        json!(point.map(|p| p.1)),
+        json!(dx),
+        json!(dy),
+    ])
 }
 
 /// Fills a field. With `typed`, short text appears letter by letter, as if someone typed it.
 pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str, typed: bool) -> String {
-    let ref_json = serde_json::to_string(ref_id.unwrap_or("").trim().trim_start_matches('@')).unwrap_or_else(|_| "\"\"".to_string());
-    let sel_json = serde_json::to_string(selector.unwrap_or("").trim()).unwrap_or_else(|_| "\"\"".to_string());
-    let txt_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(async () => {{
-  const refKey = {ref_json};
-  const sel = {sel_json};
-  const value = {txt_json};
-  let el = refKey ? (window.__edgeyRefs || {{}})[refKey] : null;
-  if (!el && sel) el = document.querySelector(sel);
-  if (!el) return {{ ok: false, error: 'Target element not found.' }};
-  el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-  el.focus();
-  const set = (v) => {{
-    if (el.isContentEditable) {{
-      el.innerText = v;
-    }} else {{
-      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) setter.call(el, v); else el.value = v;
-    }}
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  }};
-  // Fields such as dates reject half a value, so only plain text is typed.
-  const plain = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['text', 'search', 'email', 'url', 'tel', 'password'].includes(el.type));
-  if ({typed} && plain && value.length > 1 && value.length <= 80) {{
-    // Goes by the clock, not by the number of ticks: a covered window gets very few of those.
-    const total = Math.min(value.length * 25, 600), start = performance.now();
-    let shown = 0, spent = 0;
-    while (el.isConnected && (spent = performance.now() - start) < total) {{
-      const n = Math.floor(spent / total * value.length);
-      if (n > shown) set(value.slice(0, shown = n));
-      await new Promise(r => setTimeout(r, 20));
-    }}
-    if (!el.isConnected) return {{ ok: false, error: 'The page replaced the field while it was being filled. Run snapshot again.' }};
-  }}
-  set(value);
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return {{ ok: true }};
-}})()"#
-    )
+    page_call("fill", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(text), json!(typed)])
 }
 
 pub fn build_select_js(ref_id: Option<&str>, selector: Option<&str>, value: &str) -> String {
-    let ref_json = serde_json::to_string(ref_id.unwrap_or("").trim().trim_start_matches('@')).unwrap_or_else(|_| "\"\"".to_string());
-    let sel_json = serde_json::to_string(selector.unwrap_or("").trim()).unwrap_or_else(|_| "\"\"".to_string());
-    let val_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(() => {{
-  const refKey = {ref_json};
-  const sel = {sel_json};
-  const target = {val_json};
-  let el = refKey ? (window.__edgeyRefs || {{}})[refKey] : null;
-  if (!el && sel) el = document.querySelector(sel);
-  if (!el || el.tagName !== 'SELECT') return {{ ok: false, error: 'Select element not found.' }};
-  const opt = Array.from(el.options).find(o => o.value === target || o.text.trim() === target);
-  if (!opt) return {{ ok: false, error: 'Option not found: ' + target }};
-  el.value = opt.value;
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  return {{ ok: true, value: opt.value }};
-}})()"#
-    )
+    page_call("select", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(value)])
 }
 
 /// How long the agent's cursor takes to reach its next target.
@@ -1435,35 +1716,21 @@ pub fn build_remove_agent_visual_js() -> String {
     "(() => { const el = document.getElementById('__edgey-agent-hud'); if (el) el.remove(); delete window.__edgeyAgentHud; return true; })()".to_string()
 }
 
-pub fn build_wait_for_js(selector: Option<&str>, text: Option<&str>, timeout_ms: u64) -> String {
-    let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
-    let txt_json = serde_json::to_string(text.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
-    format!(
-        r#"(new Promise((resolve) => {{
-  const sel = {sel_json};
-  const txt = {txt_json};
-  const timeoutMs = {timeout_ms};
-  function check() {{
-    const selOk = !sel || !!document.querySelector(sel);
-    const txtOk = !txt || ((document.body?.innerText || '').includes(txt));
-    return selOk && txtOk;
-  }}
-  if (check()) {{ resolve({{ ok: true }}); return; }}
-  let done = false;
-  const finish = (res) => {{
-    if (done) return;
-    done = true;
-    observer.disconnect();
-    clearInterval(iv);
-    clearTimeout(to);
-    resolve(res);
-  }};
-  const observer = new MutationObserver(() => {{ if (check()) finish({{ ok: true }}); }});
-  observer.observe(document.documentElement || document, {{ childList: true, subtree: true, characterData: true }});
-  const iv = setInterval(() => {{ if (check()) finish({{ ok: true }}); }}, 150);
-  const to = setTimeout(() => finish({{ ok: false, error: 'Timed out waiting for condition after ' + timeoutMs + 'ms.' }}), timeoutMs);
-}}))"#
-    )
+/// Waits for one of the conditions, each with its number in `index`.
+pub fn build_wait_for_js(conditions: &[Value], timeout_ms: u64) -> String {
+    page_call("waitFor", &[json!(conditions), json!(timeout_ms)])
+}
+
+/// The keys held during a click, as the engine counts them.
+pub fn modifier_bits(modifiers: Option<&Value>) -> i32 {
+    let bit = |m: &Value| match m.as_str().unwrap_or("") {
+        "Alt" => 1,
+        "Control" => 2,
+        "Meta" => 4,
+        "Shift" => 8,
+        _ => 0,
+    };
+    modifiers.and_then(|m| m.as_array()).into_iter().flatten().fold(0, |all, m| all | bit(m))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1475,66 +1742,133 @@ pub struct KeySpec {
     pub text: Option<String>,
 }
 
+/// The key that types this character on a US keyboard: its code, its number and whether it needs Shift.
+fn char_key(ch: char) -> Option<(String, i32, bool)> {
+    if ch.is_ascii_alphabetic() {
+        let up = ch.to_ascii_uppercase();
+        return Some((format!("Key{up}"), up as i32, ch.is_ascii_uppercase()));
+    }
+    if ch.is_ascii_digit() {
+        return Some((format!("Digit{ch}"), ch as i32, false));
+    }
+    if let Some(n) = ")!@#$%^&*(".find(ch) {
+        return Some((format!("Digit{n}"), 48 + n as i32, true));
+    }
+    const KEYS: [(char, char, &str, i32); 11] = [
+        (';', ':', "Semicolon", 186),
+        ('=', '+', "Equal", 187),
+        (',', '<', "Comma", 188),
+        ('-', '_', "Minus", 189),
+        ('.', '>', "Period", 190),
+        ('/', '?', "Slash", 191),
+        ('`', '~', "Backquote", 192),
+        ('[', '{', "BracketLeft", 219),
+        ('\\', '|', "Backslash", 220),
+        (']', '}', "BracketRight", 221),
+        ('\'', '"', "Quote", 222),
+    ];
+    KEYS.iter()
+        .find(|k| k.0 == ch || k.1 == ch)
+        .map(|k| (k.2.to_string(), k.3, k.1 == ch))
+}
+
+/// The key press that types this character, or `None` if a US keyboard has no key for it.
+pub fn key_for_char(ch: char) -> Option<KeySpec> {
+    match ch {
+        '\n' => return parse_key_spec("Enter").ok(),
+        ' ' => return parse_key_spec("Space").ok(),
+        _ => {}
+    }
+    let (code, vk, shift) = char_key(ch)?;
+    let modifiers = if shift { 8 } else { 0 };
+    Some(KeySpec { modifiers, key: ch.to_string(), code, vk, text: Some(ch.to_string()) })
+}
+
 /// Parses key combos like `"Enter"`, `"Tab"`, `"Ctrl+A"`, `"Shift+Tab"` for CDP `Input.dispatchKeyEvent`.
-pub fn parse_key_spec(spec: &str) -> KeySpec {
+pub fn parse_key_spec(spec: &str) -> Result<KeySpec, String> {
     let mut modifiers = 0i32;
     let mut key_part = "";
-    for part in spec.split('+') {
-        let p = part.trim();
-        match p.to_ascii_lowercase().as_str() {
-            "alt" => modifiers |= 1,
-            "ctrl" | "control" => modifiers |= 2,
-            "meta" | "cmd" | "win" => modifiers |= 4,
-            "shift" => modifiers |= 8,
-            _ => key_part = p,
-        }
+    let mut alone = "";
+    // The plus key itself: "+" or "Ctrl++".
+    let (spec_mods, plus) = match spec.trim().strip_suffix('+') {
+        Some(rest) => (rest, true),
+        None => (spec, false),
+    };
+    let unknown = || {
+        format!("Unknown key '{spec}'. Use a character, a name such as Enter, Tab, Escape, Backspace, Delete, Space, Home, End, PageUp, PageDown, ArrowDown or F5, or a combination such as Control+A.")
+    };
+    for part in spec_mods.split('+') {
+        let p = if part == " " { part } else { part.trim() };
+        let (bit, name) = match p.to_ascii_lowercase().as_str() {
+            "alt" => (1, "Alt"),
+            "ctrl" | "control" => (2, "Control"),
+            "meta" | "cmd" | "win" => (4, "Meta"),
+            "shift" => (8, "Shift"),
+            "" => continue,
+            _ if key_part.is_empty() && !plus => {
+                key_part = p;
+                continue;
+            }
+            _ => return Err(unknown()),
+        };
+        modifiers |= bit;
+        alone = name;
+    }
+    if plus {
+        key_part = "+";
     }
 
-    let (key, code, vk, text) = match key_part.to_ascii_lowercase().as_str() {
-        "enter" | "return" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
-        "tab" => ("Tab".into(), "Tab".into(), 9, None),
-        "escape" | "esc" => ("Escape".into(), "Escape".into(), 27, None),
-        "backspace" => ("Backspace".into(), "Backspace".into(), 8, None),
-        "delete" | "del" => ("Delete".into(), "Delete".into(), 46, None),
+    let named = |key: &str, vk: i32, text: Option<&str>| (key.to_string(), key.to_string(), vk, text.map(str::to_string));
+    let lower = key_part.to_ascii_lowercase();
+    let (key, code, vk, text) = match lower.as_str() {
+        "" => match alone {
+            "Shift" => ("Shift".into(), "ShiftLeft".into(), 16, None),
+            "Control" => ("Control".into(), "ControlLeft".into(), 17, None),
+            "Alt" => ("Alt".into(), "AltLeft".into(), 18, None),
+            "Meta" => ("Meta".into(), "MetaLeft".into(), 91, None),
+            _ => return Err(unknown()),
+        },
+        "enter" | "return" => named("Enter", 13, Some("\r")),
+        "tab" => named("Tab", 9, None),
+        "escape" | "esc" => named("Escape", 27, None),
+        "backspace" => named("Backspace", 8, None),
+        "delete" | "del" => named("Delete", 46, None),
+        "insert" | "ins" => named("Insert", 45, None),
         "space" | " " => (" ".into(), "Space".into(), 32, Some(" ".into())),
-        "arrowup" | "up" => ("ArrowUp".into(), "ArrowUp".into(), 38, None),
-        "arrowdown" | "down" => ("ArrowDown".into(), "ArrowDown".into(), 40, None),
-        "arrowleft" | "left" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None),
-        "arrowright" | "right" => ("ArrowRight".into(), "ArrowRight".into(), 39, None),
-        "home" => ("Home".into(), "Home".into(), 36, None),
-        "end" => ("End".into(), "End".into(), 35, None),
-        "pageup" => ("PageUp".into(), "PageUp".into(), 33, None),
-        "pagedown" => ("PageDown".into(), "PageDown".into(), 34, None),
+        "arrowup" | "up" => named("ArrowUp", 38, None),
+        "arrowdown" | "down" => named("ArrowDown", 40, None),
+        "arrowleft" | "left" => named("ArrowLeft", 37, None),
+        "arrowright" | "right" => named("ArrowRight", 39, None),
+        "home" => named("Home", 36, None),
+        "end" => named("End", 35, None),
+        "pageup" => named("PageUp", 33, None),
+        "pagedown" => named("PageDown", 34, None),
+        "contextmenu" => named("ContextMenu", 93, None),
         s => {
-            let mut chars = s.chars();
+            let mut chars = key_part.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let vk = ch.to_ascii_uppercase() as i32;
-                let code = if ch.is_ascii_alphabetic() {
-                    format!("Key{}", ch.to_ascii_uppercase())
-                } else if ch.is_ascii_digit() {
-                    format!("Digit{ch}")
-                } else {
-                    String::new()
-                };
-                let txt = if modifiers & (2 | 4) == 0 {
-                    Some(key_part.to_string())
-                } else {
-                    None
-                };
-                (key_part.to_string(), code, vk, txt)
+                let ch = if modifiers & 8 != 0 { ch.to_ascii_uppercase() } else { ch };
+                let (code, vk, shift) = char_key(ch).unwrap_or_default();
+                // Shortcuts such as Ctrl+A name the letter, not a wish for Shift.
+                if shift && modifiers & 7 == 0 {
+                    modifiers |= 8;
+                }
+                (ch.to_string(), code, vk, (modifiers & 7 == 0).then(|| ch.to_string()))
+            } else if let Some(n) = s.strip_prefix('f').and_then(|n| n.parse::<i32>().ok()).filter(|n| (1..=24).contains(n)) {
+                named(&format!("F{n}"), 111 + n, None)
             } else {
-                (key_part.to_string(), key_part.to_string(), 0, None)
+                return Err(unknown());
             }
         }
     };
 
-    KeySpec {
+    Ok(KeySpec {
         modifiers,
         key,
         code,
         vk,
         text,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1572,7 +1906,8 @@ mod tests {
             "items": [
                 { "ref": "e1", "role": "textbox", "name": "Search", "focused": true },
                 { "ref": "e2", "role": "button", "name": "Submit" },
-                { "ref": "e3", "role": "link", "name": "Docs", "href": "https://docs.rs" }
+                { "ref": "e3", "role": "link", "name": "Docs", "href": "https://docs.rs" },
+                { "ref": "e4", "level": 1, "role": "checkbox", "name": "Agree", "checked": false }
             ]
         });
         let text = format_snapshot_text(&val, 4096);
@@ -1580,26 +1915,98 @@ mod tests {
         assert!(text.contains("[e1] textbox \"Search\" focused"));
         assert!(text.contains("[e2] button \"Submit\""));
         assert!(text.contains("[e3] link \"Docs\" -> https://docs.rs"));
+        assert!(text.contains("\n  [e4] checkbox \"Agree\" unchecked"));
+        assert!(format_snapshot_text(&val, 80).contains("3 more items; pass start: 1"));
+        let found = format_find_text(&json!({ "total": 12, "items": [{ "ref": "e7", "role": "button", "name": "Buy", "off": true }] }));
+        assert_eq!(found, "12 matches, the best 1:\n[e7] button \"Buy\" off-screen");
     }
 
     #[test]
     fn parses_key_specs_with_modifiers() {
-        let enter = parse_key_spec("Enter");
+        let enter = parse_key_spec("Enter").unwrap();
         assert_eq!(enter.vk, 13);
         assert_eq!(enter.modifiers, 0);
         assert_eq!(enter.text.as_deref(), Some("\r"));
 
-        let ctrl_a = parse_key_spec("Ctrl+A");
+        let ctrl_a = parse_key_spec("Ctrl+A").unwrap();
         assert_eq!(ctrl_a.modifiers, 2);
         assert_eq!(ctrl_a.code, "KeyA");
         assert_eq!(ctrl_a.text, None);
+
+        assert_eq!(parse_key_spec("f5").unwrap().vk, 116);
+        assert_eq!(parse_key_spec("Shift").unwrap().code, "ShiftLeft");
+        assert_eq!(parse_key_spec("Ctrl++").unwrap().code, "Equal");
+        assert_eq!(parse_key_spec("+").unwrap().text.as_deref(), Some("+"));
+        for bad in ["Bogus", "", "a+b", "F99"] {
+            assert!(parse_key_spec(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn exposes_all_16_mcp_tools() {
+    fn characters_use_their_own_key() {
+        // The number of '.' as a character is the Delete key.
+        let dot = parse_key_spec(".").unwrap();
+        assert_eq!((dot.vk, dot.code.as_str(), dot.modifiers), (190, "Period", 0));
+        let percent = key_for_char('%').unwrap();
+        assert_eq!((percent.vk, percent.code.as_str(), percent.modifiers), (53, "Digit5", 8));
+        assert_eq!(key_for_char('Q').unwrap().modifiers, 8);
+        assert_eq!(key_for_char('\n').unwrap().key, "Enter");
+        assert!(key_for_char('é').is_none());
+    }
+
+    #[test]
+    fn exposes_all_22_mcp_tools() {
         let tools = mcp_tool_definitions();
         let arr = tools.as_array().expect("tools array");
-        assert_eq!(arr.len(), 16);
+        assert_eq!(arr.len(), 22);
+    }
+
+    #[test]
+    fn refuses_arguments_that_would_be_left_out() {
+        let ok = |tool: &str, args: Value| check_arguments(tool, &args).unwrap_or_else(|e| panic!("{tool} {args}: {e}"));
+        let bad = |tool: &str, args: Value, part: &str| {
+            let e = check_arguments(tool, &args).expect_err(&format!("{tool} {args}"));
+            assert!(e.contains(part), "{tool} {args}: {e}");
+        };
+        ok("act", json!({ "tab_id": 1, "action": "click", "ref": "e1", "text": null, "key": "", "modifiers": ["Control"] }));
+        bad("act", json!({ "tab_id": 1, "action": "click", "ref": "e1", "text": "x" }), "click does not use text");
+        bad("act", json!({ "tab_id": 1, "action": "click", "button": "left" }), "has no 'button'");
+        bad("act", json!({ "tab_id": 1, "action": "tap" }), "one of: click");
+        bad("act", json!({ "tab_id": "1", "action": "click" }), "whole number");
+        bad("act", json!({ "action": "click" }), "needs tab_id");
+        bad("act", json!({ "tab_id": 1, "action": "click", "x": 5 }), "both x and y");
+        bad("act", json!({ "tab_id": 1, "action": "click", "x": 5, "y": 5, "ref": "e1" }), "not both");
+        ok("act", json!({ "tab_id": 1, "action": "fill", "ref": "e1", "text": "" }));
+        bad("act", json!({ "tab_id": 1, "action": "fill", "ref": "e1" }), "fill needs text");
+        ok("act", json!({ "tab_id": 1, "action": "drag", "ref": "e1", "to_x": 1, "to_y": 2.5 }));
+        bad("act", json!({ "tab_id": 1, "action": "drag", "ref": "e1" }), "place to drop");
+        ok("wait_for", json!({ "tab_id": 1, "selector": "#a", "state": "hidden", "url": "/b" }));
+        ok("wait_for", json!({ "tab_id": 1, "any_of": [{ "text": "a" }, { "download": true }], "timeout_ms": 500 }));
+        bad("wait_for", json!({ "tab_id": 1 }), "needs a condition");
+        bad("wait_for", json!({ "tab_id": 1, "text": "a", "download": true }), "can't combine download");
+        bad("wait_for", json!({ "tab_id": 1, "text": "a", "any_of": [{ "text": "b" }] }), "inside any_of");
+        bad("wait_for", json!({ "tab_id": 1, "any_of": [{ "txt": "b" }] }), "has no 'txt'");
+        ok("batch", json!({ "tab_id": 1, "steps": [{ "action": "click", "ref": "e1" }, { "action": "wait_for", "text": "a" }, { "wait_for": { "text": "a" } }] }));
+        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "click", "ref": "e1" }, { "action": "click", "ref": "e1", "text": "a" }] }), "Batch step 1: click does not use text");
+        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "wait_for", "ref": "e1", "text": "a" }] }), "wait_for does not use ref");
+        ok("navigate", json!({ "tab_id": 1, "action": "reload", "skip_cache": true }));
+        bad("navigate", json!({ "tab_id": 1 }), "url or an action");
+        bad("find", json!({ "tab_id": 1, "limit": 3 }), "text or role");
+        bad("list_workspaces", json!({ "a": 1 }), "It takes: nothing");
+    }
+
+    #[test]
+    fn blocks_a_site_with_its_subdomains() {
+        assert_eq!(clean_site(" https://www.Bank.com/login?a=1 ").as_deref(), Some("bank.com"));
+        assert_eq!(clean_site("*.bank.com").as_deref(), Some("bank.com"));
+        assert_eq!(clean_site("  "), None);
+        let sites = vec!["bank.com".to_string()];
+        for url in ["https://bank.com/", "http://BANK.com:8080/a", "https://my.www.bank.com/x", "https://bank.com./"] {
+            assert!(is_site_blocked(url, &sites), "{url}");
+        }
+        for url in ["https://notbank.com/", "https://bank.com.evil.org/", "https://a.org/?u=bank.com", "about:blank"] {
+            assert!(!is_site_blocked(url, &sites), "{url}");
+        }
     }
 
     #[test]

@@ -2176,6 +2176,12 @@ pub(super) fn execute_overlay_action(
         OverlayAction::ToggleShareTabWithAgent(tid) => {
             handle_event(state_rc, AppEvent::ToggleShareTabWithAgent(tid));
         }
+        OverlayAction::ToggleAgentViewOnly(tid) => {
+            handle_event(state_rc, AppEvent::ToggleAgentViewOnly(tid));
+        }
+        OverlayAction::ShowAgentHandover(tid) => {
+            handle_event(state_rc, AppEvent::SwitchTab(tid));
+        }
         OverlayAction::ToggleAgentPaused => {
             handle_event(state_rc, AppEvent::ToggleAgentPaused);
         }
@@ -2843,6 +2849,8 @@ pub(super) fn show_tab_context_menu(state_rc: &Rc<RefCell<AppState>>, tab_id: u6
                 sub: String::new(),
             });
             actions.push(OverlayAction::ToggleShareTabWithAgent(tab_id));
+            dtos.push(view_only_item(tab));
+            actions.push(OverlayAction::ToggleAgentViewOnly(tab_id));
         }
 
         let copy_url = if st.config.strip_tracking_params {
@@ -3223,11 +3231,34 @@ pub(super) fn show_tab_preview_overlay(
 }
 
 
+/// The menu item that lets agents only look at the tab, or use it again.
+fn view_only_item(tab: &Tab) -> OverlayItemDto {
+    OverlayItemDto {
+        kind: "AI",
+        title: match (tab.agent_accessible, tab.agent_view_only) {
+            (false, _) => "Share Tab for Looking Only",
+            (true, false) => "Let AI Agent Only Look",
+            (true, true) => "Let AI Agent Browse and Click",
+        }
+        .to_string(),
+        sub: String::new(),
+    }
+}
+
 pub(super) fn show_agent_pill_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32, y_dip: f32) {
     let (dtos, actions) = {
         let st = state_rc.borrow();
         let mut dtos = Vec::new();
         let mut actions = Vec::new();
+
+        if let Some(asked) = st.tabs.iter().find(|t| t.agent_handover.is_some() && t.id != st.active_tab_id) {
+            dtos.push(OverlayItemDto {
+                kind: "Tab",
+                title: "Show the Tab That Needs You".to_string(),
+                sub: String::new(),
+            });
+            actions.push(OverlayAction::ShowAgentHandover(asked.id));
+        }
 
         dtos.push(OverlayItemDto {
             kind: if st.agent_paused { "Resume" } else { "Pause" },
@@ -3252,6 +3283,8 @@ pub(super) fn show_agent_pill_menu(state_rc: &Rc<RefCell<AppState>>, x_dip: f32,
                     sub: String::new(),
                 });
                 actions.push(OverlayAction::ToggleShareTabWithAgent(active.id));
+                dtos.push(view_only_item(active));
+                actions.push(OverlayAction::ToggleAgentViewOnly(active.id));
             }
         }
 

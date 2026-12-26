@@ -413,6 +413,16 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
                 enqueue_event(AppEvent::RevokeAgentTab(tid));
             }
         }
+        "settings_agent_view_only" => {
+            if let Some(tid) = msg.tab_id {
+                enqueue_event(AppEvent::ToggleAgentViewOnly(tid));
+            }
+        }
+        "settings_block_agent_site" => {
+            if let Some(site) = msg.host {
+                enqueue_event(AppEvent::SettingsBlockAgentSite { site, block: msg.enabled.unwrap_or(true) });
+            }
+        }
         "settings_revoke_all_agent_tabs" => enqueue_event(AppEvent::RevokeAllAgentTabs),
         "settings_connect_ai_app" => {
             if let Some(app) = msg.ai_app {
@@ -459,6 +469,7 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
                 enqueue_event(AppEvent::ShareListed { tab_id, path });
             }
         }
+        "downloads_dropped" => enqueue_event(AppEvent::DroppedOnPage),
         "downloads_share_yes" => enqueue_event(AppEvent::ShareConfirmed),
         "downloads_share_stop" => {
             if let Some(id) = msg.share_id {

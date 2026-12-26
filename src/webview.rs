@@ -13,6 +13,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2WebMessageReceivedEventArgs2,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2BrowserExtension,
     ICoreWebView2BrowserExtensionList, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2Controller3,
     ICoreWebView2CookieList, ICoreWebView2DownloadOperation, ICoreWebView2Environment,
     ICoreWebView2Environment10, ICoreWebView2Environment5, ICoreWebView2Environment9,
     ICoreWebView2Profile7, ICoreWebView2Settings, ICoreWebView2Settings2, ICoreWebView2Settings4,
@@ -593,6 +594,40 @@ pub fn claim_spare_webview(
     (spare.controller, spare.webview)
 }
 
+/// How a navigation ended.
+#[derive(Debug, Clone, Default)]
+pub struct NavEnd {
+    pub id: u64,
+    /// The HTTP status, or 0 if there was no answer.
+    pub status: i32,
+    /// Why the page did not load.
+    pub error: Option<&'static str>,
+}
+
+fn nav_error_text(error: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    match error {
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => "the site's certificate is not valid",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => "the client certificate has errors",
+        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => "the server can't be reached",
+        COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => "the server did not answer in time",
+        COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE => "the server sent an invalid answer",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED => "the connection was aborted, which is also what a file download looks like",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => "the connection was reset",
+        COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "there is no network connection",
+        COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT => "the connection was refused",
+        COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "the host name was not found",
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => "the navigation was cancelled",
+        COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED => "the redirect failed",
+        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED => "the site needs a login",
+        COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED => "the proxy needs a login",
+        _ => "the page could not be loaded",
+    }
+}
+
 fn started_navigation_id(
     args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationStartingEventArgs,
 ) -> Option<u64> {
@@ -713,6 +748,7 @@ fn attach_webview_handlers(
         }
         let owner = HWND(own_nav.load(Ordering::Acquire) as *mut _);
         let _scope = enter_window_scope(owner);
+        let mut started = (0, String::new());
         if let Some(args) = args {
             let mut pw = windows_core::PWSTR::null();
             if unsafe { args.Uri(&mut pw) }.is_ok() {
@@ -784,6 +820,7 @@ fn attach_webview_handlers(
                     }
                 }
                 let nav_id = started_navigation_id(&args);
+                started = (nav_id.unwrap_or(0), uri.clone());
                 if let Some(prev) = current_nav_start.replace(nav_id).filter(|p| Some(*p) != nav_id) {
                     replaced_navs_start.borrow_mut().insert(prev);
                 }
@@ -796,7 +833,8 @@ fn attach_webview_handlers(
                 }
             }
         }
-        enqueue_event_for(owner, AppEvent::TabNavigationStarting { tab_id });
+        let (nav_id, url) = started;
+        enqueue_event_for(owner, AppEvent::TabNavigationStarting { tab_id, nav_id, url });
         Ok(())
             })
     }));
@@ -811,12 +849,22 @@ fn attach_webview_handlers(
         }
         let owner = HWND(own_done.load(Ordering::Acquire) as *mut _);
         let mut ok = windows_core::BOOL::from(true);
+        let mut end = NavEnd::default();
         if let Some(args) = args {
             let mut nav_id = 0u64;
+            let mut error = Default::default();
+            let mut status = 0i32;
             unsafe {
                 let _ = args.IsSuccess(&mut ok);
                 let _ = args.NavigationId(&mut nav_id);
+                let _ = args.WebErrorStatus(&mut error);
+                if let Ok(args2) = args
+                    .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationCompletedEventArgs2>()
+                 {
+                    let _ = args2.HttpStatusCode(&mut status);
+                }
             }
+            end = NavEnd { id: nav_id, status, error: (!ok.as_bool()).then(|| nav_error_text(error)) };
             if current_nav.get() == Some(nav_id) {
                 current_nav.set(None);
             }
@@ -829,6 +877,7 @@ fn attach_webview_handlers(
             AppEvent::TabNavigationCompleted {
                 tab_id,
                 success: ok.as_bool(),
+                end,
             },
         );
         Ok(())
@@ -1197,11 +1246,15 @@ fn attach_webview_handlers(
             env_for_block.cast::<ICoreWebView2Environment9>(),
         ) {
             let own_cm = owner_hwnd_cell.clone();
+            let tid_cm = tab_id_cell.clone();
             let cm_handler = ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
                 guard_com_callback("ContextMenuRequestedEventHandler", || {
                     let (Some(sender), Some(args)) = (sender, args) else {
                         return Ok(());
                     };
+                    if crate::agent::is_agent_menu(tid_cm.load(Ordering::Acquire)) {
+                        return args.SetHandled(true);
+                    }
                     let target = args.ContextMenuTarget()?;
                     let items = args.MenuItems()?;
                     let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND(0);
@@ -1361,10 +1414,12 @@ fn attach_webview_handlers(
 
         if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             let own_dl = owner_hwnd_cell.clone();
+            let tid_dl = tab_id_cell.clone();
             let dl_handler = DownloadStartingEventHandler::create(Box::new(move |sender, args| {
                 guard_com_callback("DownloadStartingEventHandler", || {
                 let owner = HWND(own_dl.load(Ordering::Acquire) as *mut _);
                 let _scope = enter_window_scope(owner);
+                let tab_id = tid_dl.load(Ordering::Acquire);
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -1391,9 +1446,9 @@ fn attach_webview_handlers(
                 let _ = args.SetHandled(true);
                 // WebView2 announces a download again each time it picks up after a lost connection,
                 // under a new name. It is still the same download.
-                if let Some((id, path)) = crate::app::continued_download(&source_url, &op) {
+                if let Some((id, path)) = crate::app::continued_download(&source_url, &path, &op) {
                     let _ = args.SetResultFilePath(&HSTRING::from(&path));
-                    track_download(owner, op, path, source_url, Some(id));
+                    track_download((owner, tab_id), op, path, source_url, Some(id));
                     return Ok(());
                 }
                 // A file that isn't headed for the usual folder was already placed by "Save as".
@@ -1405,12 +1460,12 @@ fn attach_webview_handlers(
                     if let Ok(deferral) = args.GetDeferral() {
                         enqueue_event_for(
                             owner,
-                            AppEvent::DownloadAskPath { args, deferral, op, path, source_url },
+                            AppEvent::DownloadAskPath { args, deferral, op, path, source_url, tab_id },
                         );
                         return Ok(());
                     }
                 }
-                track_download(owner, op, path, source_url, None);
+                track_download((owner, tab_id), op, path, source_url, None);
                 Ok(())
                             })
             }));
@@ -1468,7 +1523,7 @@ pub fn download_op_bytes(op: &ICoreWebView2DownloadOperation) -> (i64, i64) {
 /// Shows a download in the app and keeps its progress up to date. `continues` is the id of the
 /// download that this is the rest of, if any.
 pub fn track_download(
-    owner: HWND,
+    (owner, tab_id): (HWND, u64),
     op: ICoreWebView2DownloadOperation,
     path: String,
     source_url: String,
@@ -1493,6 +1548,7 @@ pub fn track_download(
                 total_bytes: total_bytes.max(0) as u64,
                 mime: mime.clone(),
                 op: op.clone(),
+                tab_id,
             },
         );
 
@@ -3083,16 +3139,21 @@ pub fn attach_agent_cdp(webview: &ICoreWebView2, tab_id: u64) {
     unsafe {
         let m_rt = HSTRING::from("Runtime.enable");
         let m_net = HSTRING::from("Network.enable");
+        let m_page = HSTRING::from("Page.enable");
         let empty = HSTRING::from("{}");
         let _ = webview.CallDevToolsProtocolMethod(&m_rt, &empty, None);
         let _ = webview.CallDevToolsProtocolMethod(&m_net, &empty, None);
+        let _ = webview.CallDevToolsProtocolMethod(&m_page, &empty, None);
 
         for ev in [
+            "Page.javascriptDialogOpening",
+            "Page.javascriptDialogClosed",
             "Runtime.consoleAPICalled",
             "Runtime.exceptionThrown",
             "Network.requestWillBeSent",
             "Network.responseReceived",
             "Network.loadingFailed",
+            "Input.dragIntercepted",
         ] {
             let ev_name = ev;
             let ev_h = HSTRING::from(ev);
@@ -3611,6 +3672,29 @@ pub fn post_json_to_webview(webview: &ICoreWebView2, json: &str) {
         let h = HSTRING::from(json);
         let _ = webview.PostWebMessageAsJson(&h);
     }
+}
+
+/// How many screen pixels one CSS pixel of the page takes up, from the screen's scaling and the zoom.
+pub fn page_scale(controller: &ICoreWebView2Controller) -> f64 {
+    let (mut screen, mut zoom) = (1.0, 1.0);
+    unsafe {
+        if let Ok(c3) = controller.cast::<ICoreWebView2Controller3>() {
+            let _ = c3.RasterizationScale(&mut screen);
+        }
+        let _ = controller.ZoomFactor(&mut zoom);
+    }
+    let scale = screen * zoom;
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// The size of the page in CSS pixels, as the page itself measures it.
+pub fn page_size(controller: &ICoreWebView2Controller) -> Option<(i32, i32)> {
+    let mut rc = RECT::default();
+    unsafe { controller.Bounds(&mut rc) }.ok()?;
+    let scale = page_scale(controller);
+    let css = |px: i32| (f64::from(px) / scale).round() as i32;
+    let size = (css(rc.right - rc.left), css(rc.bottom - rc.top));
+    (size.0 > 0 && size.1 > 0).then_some(size)
 }
 
 pub fn set_controller_bounds(controller: &ICoreWebView2Controller, rect: RECT) -> bool {

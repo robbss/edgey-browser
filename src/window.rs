@@ -353,6 +353,43 @@ fn enumerate_edgey_windows(include_private: bool) -> Vec<HWND> {
     ctx.out
 }
 
+/// Puts the window in front of other programs. Windows refuses that to a program the user did not
+/// touch last, such as one that a file was just dropped on, unless it shares input with the one in front.
+pub fn bring_to_front(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let front = GetForegroundWindow();
+        if front == hwnd || (SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd) {
+            return;
+        }
+        let theirs = GetWindowThreadProcessId(front, None);
+        let ours = GetCurrentThreadId();
+        if theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(ours, theirs, false);
+        }
+    }
+}
+
+/// Flashes the taskbar button until the user comes to the window. Does nothing if they are there.
+pub fn flash_until_seen(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 5,
+        dwTimeout: 0,
+    };
+    let _ = unsafe { FlashWindowEx(&info) };
+}
+
 pub fn has_running_normal_edgey_window() -> bool {
     !enumerate_edgey_windows(false).is_empty()
 }
@@ -826,6 +863,12 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
         agent_last_tab: None,
         pending_agent_tab_waits: Vec::new(),
         pending_agent_nav_waits: Vec::new(),
+        agent_page_waits: Vec::new(),
+        agent_user_calls: Vec::new(),
+        agent_open_calls: Vec::new(),
+        agent_settling: Vec::new(),
+        agent_next_id: 1,
+        agent_workspaces: Default::default(),
         html_fullscreen_tab_id: None,
         browser_fullscreen: false,
         pre_fullscreen_state: None,
