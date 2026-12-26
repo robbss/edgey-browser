@@ -76,7 +76,7 @@ cargo build --release
 
 ## MCP Server
 
-Edgey includes a stdio MCP server that lets MCP clients (such as Claude Code) inspect and control browser tabs over a local named pipe:
+Edgey includes a stdio MCP server that lets AI apps inspect and control browser tabs over a local named pipe. **Settings > AI apps** connects Claude Code, Cursor and VS Code with one click. Other MCP clients can start it with:
 
 ```powershell
 edgey.exe --mcp

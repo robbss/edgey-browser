@@ -414,8 +414,13 @@ pub fn parse_content_message(tab_id: u64, raw: &str, source: &str) {
             }
         }
         "settings_revoke_all_agent_tabs" => enqueue_event(AppEvent::RevokeAllAgentTabs),
-        "settings_copy_mcp_command" => {
-            enqueue_event(AppEvent::CopyText(crate::agent::claude_code_mcp_command()));
+        "settings_connect_ai_app" => {
+            if let Some(app) = msg.ai_app {
+                enqueue_event(AppEvent::SetAiAppConnected { app, on: msg.enabled.unwrap_or(true) });
+            }
+        }
+        "settings_copy_ai_setup" => {
+            enqueue_event(AppEvent::CopyText(crate::ai_apps::setup_for_other_apps()));
         }
         "downloads_ready" => enqueue_event(AppEvent::DownloadsReady),
         "downloads_pause" => {

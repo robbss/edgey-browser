@@ -25,6 +25,38 @@ pub struct PipeRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    /// What the app that asks calls itself.
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+/// The names of the apps that use Edgey right now, one for each connection.
+static CLIENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn connected_clients() -> Vec<String> {
+    CLIENTS.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Keeps an app in `CLIENTS` for as long as its connection lasts.
+struct ClientName(String);
+
+impl ClientName {
+    fn new(name: String) -> Self {
+        if let Ok(mut c) = CLIENTS.lock() {
+            c.push(name.clone());
+        }
+        ClientName(name)
+    }
+}
+
+impl Drop for ClientName {
+    fn drop(&mut self) {
+        if let Ok(mut c) = CLIENTS.lock() {
+            if let Some(at) = c.iter().position(|n| *n == self.0) {
+                c.swap_remove(at);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,13 +132,6 @@ pub fn now_epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-pub fn claude_code_mcp_command() -> String {
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "edgey.exe".to_string());
-    format!("claude mcp add --transport stdio edgey -- \"{exe}\" --mcp")
 }
 
 /// Validates and normalizes URLs passed by AI agents, enforcing internal scheme blocks.
@@ -238,6 +263,7 @@ where
             on_conn_c(1);
             let (reader, mut writer) = tokio::io::split(server);
             let mut lines = BufReader::new(reader).lines();
+            let mut client: Option<ClientName> = None;
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
                     continue;
@@ -259,6 +285,12 @@ where
                         continue;
                     }
                 };
+                if client.is_none() {
+                    if let Some(name) = req.client.clone() {
+                        client = Some(ClientName::new(name));
+                        on_conn_c(0);
+                    }
+                }
                 let req_id = req.id;
                 let (tx, rx) = oneshot::channel();
                 let rpc = AgentRpcRequest {
@@ -293,6 +325,7 @@ where
                     }
                 }
             }
+            drop(client);
             on_conn_c(-1);
         });
     }
@@ -314,6 +347,7 @@ pub fn run_mcp_stdio() {
 
     let mut pipe_client: Option<NamedPipeClient> = None;
     let mut next_pipe_id: u64 = 1;
+    let mut client_name: Option<String> = None;
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -367,6 +401,10 @@ pub fn run_mcp_stdio() {
 
         let resp = match method.as_str() {
             "initialize" => {
+                client_name = params
+                    .pointer("/clientInfo/name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.chars().take(60).collect());
                 let requested = params
                     .get("protocolVersion")
                     .and_then(|v| v.as_str())
@@ -416,6 +454,7 @@ pub fn run_mcp_stdio() {
                     id: pid,
                     method: tool_name,
                     params: args,
+                    client: client_name.clone(),
                 };
                 let call_res = rt.block_on(send_pipe_request_with_retry(&mut pipe_client, &pipe_req));
                 match call_res {
@@ -1588,10 +1627,15 @@ mod tests {
                 id: 1,
                 method: "list_workspaces".to_string(),
                 params: json!({}),
+                client: Some("tester".into()),
             };
             let resp = send_pipe_request_with_retry(&mut client, &req).await.unwrap();
             assert!(resp.ok);
             assert_eq!(resp.result.get("echo").and_then(|v| v.as_str()), Some("list_workspaces"));
+            assert!(connected_clients().contains(&"tester".to_string()));
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!connected_clients().contains(&"tester".to_string()));
             server_task.abort();
         });
     }
@@ -1631,6 +1675,7 @@ mod tests {
                     id: 1,
                     method: "ping".into(),
                     params: json!({}),
+                    client: None,
                 },
             )
             .await
@@ -1649,6 +1694,7 @@ mod tests {
                     id: 2,
                     method: "ping".into(),
                     params: json!({}),
+                    client: None,
                 },
             )
             .await

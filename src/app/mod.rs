@@ -939,6 +939,12 @@ pub enum AppEvent {
     ToggleAgentPaused,
     RevokeAgentTab(u64),
     RevokeAllAgentTabs,
+    /// Adds Edgey to an AI app on this PC, or removes it.
+    SetAiAppConnected {
+        app: String,
+        on: bool,
+    },
+    AiAppChanged(String),
     SettingsSaveAgentConfig {
         enabled: bool,
         read_only: bool,
@@ -1297,9 +1303,10 @@ struct SettingsStateSnapshot {
     is_default_browser: bool,
     update_status: crate::updater::UpdateStatus,
     repo_url: &'static str,
-    agent_connected_count: usize,
     agent_paused: bool,
-    agent_mcp_command: String,
+    ai_apps: Vec<crate::ai_apps::AiApp>,
+    /// Connected apps that are not in `ai_apps`.
+    ai_other_clients: Vec<String>,
     agent_tabs: Vec<AgentTabDto>,
     macros: Vec<crate::macros::BrowserMacro>,
     recorded_flows: Vec<RecordedFlow>,
@@ -1396,6 +1403,8 @@ struct RawContentMessage {
     to_id: Option<i64>,
     #[serde(rename = "stripTrackingParams")]
     strip_tracking_params: Option<bool>,
+    #[serde(rename = "aiApp")]
+    ai_app: Option<String>,
     #[serde(rename = "agentEnabled")]
     agent_enabled: Option<bool>,
     #[serde(rename = "agentReadOnly")]
@@ -1639,6 +1648,7 @@ pub enum BgEvent {
     TorrentsSnapshot(Vec<crate::torrent::TorrentSnapshot>),
     SharesSnapshot(Vec<crate::share::ShareSnapshot>),
     AgentConnectionChanged(i32),
+    AiAppChanged(String),
     AgentRpc(crate::agent::AgentRpcRequest),
     ExtensionPackageReady {
         store_id: Option<String>,
@@ -2136,6 +2146,7 @@ pub fn drain_events(state_rc: &Rc<RefCell<AppState>>) {
                     AppEvent::DownloadFilesChecked { hwnd, gone }
                 }
                 BgEvent::AgentConnectionChanged(delta) => AppEvent::AgentConnectionChanged(delta),
+                BgEvent::AiAppChanged(text) => AppEvent::AiAppChanged(text),
                 BgEvent::AgentRpc(rpc) => AppEvent::AgentRpc(rpc),
                 BgEvent::ExtensionPackageReady {
                     store_id,
@@ -3276,6 +3287,7 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             })
             .collect();
         let downloads = crate::downloads::options();
+        let clients = crate::agent::connected_clients();
         let snap = SettingsStateSnapshot {
             msg_type: "settings_state",
             config: st.config.clone(),
@@ -3291,9 +3303,9 @@ fn broadcast_settings_state(state_rc: &Rc<RefCell<AppState>>) {
             is_default_browser: crate::default_browser::is_default_browser(),
             update_status: st.update_status.clone(),
             repo_url: crate::updater::REPO_URL,
-            agent_connected_count: st.agent_connected_count,
             agent_paused: st.agent_paused,
-            agent_mcp_command: crate::agent::claude_code_mcp_command(),
+            ai_apps: crate::ai_apps::list(&clients),
+            ai_other_clients: crate::ai_apps::other_clients(&clients),
             agent_tabs,
             macros: st.macros.macros.clone(),
             recorded_flows: st.storage.list_recorded_flows(),

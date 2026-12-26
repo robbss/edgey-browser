@@ -93,6 +93,8 @@
     .card { border-radius: 6px; background: #161922; border: 1px solid rgba(255, 255, 255, 0.09); }
     .setting + .setting, .status-msg + .setting, .sub-row + .setting, .notes + .setting { border-top: 1px solid rgba(255, 255, 255, 0.07); }
     .row, summary { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 10px 18px; }
+    .app-row + .app-row, #aiApps:not(:empty) ~ .app-row, summary + .row, .row + .row { border-top: 1px solid rgba(255, 255, 255, 0.07); }
+    .live { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #4ade80; }
     .row-text { padding: 12px 18px 10px; }
     .text { display: block; flex: 1; min-width: 0; }
     .label { display: block; font-size: 13px; font-weight: 500; color: #f1f5f9; }
@@ -259,7 +261,7 @@
       <button class="nav-item" data-sec="passwords"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4" /><path d="M11 12l8-8M16 7l3 3" /></svg>Passwords</button>
       <p class="nav-group">Tools</p>
       <button class="nav-item" data-sec="gestures"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 14h6l-1 7l8-11h-6z" /></svg>Gestures and macros</button>
-      <button class="nav-item" data-sec="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2" /><path d="M12 8V4M9.5 13v1M14.5 13v1" /></svg>AI agents</button>
+      <button class="nav-item" data-sec="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="2" /><path d="M12 8V4M9.5 13v1M14.5 13v1" /></svg>AI apps</button>
       <button class="nav-item" data-sec="import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v14M4 15l3 3l3-3M17 20V6M14 9l3-3l3 3" /></svg>Import, backup and sync</button>
     </nav>
 
@@ -639,43 +641,43 @@
         </section>
 
         <section class="section" id="sec-agents" aria-labelledby="title-agents">
-          <h2 id="title-agents">AI agents</h2>
+          <h2 id="title-agents">AI apps</h2>
           <div class="group">
-            <h3>Access</h3>
+            <h3>Connect</h3>
             <div class="card">
-            <div class="setting row" data-setting="enabled" data-kw="mcp server claude">
-              <label class="text" for="agentEnabled"><span class="label">Allow agents to connect</span><span class="hint">Lets Claude Code and other MCP clients use Edgey.</span></label>
-              <input type="checkbox" role="switch" id="agentEnabled" />
-            </div>
-            <div class="setting row" data-setting="permissions" data-kw="permission mode mcp">
-              <label class="text" for="agentMode"><span class="label">What agents can do</span><span class="hint">Standard only works in tabs the agent opened or you shared.</span></label>
-              <select id="agentMode"><option value="standard">Standard</option><option value="read_only">Read only</option></select>
-            </div>
-            <div class="setting row" data-setting="javascript" data-kw="eval_js mcp">
-              <label class="text" for="agentAllowEval"><span class="label">Run JavaScript</span><span class="hint">In tabs the agent can use.</span></label>
-              <input type="checkbox" role="switch" id="agentAllowEval" />
-            </div>
-            <div class="setting row" data-setting="files" data-kw="file:// urls mcp">
-              <label class="text" for="agentAllowFileUrls"><span class="label">Open local files</span><span class="hint">Lets agents open HTML files on this PC.</span></label>
-              <input type="checkbox" role="switch" id="agentAllowFileUrls" />
+            <div class="setting" data-setting="connect" data-kw="claude code cursor vs code vscode agents mcp server setup command">
+              <div id="aiApps"></div>
+              <p class="status-msg" id="aiAppsStatus" role="status"></p>
+              <div class="row app-row">
+                <div class="text"><span class="label">Another app</span><span class="hint" id="aiOtherHint"></span></div>
+                <button class="btn btn-ghost btn-sm" id="copyAiSetupBtn" aria-label="Copy the setup for another app">Copy</button>
+              </div>
             </div>
             </div>
           </div>
           <div class="group">
-            <h3>Connections</h3>
+            <h3>What they can do</h3>
             <div class="card">
-            <details class="setting" data-setting="connect" data-kw="mcp setup command">
-              <summary><div class="text"><span class="label">Connect Claude Code</span><span class="hint" id="agentConnStatus"></span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
-              <div class="fold">
-                <p class="hint">Run this command in a terminal once.</p>
-                <div class="pill"><span class="mono wrap" id="agentMcpCmd"></span><button class="btn btn-ghost btn-sm" id="copyMcpCmdBtn">Copy</button></div>
-              </div>
-            </details>
-            <details class="setting" data-setting="tabs" data-kw="shared revoke">
-              <summary><div class="text"><span class="label">Tabs agents can use</span><span class="hint">Tabs an agent opened or you shared.</span></div><span class="count" id="agentTabsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+            <div class="setting row" data-setting="access" data-kw="ai agents allow permission mode standard read only disable mcp">
+              <label class="text" for="agentAccess"><span class="label">Access</span><span class="hint">Only to tabs the app opened or you shared.</span></label>
+              <select id="agentAccess"><option value="browse">Browse and click</option><option value="read_only">Only look</option><option value="off">Off</option></select>
+            </div>
+            <details class="setting" data-setting="tabs" data-kw="ai agents revoke stop sharing">
+              <summary><div class="text"><span class="label">Shared tabs</span><span class="hint">Tabs an app opened or you shared.</span></div><span class="count" id="agentTabsCount"></span><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
               <div class="fold">
                 <div class="list" id="agentTabsList"></div>
                 <div class="form-end"><button class="btn btn-ghost btn-sm" id="revokeAllAgentBtn">Stop sharing all</button></div>
+              </div>
+            </details>
+            <details class="setting" data-setting="advanced" data-kw="ai agents eval_js file:// urls mcp">
+              <summary><div class="text"><span class="label">Advanced</span><span class="hint">Run JavaScript, open local files.</span></div><svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6l-6 6" /></svg></summary>
+              <div class="row">
+                <label class="text" for="agentAllowEval"><span class="label">Run JavaScript</span><span class="hint">In tabs the app can use.</span></label>
+                <input type="checkbox" role="switch" id="agentAllowEval" />
+              </div>
+              <div class="row">
+                <label class="text" for="agentAllowFileUrls"><span class="label">Open local files</span><span class="hint">Lets apps open HTML files on this PC.</span></label>
+                <input type="checkbox" role="switch" id="agentAllowFileUrls" />
               </div>
             </details>
             </div>
@@ -730,7 +732,7 @@
             </div>
             <div class="status-msg" id="syncStatus" role="status"></div>
             <div class="notes hint">Synced: bookmarks, Speed Dial, gestures, macros, recorded flows, search keywords, site settings, ad blocker exceptions and most other settings.
-Not synced: passwords, history, open tabs, workspaces, saved articles, download settings and AI agent settings.</div>
+Not synced: passwords, history, open tabs, workspaces, saved articles, download settings and AI app settings.</div>
             </div>
           </div>
         </section>
@@ -1152,20 +1154,19 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
           )
         );
 
-        // AI agents
-        $("agentEnabled").checked = c.agent_enabled !== false;
-        $("agentMode").value = c.agent_read_only ? "read_only" : "standard";
+        // AI apps
+        $("agentAccess").value = c.agent_enabled === false ? "off" : c.agent_read_only ? "read_only" : "browse";
         $("agentAllowEval").checked = c.agent_allow_eval !== false;
         $("agentAllowFileUrls").checked = !!c.agent_allow_file_urls;
-        $("agentMcpCmd").textContent = s.agentMcpCommand || "";
-        const n = s.agentConnectedCount || 0;
-        $("agentConnStatus").textContent = n
-          ? `${n} agent${n === 1 ? "" : "s"} connected${s.agentPaused ? " (paused)" : ""}.`
-          : "No agent connected.";
+        fill($("aiApps"), (s.aiApps || []).map(aiAppRow));
+        const others = s.aiOtherClients || [];
+        $("aiOtherHint").replaceChildren(
+          ...(others.length ? inUse(`${others.join(", ")} is using Edgey now`) : ["Copy the setup and paste it into the app's MCP settings."])
+        );
         renderList("agentTabs", s.agentTabs, "No tabs.", (t) =>
           item(
             `${t.title || t.url} (${t.workspaceName})`,
-            `${t.url} · ${t.owned ? "opened by the agent" : "shared by you"}`,
+            `${t.url} · ${t.owned ? "opened by an app" : "shared by you"}`,
             button("Stop sharing", () => send({ type: "settings_revoke_agent_tab", tabId: t.id }))
           )
         );
@@ -1178,6 +1179,30 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
             send({ type: "settings_import_bookmarks", browserId: b.id });
           }))
         );
+      }
+
+      function inUse(text) {
+        return [make("span", "live"), data.agentPaused ? "Paused" : text];
+      }
+      function aiAppRow(app) {
+        const linked = app.link !== "off";
+        const hint = make("span", "hint");
+        if (app.inUse) hint.append(...inUse("Using Edgey now"));
+        else if (app.link === "other_copy") hint.textContent = "Connected to another copy of Edgey";
+        else if (linked && data.config.agent_enabled === false) hint.textContent = "Connected, but access is off";
+        else hint.textContent = linked ? "Connected" : "Not connected";
+        const text = make("div", "text");
+        text.append(make("span", "label", app.name), hint);
+        const connect = app.link !== "on";
+        const b = button(connect ? (linked ? "Use this copy" : "Connect") : "Disconnect", () => {
+          b.disabled = true;
+          setStatus("aiAppsStatus", connect ? `Connecting ${app.name}…` : `Disconnecting ${app.name}…`);
+          send({ type: "settings_connect_ai_app", aiApp: app.id, enabled: connect });
+        });
+        b.setAttribute("aria-label", `${b.textContent}: ${app.name}`);
+        const row = make("div", "row app-row");
+        row.append(text, b);
+        return row;
       }
 
       function renderPermissions(items) {
@@ -1312,13 +1337,15 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
         saveCustomDns();
       });
 
-      ["agentEnabled", "agentMode", "agentAllowEval", "agentAllowFileUrls"].forEach((id) =>
+      ["agentAccess", "agentAllowEval", "agentAllowFileUrls"].forEach((id) =>
         onChange(id, () => {
           if (!data) return;
+          const access = $("agentAccess").value;
           send({
             type: "settings_save_agent_config",
-            agentEnabled: $("agentEnabled").checked,
-            agentReadOnly: $("agentMode").value === "read_only",
+            agentEnabled: access !== "off",
+            // Turning access off and on again keeps the choice.
+            agentReadOnly: access === "off" ? data.config.agent_read_only : access === "read_only",
             agentAllowEval: $("agentAllowEval").checked,
             agentAllowFileUrls: $("agentAllowFileUrls").checked,
           });
@@ -1356,9 +1383,9 @@ Not synced: passwords, history, open tabs, workspaces, saved articles, download 
         send({ type: "settings_import_csv", csv });
         $("csvInput").value = "";
       });
-      onClick("copyMcpCmdBtn", () => {
-        send({ type: "settings_copy_mcp_command" });
-        toast("Command copied");
+      onClick("copyAiSetupBtn", () => {
+        send({ type: "settings_copy_ai_setup" });
+        toast("Setup copied");
       });
       onClick("revokeAllAgentBtn", () => send({ type: "settings_revoke_all_agent_tabs" }));
       onClick("exportBackupBtn", () => {

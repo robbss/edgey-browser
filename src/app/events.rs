@@ -6519,7 +6519,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 release_agent_tabs(state_rc);
             }
             push_chrome_state(state_rc);
-            broadcast_settings_state(state_rc);
+            for w in all_window_states() {
+                broadcast_settings_state(&w);
+            }
         }
 
         AppEvent::AgentRpc(rpc) => {
@@ -6651,6 +6653,21 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             };
             if let Some((x, w)) = refresh_anchor {
                 show_tab_preview_overlay(state_rc, tab_id, x, w);
+            }
+        }
+
+        AppEvent::SetAiAppConnected { app, on } => {
+            // The app may be saving the same file, so this can take a moment.
+            std::thread::spawn(move || {
+                let text = crate::ai_apps::set_connected(&app, on).unwrap_or_else(|e| e);
+                enqueue_bg_event(BgEvent::AiAppChanged(text));
+            });
+        }
+
+        AppEvent::AiAppChanged(text) => {
+            for w in all_window_states() {
+                broadcast_settings_state(&w);
+                broadcast_settings_status(&w, "aiAppsStatus", &text);
             }
         }
 

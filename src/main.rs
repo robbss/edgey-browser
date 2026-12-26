@@ -2,6 +2,7 @@
 
 mod adblock;
 mod agent;
+mod ai_apps;
 mod app;
 mod backup;
 mod cert;
