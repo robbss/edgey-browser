@@ -260,11 +260,22 @@
     el.focus();
     const view = el.ownerDocument.defaultView;
     const setter = Object.getOwnPropertyDescriptor((input ? view.HTMLInputElement : view.HTMLTextAreaElement).prototype, 'value').set;
+    const field = input || tag === 'TEXTAREA', doc = el.ownerDocument;
+    // Dates and the like take no text, and long text takes an editor too long.
+    const editable = (!input || PLAIN.includes(el.type) || el.type === 'number') && value.length <= 2000;
     const set = v => {
-      if (input || tag === 'TEXTAREA') setter.call(el, v); else el.innerText = v;
+      if (editable && activeElement() === el) {
+        let heard = false;
+        view.addEventListener('input', () => { heard = true; }, { capture: true, once: true });
+        if (field) el.select(); else doc.getSelection().selectAllChildren(el);
+        // Old, but it is what gives the page the events of someone who types.
+        doc.execCommand(v ? 'insertText' : 'delete', false, v);
+        if (heard) return;
+      }
+      if (field) setter.call(el, v); else el.innerText = v;
       el.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    // Fields such as dates reject half a value, so only plain text is typed.
+    // Half a number or date is not a value, so only plain text is typed.
     const plain = tag === 'TEXTAREA' || (input && PLAIN.includes(el.type));
     if (typed && plain && value.length > 1 && value.length <= 80) {
       // Goes by the clock, not by the number of ticks: a covered window gets very few of those.
@@ -280,10 +291,13 @@
     set(value);
     el.dispatchEvent(new Event('change', { bubbles: true }));
     if (input && !plain && value && !el.value) return fail(`The ${el.type} field didn't accept "${cut(value, 40)}".` + (el.type === 'date' ? ' Use YYYY-MM-DD.' : ''));
-    return { ok: true };
+    // Pages and length limits may change what was filled in.
+    return field && el.type !== 'password' && el.value !== value.replace(/\r\n?/g, '\n') ? { ok: true, value: cut(el.value, 80) } : { ok: true };
   };
 
-  const select = (ref, sel, target) => {
+  // The arrow key chooses the option, so that the page gets real events. This first moves the
+  // choice to just before it. With `pressed` it makes sure that the key did its work.
+  const select = (ref, sel, target, pressed) => {
     const { el, error } = find(ref, sel);
     if (error) return fail(error);
     if (tagOf(el) !== 'SELECT') return fail(`${describe(el)} is not a dropdown.`);
@@ -291,7 +305,16 @@
     const opt = [...el.options].find(o => o.value === target || o.text.trim() === target);
     if (!opt) return fail('Option not found: ' + target);
     if (opt.disabled) return fail(`The option "${target}" is disabled.`);
-    el.value = opt.value;
+    if (pressed && opt.selected) return { ok: true, value: opt.value };
+    if (!pressed && !el.multiple && el.size < 2) {
+      el.focus();
+      const off = o => o.disabled || o.parentElement.disabled || getComputedStyle(o).display === 'none';
+      if (activeElement() === el && getComputedStyle(el).appearance !== 'base-select' && !off(opt)) {
+        el.selectedIndex = [...el.options].slice(0, opt.index).findLastIndex(o => !off(o));
+        return { ok: true, press: true };
+      }
+    }
+    el.selectedIndex = opt.index;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return { ok: true, value: opt.value };
@@ -432,6 +455,10 @@
           else if (!['checkbox', 'radio'].includes(t) && kind !== 'button') item.value = cut(el.value || '', 80);
           if (t === 'checkbox' || t === 'radio') item.checked = el.checked;
           if (el.readOnly) item.readonly = true;
+        } else if (el.isContentEditable && role === 'textbox') {
+          // Without a label its name already is its text.
+          const text = cut(clean(el.innerText), 80);
+          if (text !== cut(item.name, 80)) item.value = text;
         } else if (el.hasAttribute('aria-checked')) item.checked = el.getAttribute('aria-checked') === 'true';
         if (tag === 'SUMMARY' && el.parentElement?.tagName === 'DETAILS') item.expanded = el.parentElement.open;
         else if (el.hasAttribute('aria-expanded')) item.expanded = el.getAttribute('aria-expanded') === 'true';

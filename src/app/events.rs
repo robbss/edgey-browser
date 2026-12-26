@@ -645,11 +645,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         } => {
             let (tab_id, activate, outgoing_id) = {
                 let mut st = state_rc.borrow_mut();
-                let Some((ws_id, session_override, for_agent, (viewport, view_only))) = st
+                let Some((ws_id, session_override, for_agent, (viewport, view_only, in_background))) = st
                     .tabs
                     .iter()
                     .find(|t| t.id == opener_tab_id)
-                    .map(|t| (t.workspace_id, t.session_override.clone(), opens_tabs_for_agent(t), (t.agent_viewport, t.agent_view_only)))
+                    .map(|t| (t.workspace_id, t.session_override.clone(), opens_tabs_for_agent(t), (t.agent_viewport, t.agent_view_only, t.agent_in_background)))
                 else {
                     return;
                 };
@@ -671,6 +671,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     tab.agent_owned = true;
                     tab.agent_viewport = viewport;
                     tab.agent_view_only = view_only;
+                    tab.agent_in_background = in_background;
                     tab.agent_opener = Some(opener_tab_id);
                     let opened = serde_json::json!({ "tab_id": id, "url": tab.pending_popup.as_ref().map(|p| p.uri.clone()) });
                     if let Some(opener) = st.tabs.iter_mut().find(|t| t.id == opener_tab_id) {

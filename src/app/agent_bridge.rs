@@ -479,6 +479,9 @@ pub(super) fn agent_input_settled(state_rc: &Rc<RefCell<AppState>>, id: u64) {
     };
     let (blocked, opened): (Vec<_>, Vec<_>) = opened.into_iter().partition(|o| o.get("blocked").is_some());
     if !opened.is_empty() {
+        if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == done.tab_id) {
+            tab.agent_opened_told.extend(opened.iter().cloned());
+        }
         done.result["opened_tabs"] = opened.into();
     }
     if !blocked.is_empty() {
@@ -584,6 +587,7 @@ fn agent_condition_met(st: &mut AppState, tab_id: u64, condition: &AgentConditio
     if *condition == AgentCondition::Download {
         return take_agent_download(st, tab_id).map(|d| serde_json::json!({ "ok": d["status"] == "complete", "download": d }));
     }
+    let open_tabs: Vec<u64> = st.tabs.iter().map(|t| t.id).collect();
     let tab = st.tabs.iter_mut().find(|t| t.id == tab_id)?;
     match condition {
         AgentCondition::NetworkIdle(quiet_ms) => {
@@ -592,9 +596,11 @@ fn agent_condition_met(st: &mut AppState, tab_id: u64, condition: &AgentConditio
             (!open && quiet).then(|| serde_json::json!({ "ok": true, "network_idle": true }))
         }
         AgentCondition::NewTab => {
-            let (opened, keep): (Vec<_>, Vec<_>) =
+            let (mut opened, keep): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut tab.agent_opened).into_iter().partition(|o| o.get("tab_id").is_some());
             tab.agent_opened = keep;
+            opened.splice(0..0, std::mem::take(&mut tab.agent_opened_told));
+            opened.retain(|o| o["tab_id"].as_u64().is_some_and(|id| open_tabs.contains(&id)));
             (!opened.is_empty()).then(|| serde_json::json!({ "ok": true, "opened_tabs": opened }))
         }
         AgentCondition::Dialog => {
@@ -1428,7 +1434,8 @@ pub(super) fn follow_agent_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, sh
         st.agent_last_tab = Some((tab_id, Instant::now()));
         let busy = st.browser_fullscreen
             || st.html_fullscreen_tab_id == Some(st.active_tab_id)
-            || !matches!(st.overlay_mode, OverlayMode::Hidden | OverlayMode::TabPreview);
+            || !matches!(st.overlay_mode, OverlayMode::Hidden | OverlayMode::TabPreview)
+            || st.tabs.iter().any(|t| t.id == tab_id && t.agent_in_background);
         st.active_tab_id != tab_id
             && show.unwrap_or_else(|| !busy && should_show_agent_tab(last, st.active_tab_id))
     };
@@ -1750,6 +1757,7 @@ fn run_awake_agent_act(
 ) {
     if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
         tab.agent_opened.clear();
+        tab.agent_opened_told.clear();
         tab.agent_input_sent = false;
     }
     let action = params
@@ -1868,7 +1876,14 @@ fn run_awake_agent_act(
                 mark_agent_input(&state_c, tab_id);
                 cdp_eval_json(&wv_c, &js, true, move |res| match page_answer(res) {
                     Ok(_) if submit => submit_agent_text(&state_c, &wv_f, tab_id, "fill", on_done),
-                    Ok(_) => on_done(Ok(serde_json::json!({ "ok": true, "action": "fill" }))),
+                    Ok(v) => {
+                        let mut out = serde_json::json!({ "ok": true, "action": "fill" });
+                        if let Some(value) = v.get("value") {
+                            out["value"] = value.clone();
+                            out["note"] = "The field holds this now, not exactly the text that was given.".into();
+                        }
+                        on_done(Ok(out));
+                    }
                     Err(e) => on_done(Err(e)),
                 });
             }));
@@ -1940,14 +1955,27 @@ fn run_awake_agent_act(
                     on_done(Err(e));
                     return;
                 }
-                let js = crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), &text);
+                let build = move |pressed| crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), &text, pressed);
+                let (js, check) = (build(false), build(true));
                 mark_agent_input(&state_c, tab_id);
-                cdp_eval_json(&wv_c, &js, false, move |res| on_done(page_answer(res)));
+                let wv_k = wv_c.clone();
+                cdp_eval_json(&wv_c, &js, false, move |res| match page_answer(res) {
+                    // The page has the option before it chosen now, so that this key gets to it.
+                    Ok(v) if v["press"] == true => {
+                        let wv_s = wv_k.clone();
+                        dispatch_cdp_key(&wv_k, "ArrowDown", Box::new(move |res| match res {
+                            Ok(()) => cdp_eval_json(&wv_s, &check, false, move |res| on_done(page_answer(res))),
+                            Err(e) => on_done(Err(e)),
+                        }));
+                    }
+                    res => on_done(res),
+                });
             }));
         }
         "set_viewport" => {
             let own = agent_window_viewport(&state_rc.borrow(), tab_id);
             let size = |k: &str| params.get(k).and_then(|v| v.as_i64());
+            let sized = size("width").is_some();
             let w = size("width").unwrap_or(own.0).clamp(320, 3840) as i32;
             let h = size("height").unwrap_or(own.1).clamp(240, 2160) as i32;
             let on_screen = {
@@ -1966,10 +1994,13 @@ fn run_awake_agent_act(
                     let tab = st.tabs.iter().find(|t| t.id == tab_id);
                     tab.map(agent_page_size).unwrap_or_else(|| serde_json::json!({ "width": w, "height": h }))
                 };
-                res["ok"] = true.into();
-                if on_screen {
-                    res["note"] = "The user has this tab on screen, so it keeps the window's size until they switch away. Open a tab with a viewport to test a size.".into();
+                if on_screen && sized && (res["width"] != w || res["height"] != h) {
+                    return on_done(Err(format!(
+                        "The page stays {}x{}: the user has this tab on screen, so it keeps the window's size. It gets {w}x{h} once they switch away. To test a size now, open a tab with a viewport.",
+                        res["width"], res["height"]
+                    )));
                 }
+                res["ok"] = true.into();
                 on_done(Ok(res));
             }));
         }
@@ -2616,6 +2647,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 tab.agent_accessible = true;
                 tab.agent_owned = true;
                 tab.agent_viewport = (vp_w, vp_h);
+                tab.agent_in_background = show == Some(false);
                 tab.agent_visual_at = Some(Instant::now());
                 st.tabs.push(tab);
                 st.pending_agent_tab_waits.push(PendingAgentTabWait {
@@ -2639,6 +2671,9 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             if let Err(e) = agent_tab_webview(state_rc, tab_id) {
                 rpc.reply_err(e);
                 return;
+            }
+            if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.agent_in_background = false;
             }
             follow_agent_tab(state_rc, tab_id, Some(true));
             rpc.reply_ok(agent_tab_info(&state_rc.borrow(), tab_id).unwrap_or_default());
@@ -3042,6 +3077,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             }
             if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.agent_opened.clear();
+                tab.agent_opened_told.clear();
             }
             let (state_c, wv_c) = (state_rc.clone(), wv.clone());
             let url = crate::webview::live_source(&wv);

@@ -145,4 +145,10 @@ fn main() {
         eprintln!("[edgey] Fatal error: {err:?}");
         std::process::exit(1);
     }
+    // The windows are closed and everything is saved. A normal exit would now let go of Direct2D
+    // and WebView2 while Windows is already shutting the process down, where they crash or hang.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
 }

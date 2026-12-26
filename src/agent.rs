@@ -173,7 +173,7 @@ pub fn validate_agent_url(raw: &str, allow_file_urls: bool) -> Result<String, St
     let is_file = lower.starts_with("file://") || is_win_drive || trimmed.starts_with("\\\\");
     if is_file {
         if !allow_file_urls {
-            return Err("file:// URLs are disabled in AI Agent settings.".to_string());
+            return Err("The user does not let AI apps open local files. They can turn that on in Edgey's settings, under AI apps.".to_string());
         }
         if lower.starts_with("file://") {
             return Ok(trimmed.to_string());
@@ -660,7 +660,7 @@ fn act_properties() -> Value {
         "to_y": { "type": "number" },
         "dx": { "type": "number", "description": "For scroll: pixels to the right." },
         "dy": { "type": "number", "description": "For scroll: pixels down (default 500)." },
-        "width": { "type": "integer", "description": "For set_viewport. Without width and height the page gets the window's own size." },
+        "width": { "type": "integer", "description": "For set_viewport, which fails while the user has the tab on screen. Without width and height the page gets the window's own size." },
         "height": { "type": "integer" }
     })
 }
@@ -675,7 +675,7 @@ fn condition_properties() -> Value {
         "url": { "type": "string", "description": "The address contains this." },
         "network_idle_ms": { "type": "integer", "minimum": 100, "maximum": 10000, "description": "No requests for this long." },
         "download": { "type": "boolean", "description": "A download from this tab is finished; returns its path." },
-        "new_tab": { "type": "boolean", "description": "The page opened a tab that no result has listed yet." },
+        "new_tab": { "type": "boolean", "description": "The page opened a tab, now or because of the action just before." },
         "dialog": { "type": "boolean", "description": "The page shows an alert, confirm or prompt." }
     })
 }
@@ -770,10 +770,10 @@ pub fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "URL to open (http, https, localhost or about:blank; local files only if the user allowed them in Edgey's settings)." },
+                    "url": { "type": "string", "description": "URL to open (http, https, localhost or about:blank; file:// and local paths only if the user turned on Open local files in Edgey's settings)." },
                     "workspace": { "type": "string", "description": "Target workspace name or ID." },
                     "create_workspace": { "type": "boolean", "description": "Create the workspace if it does not exist." },
-                    "activate": { "type": "boolean", "description": "Whether to show the tab in the window. By default it is shown when you start working and while the user is watching your tab. Pass false to keep it in the background, where it uses the viewport size." },
+                    "activate": { "type": "boolean", "description": "Whether to show the tab in the window. By default it is shown when you start working and while the user is watching your tab. Pass false to keep it in the background, where it uses the viewport size, until you call activate_tab." },
                     "viewport": {
                         "type": "object",
                         "description": "Page size in the background (default 1280x800). A tab opened with this stays in the background unless activate is true.",
@@ -840,7 +840,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer" },
-                    "url": { "type": "string" },
+                    "url": { "type": "string", "description": "Takes the same addresses as open_tab." },
                     "action": { "type": "string", "enum": ["back", "forward", "reload"], "description": "Instead of a URL." },
                     "skip_cache": { "type": "boolean", "description": "For reload: load everything from the server again." },
                     "wait_until": { "type": "string", "enum": ["load", "none"] },
@@ -928,7 +928,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "act",
-            "description": "Act on the page with real mouse and keyboard input, except that fill and select set the value directly and fire input and change events. Actions fail if the target is missing, disabled, read-only or covered. The result has url if the address changed, focused if the keyboard focus moved, opened_tabs if the action opened any, and dialog if the page now shows an alert, confirm or prompt.",
+            "description": "Act on the page with real mouse and keyboard input. fill replaces the text at once, with a real input event; its change event is simulated, and a real one follows when the field loses the focus. Text over 2000 characters, dates, times, colors and sliders are set directly, with simulated events. Actions fail if the target is missing, disabled, read-only or covered. The result has url if the address changed, focused if the keyboard focus moved, opened_tabs if the action opened any, and dialog if the page now shows an alert, confirm or prompt.",
             "inputSchema": {
                 "type": "object",
                 "properties": with_tab_id(act_properties()),
@@ -1209,15 +1209,15 @@ fn check_step(schema: &Value, step: &Value, tab_id: Option<&Value>) -> Result<()
         }
     }
     let what = step.get("action").and_then(|a| a.as_str()).unwrap_or("The step").to_string();
-    check_fields(schema, &step, &what)?;
-    if what != "wait_for" {
-        return check_action(&step);
+    if what == "wait_for" {
+        let mut fields = wait_properties();
+        fields["action"] = json!({ "type": "string" });
+        check_fields(&json!({ "properties": fields }), &step, &what)?;
+        return check_wait(&step);
     }
-    let known = wait_properties();
-    if let Some(name) = step.as_object().into_iter().flatten().find(|(k, v)| *k != "action" && known.get(k).is_none() && !is_empty(v)) {
-        return Err(format!("wait_for does not use {}.", name.0));
-    }
-    check_wait(&step)
+    // First what the action itself takes, as the schema knows the fields of all of them.
+    check_action(&step)?;
+    check_fields(schema, &step, &what)
 }
 
 /// The site as it is stored in the list of sites that AI apps stay away from.
@@ -1468,8 +1468,9 @@ pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str, t
     page_call("fill", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(text), json!(typed)])
 }
 
-pub fn build_select_js(ref_id: Option<&str>, selector: Option<&str>, value: &str) -> String {
-    page_call("select", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(value)])
+/// `pressed`: the key that chooses the option was sent, so see to it that it did.
+pub fn build_select_js(ref_id: Option<&str>, selector: Option<&str>, value: &str, pressed: bool) -> String {
+    page_call("select", &[json!(clean_ref(ref_id)), json!(clean_selector(selector)), json!(value), json!(pressed)])
 }
 
 /// How long the agent's cursor takes to reach its next target.
@@ -1988,7 +1989,9 @@ mod tests {
         bad("wait_for", json!({ "tab_id": 1, "any_of": [{ "txt": "b" }] }), "has no 'txt'");
         ok("batch", json!({ "tab_id": 1, "steps": [{ "action": "click", "ref": "e1" }, { "action": "wait_for", "text": "a" }, { "wait_for": { "text": "a" } }] }));
         bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "click", "ref": "e1" }, { "action": "click", "ref": "e1", "text": "a" }] }), "Batch step 1: click does not use text");
-        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "wait_for", "ref": "e1", "text": "a" }] }), "wait_for does not use ref");
+        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "wait_for", "ref": "e1", "text": "a" }] }), "wait_for has no 'ref'");
+        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "click", "ref": "e1", "delay": 5 }] }), "click does not use delay. It takes: ref, selector, x, y, modifiers.");
+        bad("batch", json!({ "tab_id": 1, "steps": [{ "action": "tap" }] }), "one of: click");
         ok("navigate", json!({ "tab_id": 1, "action": "reload", "skip_cache": true }));
         bad("navigate", json!({ "tab_id": 1 }), "url or an action");
         bad("find", json!({ "tab_id": 1, "limit": 3 }), "text or role");

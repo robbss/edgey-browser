@@ -163,13 +163,20 @@ pub fn is_in_dir(path: &str, dir: &str) -> bool {
 }
 
 /// Whether the file at `path` is complete, with `size` bytes. WebView2 marks it as coming from the
-/// internet at the very end, and calls the download finished moments later.
+/// internet at the very end, and calls the download finished moments later. A file from this PC or
+/// the local network gets no mark. There, WebView2 letting go of the file tells that it is done.
 pub fn has_arrived(path: &Path, size: u64) -> bool {
     let mark_age = std::fs::metadata(path)
         .ok()
         .filter(|m| m.len() == size)
         .and_then(|m| m.modified().ok()?.elapsed().ok());
-    mark_age.is_some_and(|age| age.as_secs() >= 2) && zone_mark(path).exists()
+    mark_age.is_some_and(|age| age.as_secs() >= 2) && (zone_mark(path).exists() || !is_being_written(path))
+}
+
+fn is_being_written(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_DELETE: u32 = 5;
+    std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_DELETE).open(path).is_err()
 }
 
 /// Whether SmartScreen looked at the file. It leaves a mark of its own.

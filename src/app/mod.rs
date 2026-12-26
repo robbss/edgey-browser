@@ -1243,6 +1243,10 @@ pub struct Tab {
     pub agent_acted_at: Option<Instant>,
     /// Tabs and blocked pop-ups that came from the agent's last action.
     pub agent_opened: Vec<serde_json::Value>,
+    /// Those that the action's own result listed, for a `wait_for` that comes after it.
+    pub agent_opened_told: Vec<serde_json::Value>,
+    /// The agent asked to keep the tab in the background, until it shows it with `activate_tab`.
+    pub agent_in_background: bool,
     /// The tab whose page opened this one for the agent.
     pub agent_opener: Option<u64>,
     /// AI apps may look at the tab but not use it.
@@ -4360,6 +4364,8 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         agent_dialog: None,
         agent_acted_at: None,
         agent_opened: Vec::new(),
+        agent_opened_told: Vec::new(),
+        agent_in_background: false,
         agent_opener: None,
         agent_view_only: false,
         agent_handover: None,
