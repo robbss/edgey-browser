@@ -823,6 +823,7 @@ pub fn open_in_process_window(launch: WindowLaunchConfig) -> windows_core::Resul
             .any(|w| w.try_borrow().is_ok_and(|s| s.agent_paused)),
         agent_status_text: String::new(),
         agent_status_until: None,
+        agent_last_tab: None,
         pending_agent_tab_waits: Vec::new(),
         pending_agent_nav_waits: Vec::new(),
         html_fullscreen_tab_id: None,

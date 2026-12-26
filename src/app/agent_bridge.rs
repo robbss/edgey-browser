@@ -372,27 +372,22 @@ where
     });
 }
 
-pub(super) fn dispatch_cdp_click(wv: &ICoreWebView2, x: f64, y: f64, clicks: i32, on_done: Box<dyn FnOnce(Result<(), String>) + 'static>) {
-    let wv2 = wv.clone();
-    let wv3 = wv.clone();
+/// Clicks with real mouse input.
+fn dispatch_cdp_click(
+    wv: &ICoreWebView2,
+    (x, y): (f64, f64),
+    clicks: i32,
+    on_done: Box<dyn FnOnce(Result<(), String>) + 'static>,
+) {
+    let event = move |kind: &str| {
+        serde_json::json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": clicks }).to_string()
+    };
+    let wv_c = wv.clone();
     let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
     crate::webview::call_cdp_method(wv, "Input.dispatchMouseEvent", &mv, move |_| {
-        let down = serde_json::json!({
-            "type": "mousePressed",
-            "x": x, "y": y,
-            "button": "left",
-            "clickCount": clicks
-        })
-        .to_string();
-        crate::webview::call_cdp_method(&wv2, "Input.dispatchMouseEvent", &down, move |_| {
-            let up = serde_json::json!({
-                "type": "mouseReleased",
-                "x": x, "y": y,
-                "button": "left",
-                "clickCount": clicks
-            })
-            .to_string();
-            crate::webview::call_cdp_method(&wv3, "Input.dispatchMouseEvent", &up, move |r| {
+        let wv_up = wv_c.clone();
+        crate::webview::call_cdp_method(&wv_c, "Input.dispatchMouseEvent", &event("mousePressed"), move |_| {
+            crate::webview::call_cdp_method(&wv_up, "Input.dispatchMouseEvent", &event("mouseReleased"), move |r| {
                 on_done(r.map(|_| ()));
             });
         });
@@ -430,18 +425,319 @@ pub(super) fn dispatch_cdp_key(wv: &ICoreWebView2, spec: &str, on_done: Box<dyn 
 }
 
 pub(super) fn show_agent_visual(
+    state_rc: &Rc<RefCell<AppState>>,
     wv: &ICoreWebView2,
+    tab_id: u64,
     action: &str,
     label: &str,
-    coords: Option<(f64, f64)>,
-    rect: Option<(f64, f64, f64, f64)>,
+    target: AgentTarget,
     ripple: bool,
 ) {
-    let js = crate::agent::build_agent_visual_js(action, label, coords, rect, ripple);
+    let from = {
+        let mut st = state_rc.borrow_mut();
+        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let from = tab.agent_cursor;
+        tab.agent_cursor = target.at.or(from);
+        tab.agent_visual_at = Some(Instant::now());
+        from
+    };
+    let js = crate::agent::build_agent_visual_js(action, label, target.at, target.rect, ripple, from);
     unsafe {
         let h = windows_core::HSTRING::from(js);
         let _ = wv.ExecuteScript(&h, None);
     }
+}
+
+/// Puts the cursor back after the page it was on was replaced by another one.
+pub(super) fn resume_agent_visual(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let found = {
+        let st = state_rc.borrow();
+        st.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .filter(|t| {
+                !st.agent_paused
+                    && t.agent_accessible
+                    && t.agent_visual_at.is_some_and(|at| {
+                        at.elapsed().as_millis() < u128::from(crate::agent::AGENT_CURSOR_MS)
+                    })
+            })
+            .and_then(|t| Some((t.webview.clone()?, t.agent_cursor)))
+    };
+    if let Some((wv, from)) = found {
+        let js = crate::agent::build_agent_visual_js("", "", None, None, false, from);
+        unsafe {
+            let h = windows_core::HSTRING::from(js);
+            let _ = wv.ExecuteScript(&h, None);
+        }
+    }
+}
+
+/// Whether the user can see the tab, alone or in split view.
+pub(super) fn is_tab_on_screen(st: &AppState, tab_id: u64) -> bool {
+    st.active_tab_id == tab_id
+        || st.split_view.is_some_and(|sv| {
+            let pair = [sv.left_tab_id, sv.right_tab_id];
+            pair.contains(&tab_id) && pair.contains(&st.active_tab_id)
+        })
+}
+
+/// Whether agents may use the tab, and whether the user paused them. Recorded flows also run in
+/// tabs that no agent may use, so callers compare this with how it was.
+fn agent_access(st: &AppState, tab_id: u64) -> (bool, bool) {
+    let shared = st.tabs.iter().any(|t| t.id == tab_id && t.agent_accessible);
+    (shared, st.agent_paused)
+}
+
+/// Lets a tab that is not on screen draw out of view, next to the window, and goes on once it has.
+/// The engine drops clicks and keys, without an error, for a page that has not drawn yet.
+fn wake_hidden_tab(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: &ICoreWebView2,
+    tab_id: u64,
+    go: Box<dyn FnOnce(Result<(), String>) + 'static>,
+) {
+    let (hidden, start, before) = {
+        let mut st = state_rc.borrow_mut();
+        let hidden = !is_tab_on_screen(&st, tab_id);
+        let start = hidden
+            && st
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .is_some_and(|t| t.agent_awake.replace(Instant::now()).is_none());
+        (hidden, start, agent_access(&st, tab_id))
+    };
+    if !hidden {
+        go(Ok(()));
+        return;
+    }
+    if start {
+        layout_webviews(state_rc);
+        set_agent_focus(wv, true);
+    }
+    let js = "new Promise(r => { requestAnimationFrame(() => requestAnimationFrame(() => r(true))); setTimeout(() => r(false), 500); })";
+    let state_rc = state_rc.clone();
+    cdp_eval_json(wv, js, true, move |_| {
+        let after = agent_access(&state_rc.borrow(), tab_id);
+        go(if after == before { Ok(()) } else { Err("Stopped by the user.".to_string()) });
+    });
+}
+
+pub(super) fn set_agent_focus(wv: &ICoreWebView2, on: bool) {
+    let params = serde_json::json!({ "enabled": on }).to_string();
+    crate::webview::call_cdp_method(wv, "Emulation.setFocusEmulationEnabled", &params, |_| {});
+}
+
+/// Leaves the page as it was before the agent worked in it.
+pub(super) fn release_agent_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64) {
+    let (wv, awake) = {
+        let mut st = state_rc.borrow_mut();
+        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.agent_visual_at = None;
+        (tab.webview.clone(), tab.agent_awake.take().is_some())
+    };
+    if let Some(wv) = wv {
+        if awake {
+            set_agent_focus(&wv, false);
+        }
+        remove_agent_visual(&wv);
+    }
+    if awake {
+        layout_webviews(state_rc);
+    }
+}
+
+/// Releases every tab, once the agent is paused or gone.
+pub(super) fn release_agent_tabs(state_rc: &Rc<RefCell<AppState>>) {
+    let ids: Vec<u64> = {
+        let st = state_rc.borrow();
+        st.tabs.iter().filter(|t| t.agent_visual_at.is_some() || t.agent_awake.is_some()).map(|t| t.id).collect()
+    };
+    for id in ids {
+        release_agent_tab(state_rc, id);
+    }
+}
+
+/// Lets hidden tabs rest once the agent has left them alone for a while.
+pub(super) fn rest_idle_agent_tabs(state_rc: &Rc<RefCell<AppState>>) {
+    let idle: Vec<u64> = {
+        let st = state_rc.borrow();
+        st.tabs
+            .iter()
+            .filter(|t| {
+                t.agent_awake.is_some_and(|at| {
+                    at.elapsed().as_millis() > u128::from(crate::agent::AGENT_CURSOR_MS)
+                })
+            })
+            .map(|t| t.id)
+            .collect()
+    };
+    for id in idle {
+        release_agent_tab(state_rc, id);
+    }
+}
+
+/// The user gets this long without agent activity before a tab is shown to them again.
+const AGENT_FOLLOW_PAUSE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Whether to bring the agent's tab to the front: when it starts working, and while the user keeps
+/// watching. Someone who went to another tab stays there.
+fn should_show_agent_tab(last: Option<(u64, std::time::Duration)>, active: u64) -> bool {
+    last.is_none_or(|(tab, ago)| tab == active || ago > AGENT_FOLLOW_PAUSE)
+}
+
+/// Notes that the agent works in this tab, and shows the tab if that suits the user.
+/// `show` overrides the choice.
+pub(super) fn follow_agent_tab(state_rc: &Rc<RefCell<AppState>>, tab_id: u64, show: Option<bool>) {
+    let switch = {
+        let mut st = state_rc.borrow_mut();
+        let last = st.agent_last_tab.map(|(tab, at)| (tab, at.elapsed()));
+        st.agent_last_tab = Some((tab_id, Instant::now()));
+        let busy = st.browser_fullscreen
+            || st.html_fullscreen_tab_id == Some(st.active_tab_id)
+            || !matches!(st.overlay_mode, OverlayMode::Hidden | OverlayMode::TabPreview);
+        st.active_tab_id != tab_id
+            && show.unwrap_or_else(|| !busy && should_show_agent_tab(last, st.active_tab_id))
+    };
+    if switch {
+        handle_event(state_rc, AppEvent::SwitchTab(tab_id));
+    }
+}
+
+/// Waits `ms` if the user can see the tab, then goes on, unless they stopped the agent meanwhile.
+fn pause_for_viewer(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: &ICoreWebView2,
+    tab_id: u64,
+    ms: u64,
+    go: Box<dyn FnOnce(Result<(), String>) + 'static>,
+) {
+    let (watched, before) = {
+        let st = state_rc.borrow();
+        (
+            is_tab_on_screen(&st, tab_id)
+                && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(st.hwnd) }.as_bool(),
+            agent_access(&st, tab_id),
+        )
+    };
+    if !watched {
+        go(Ok(()));
+        return;
+    }
+    let js = format!("new Promise(r => setTimeout(() => r(true), {ms}))");
+    let state_rc = state_rc.clone();
+    cdp_eval_json(wv, &js, true, move |res| {
+        let after = agent_access(&state_rc.borrow(), tab_id);
+        go(match res {
+            Err(_) => Err("The page changed before the action. Run snapshot again.".to_string()),
+            Ok(_) if after != before => Err("Stopped by the user.".to_string()),
+            Ok(_) => Ok(()),
+        });
+    });
+}
+
+/// Where an action happens on the page, for drawing it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct AgentTarget {
+    at: Option<(f64, f64)>,
+    rect: Option<(f64, f64, f64, f64)>,
+}
+
+/// Scrolls the element into view and returns where it is and what it is called.
+fn locate_agent_target<F>(wv: &ICoreWebView2, js: &str, on_done: F)
+where
+    F: FnOnce(Result<(AgentTarget, String), String>) + 'static,
+{
+    cdp_eval_json(wv, js, false, move |res| {
+        on_done(res.and_then(|v| {
+            if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+                let err = v.get("error").and_then(|e| e.as_str());
+                return Err(err.unwrap_or("Target not found.").to_string());
+            }
+            let num = |k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
+            let target = AgentTarget {
+                at: Some((num("x"), num("y"))),
+                rect: Some((num("rx"), num("ry"), num("rw"), num("rh"))),
+            };
+            let label = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
+            Ok((target, label.to_string()))
+        }));
+    });
+}
+
+/// Moves the cursor to the element and highlights it, so the user sees what is about to happen.
+fn approach_agent_target(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: &ICoreWebView2,
+    tab_id: u64,
+    verb: &'static str,
+    target_js: &str,
+    go: Box<dyn FnOnce(Result<(), String>) + 'static>,
+) {
+    let state_rc = state_rc.clone();
+    let wv_c = wv.clone();
+    locate_agent_target(wv, target_js, move |res| match res {
+        Ok((target, label)) => {
+            show_agent_visual(&state_rc, &wv_c, tab_id, verb, &label, target, false);
+            pause_for_viewer(&state_rc, &wv_c, tab_id, crate::agent::AGENT_GLIDE_MS + 40, go);
+        }
+        Err(e) => go(Err(e)),
+    });
+}
+
+/// Sends the real mouse input for click, dblclick and hover.
+fn run_agent_pointer(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: &ICoreWebView2,
+    tab_id: u64,
+    action: String,
+    label: &str,
+    target: AgentTarget,
+    on_done: Box<dyn FnOnce(Result<serde_json::Value, String>) + 'static>,
+) {
+    let (x, y) = target.at.unwrap_or_default();
+    let is_hover = action == "hover";
+    let clicks = if action == "dblclick" { 2 } else { 1 };
+    show_agent_visual(state_rc, wv, tab_id, pointer_verb(&action), label, target, !is_hover);
+    let finish = move |r: Result<(), String>| {
+        on_done(r.map(|_| serde_json::json!({ "ok": true, "action": action, "x": x, "y": y })));
+    };
+    if is_hover {
+        let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
+        crate::webview::call_cdp_method(wv, "Input.dispatchMouseEvent", &mv, move |r| finish(r.map(|_| ())));
+    } else {
+        dispatch_cdp_click(wv, (x, y), clicks, Box::new(finish));
+    }
+}
+
+fn pointer_verb(action: &str) -> &'static str {
+    match action {
+        "hover" => "Hovering",
+        "dblclick" => "Double-clicking",
+        _ => "Clicking",
+    }
+}
+
+/// Presses Enter after text was entered, once the user had a moment to read it.
+fn submit_agent_text(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: &ICoreWebView2,
+    tab_id: u64,
+    action: &'static str,
+    on_done: Box<dyn FnOnce(Result<serde_json::Value, String>) + 'static>,
+) {
+    let wv_c = wv.clone();
+    pause_for_viewer(state_rc, wv, tab_id, 250, Box::new(move |res| match res {
+        Ok(()) => dispatch_cdp_key(&wv_c, "Enter", Box::new(move |r| {
+            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": action, "submitted": true })));
+        })),
+        Err(e) => on_done(Err(e)),
+    }));
 }
 
 pub(super) fn set_agent_visual_visible(wv: &ICoreWebView2, visible: bool) {
@@ -452,7 +748,7 @@ pub(super) fn set_agent_visual_visible(wv: &ICoreWebView2, visible: bool) {
     }
 }
 
-pub(super) fn remove_agent_visual(wv: &ICoreWebView2) {
+fn remove_agent_visual(wv: &ICoreWebView2) {
     let js = crate::agent::build_remove_agent_visual_js();
     unsafe {
         let h = windows_core::HSTRING::from(js);
@@ -460,17 +756,26 @@ pub(super) fn remove_agent_visual(wv: &ICoreWebView2) {
     }
 }
 
-pub(super) fn extract_visual_rect(v: &serde_json::Value) -> Option<(f64, f64, f64, f64)> {
-    Some((
-        v.get("rx")?.as_f64()?,
-        v.get("ry")?.as_f64()?,
-        v.get("rw")?.as_f64()?,
-        v.get("rh")?.as_f64()?,
-    ))
+pub(super) fn run_agent_act(
+    state_rc: &Rc<RefCell<AppState>>,
+    wv: ICoreWebView2,
+    tab_id: u64,
+    params: serde_json::Value,
+    on_done: Box<dyn FnOnce(Result<serde_json::Value, String>) + 'static>,
+) {
+    if params.get("action").and_then(|v| v.as_str()) == Some("set_viewport") {
+        run_awake_agent_act(state_rc, wv, tab_id, params, on_done);
+        return;
+    }
+    let state_c = state_rc.clone();
+    let wv_c = wv.clone();
+    wake_hidden_tab(state_rc, &wv, tab_id, Box::new(move |res| match res {
+        Ok(()) => run_awake_agent_act(&state_c, wv_c, tab_id, params, on_done),
+        Err(e) => on_done(Err(e)),
+    }));
 }
 
-
-pub(super) fn run_agent_act(
+fn run_awake_agent_act(
     state_rc: &Rc<RefCell<AppState>>,
     wv: ICoreWebView2,
     tab_id: u64,
@@ -490,90 +795,72 @@ pub(super) fn run_agent_act(
 
     match action.as_str() {
         "click" | "dblclick" | "hover" => {
-            let clicks = if action == "dblclick" { 2 } else { 1 };
-            let is_hover = action == "hover";
+            let state_c = state_rc.clone();
+            let wv_c = wv.clone();
             if let (Some(x), Some(y)) = (
                 params.get("x").and_then(|v| v.as_f64()),
                 params.get("y").and_then(|v| v.as_f64()),
             ) {
-                if is_hover {
-                    show_agent_visual(&wv, "Hovering", "", Some((x, y)), None, false);
-                    let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
-                    crate::webview::call_cdp_method(&wv, "Input.dispatchMouseEvent", &mv, move |r| {
-                        on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "hover", "x": x, "y": y })));
-                    });
-                } else {
-                    let act_lbl = action.clone();
-                    let verb = if clicks == 2 { "Double-clicking" } else { "Clicking" };
-                    show_agent_visual(&wv, verb, "", Some((x, y)), None, true);
-                    dispatch_cdp_click(&wv, x, y, clicks, Box::new(move |r| {
-                        on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
-                    }));
-                }
+                let target = AgentTarget { at: Some((x, y)), rect: None };
+                show_agent_visual(state_rc, &wv, tab_id, pointer_verb(&action), "", target, false);
+                pause_for_viewer(state_rc, &wv, tab_id, crate::agent::AGENT_GLIDE_MS + 40, Box::new(move |res| match res {
+                    Ok(()) => run_agent_pointer(&state_c, &wv_c, tab_id, action, "", target, on_done),
+                    Err(e) => on_done(Err(e)),
+                }));
                 return;
             }
             let js = crate::agent::build_resolve_target_js(ref_id.as_deref(), selector.as_deref());
-            let wv_c = wv.clone();
-            let act_lbl = action.clone();
-            cdp_eval_json(&wv, &js, false, move |res| match res {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
-                    let x = v.get("x").and_then(|n| n.as_f64()).unwrap_or(0.0);
-                    let y = v.get("y").and_then(|n| n.as_f64()).unwrap_or(0.0);
-                    let rect = extract_visual_rect(&v);
-                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
-                    if is_hover {
-                        show_agent_visual(&wv_c, "Hovering", lbl, Some((x, y)), rect, false);
-                        let mv = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y }).to_string();
-                        crate::webview::call_cdp_method(&wv_c, "Input.dispatchMouseEvent", &mv, move |r| {
-                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
-                        });
-                    } else {
-                        let verb = if clicks == 2 { "Double-clicking" } else { "Clicking" };
-                        show_agent_visual(&wv_c, verb, lbl, Some((x, y)), rect, true);
-                        dispatch_cdp_click(&wv_c, x, y, clicks, Box::new(move |r| {
-                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": act_lbl, "x": x, "y": y })));
-                        }));
-                    }
+            let js_c = js.clone();
+            approach_agent_target(state_rc, &wv, tab_id, pointer_verb(&action), &js, Box::new(move |res| {
+                if let Err(e) = res {
+                    on_done(Err(e));
+                    return;
                 }
-                Ok(v) => on_done(Err(
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .unwrap_or("Target not found.")
-                        .to_string(),
-                )),
-                Err(e) => on_done(Err(e)),
-            });
+                // The page may have moved the element while the cursor was on its way.
+                let wv_p = wv_c.clone();
+                locate_agent_target(&wv_c, &js_c, move |res| match res {
+                    Ok((target, label)) => {
+                        run_agent_pointer(&state_c, &wv_p, tab_id, action, &label, target, on_done)
+                    }
+                    Err(e) => on_done(Err(e)),
+                });
+            }));
         }
         "fill" => {
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-            let js = crate::agent::build_fill_js(ref_id.as_deref(), selector.as_deref(), &text);
+            let js = crate::agent::build_resolve_target_js(ref_id.as_deref(), selector.as_deref());
+            let state_c = state_rc.clone();
             let wv_c = wv.clone();
-            cdp_eval_json(&wv, &js, false, move |res| match res {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
-                    let coords = v.get("x").and_then(|n| n.as_f64()).zip(v.get("y").and_then(|n| n.as_f64()));
-                    let rect = extract_visual_rect(&v);
-                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
-                    show_agent_visual(&wv_c, "Typing into", lbl, coords, rect, false);
-                    if submit {
-                        dispatch_cdp_key(&wv_c, "Enter", Box::new(move |r| {
-                            on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "fill", "submitted": true })));
-                        }));
-                    } else {
-                        on_done(Ok(serde_json::json!({ "ok": true, "action": "fill" })));
-                    }
+            approach_agent_target(state_rc, &wv, tab_id, "Typing into", &js, Box::new(move |res| {
+                if let Err(e) = res {
+                    on_done(Err(e));
+                    return;
                 }
-                Ok(v) => on_done(Err(
-                    v.get("error").and_then(|e| e.as_str()).unwrap_or("Fill failed.").to_string()
-                )),
-                Err(e) => on_done(Err(e)),
-            });
+                let watched = is_tab_on_screen(&state_c.borrow(), tab_id);
+                let js = crate::agent::build_fill_js(ref_id.as_deref(), selector.as_deref(), &text, watched);
+                let wv_f = wv_c.clone();
+                cdp_eval_json(&wv_c, &js, true, move |res| match res {
+                    Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
+                        if submit {
+                            submit_agent_text(&state_c, &wv_f, tab_id, "fill", on_done);
+                        } else {
+                            on_done(Ok(serde_json::json!({ "ok": true, "action": "fill" })));
+                        }
+                    }
+                    Ok(v) => on_done(Err(
+                        v.get("error").and_then(|e| e.as_str()).unwrap_or("Fill failed.").to_string()
+                    )),
+                    Err(e) => on_done(Err(e)),
+                });
+            }));
         }
         "type" => {
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-            show_agent_visual(&wv, "Typing", "", None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Typing", "", AgentTarget::default(), false);
             let ins = serde_json::json!({ "text": text }).to_string();
+            let state_c = state_rc.clone();
             let wv_c = wv.clone();
             crate::webview::call_cdp_method(&wv, "Input.insertText", &ins, move |r| {
                 if let Err(e) = r {
@@ -581,9 +868,7 @@ pub(super) fn run_agent_act(
                     return;
                 }
                 if submit {
-                    dispatch_cdp_key(&wv_c, "Enter", Box::new(move |kr| {
-                        on_done(kr.map(|_| serde_json::json!({ "ok": true, "action": "type", "submitted": true })));
-                    }));
+                    submit_agent_text(&state_c, &wv_c, tab_id, "type", on_done);
                 } else {
                     on_done(Ok(serde_json::json!({ "ok": true, "action": "type" })));
                 }
@@ -592,7 +877,7 @@ pub(super) fn run_agent_act(
         "press_key" => {
             let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
             let key_lbl = key.to_string();
-            show_agent_visual(&wv, "Pressing", &key_lbl, None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Pressing", &key_lbl, AgentTarget::default(), false);
             dispatch_cdp_key(&wv, key, Box::new(move |r| {
                 on_done(r.map(|_| serde_json::json!({ "ok": true, "action": "press_key", "key": key_lbl })));
             }));
@@ -600,39 +885,45 @@ pub(super) fn run_agent_act(
         "scroll" => {
             let dx = params.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = params.get("dy").and_then(|v| v.as_f64()).unwrap_or(500.0);
-            show_agent_visual(&wv, "Scrolling", "", None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Scrolling", "", AgentTarget::default(), false);
             let js = format!("(() => {{ window.scrollBy({dx}, {dy}); return {{ ok: true, x: Math.round(window.scrollX), y: Math.round(window.scrollY) }}; }})()");
             cdp_eval_json(&wv, &js, false, on_done);
         }
         "select" => {
-            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let js = crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), text);
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let js = crate::agent::build_resolve_target_js(ref_id.as_deref(), selector.as_deref());
             let wv_c = wv.clone();
-            cdp_eval_json(&wv, &js, false, move |res| match res {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
-                    let coords = v.get("x").and_then(|n| n.as_f64()).zip(v.get("y").and_then(|n| n.as_f64()));
-                    let rect = extract_visual_rect(&v);
-                    let lbl = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
-                    show_agent_visual(&wv_c, "Selecting in", lbl, coords, rect, false);
-                    on_done(Ok(v));
+            approach_agent_target(state_rc, &wv, tab_id, "Selecting in", &js, Box::new(move |res| {
+                if let Err(e) = res {
+                    on_done(Err(e));
+                    return;
                 }
-                Ok(v) => on_done(Err(
-                    v.get("error").and_then(|e| e.as_str()).unwrap_or("Select failed.").to_string()
-                )),
-                Err(e) => on_done(Err(e)),
-            });
+                let js = crate::agent::build_select_js(ref_id.as_deref(), selector.as_deref(), &text);
+                cdp_eval_json(&wv_c, &js, false, move |res| match res {
+                    Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => on_done(Ok(v)),
+                    Ok(v) => on_done(Err(
+                        v.get("error").and_then(|e| e.as_str()).unwrap_or("Select failed.").to_string()
+                    )),
+                    Err(e) => on_done(Err(e)),
+                });
+            }));
         }
         "set_viewport" => {
             let w = params.get("width").and_then(|v| v.as_i64()).unwrap_or(1280).clamp(320, 3840) as i32;
             let h = params.get("height").and_then(|v| v.as_i64()).unwrap_or(800).clamp(240, 2160) as i32;
-            {
+            let on_screen = {
                 let mut st = state_rc.borrow_mut();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.agent_viewport = (w, h);
                 }
-            }
+                is_tab_on_screen(&st, tab_id)
+            };
             layout_webviews(state_rc);
-            on_done(Ok(serde_json::json!({ "ok": true, "width": w, "height": h })));
+            let mut res = serde_json::json!({ "ok": true, "width": w, "height": h });
+            if on_screen {
+                res["note"] = "The user has this tab on screen, so it keeps the window's size until they switch away. Open a tab with a viewport to test a size.".into();
+            }
+            on_done(Ok(res));
         }
         other => on_done(Err(format!("Unknown action '{other}'."))),
     }
@@ -870,7 +1161,11 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             };
             let ws_spec = params.get("workspace").and_then(|v| v.as_str());
             let create_ws = params.get("create_workspace").and_then(|v| v.as_bool()).unwrap_or(false);
-            let activate = params.get("activate").and_then(|v| v.as_bool()).unwrap_or(false);
+            // A page size only applies in the background.
+            let show = params
+                .get("activate")
+                .and_then(|v| v.as_bool())
+                .or_else(|| params.get("viewport").map(|_| false));
             let vp_w = params
                 .pointer("/viewport/width")
                 .and_then(|v| v.as_i64())
@@ -899,12 +1194,8 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 tab.agent_accessible = true;
                 tab.agent_owned = true;
                 tab.agent_viewport = (vp_w, vp_h);
+                tab.agent_visual_at = Some(Instant::now());
                 st.tabs.push(tab);
-                if activate {
-                    st.active_workspace_id = ws_id;
-                    st.active_tab_id = id;
-                    record_tab_active(&mut st.tab_mru, id);
-                }
                 st.pending_agent_tab_waits.push(PendingAgentTabWait {
                     tab_id: id,
                     rpc: rpc.clone(),
@@ -914,6 +1205,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 (id, ws_name)
             };
             set_agent_status(state_rc, format!("Opening {}", extract_host(&url)));
+            follow_agent_tab(state_rc, created.0, show);
             ensure_tab_loaded(state_rc, created.0);
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -933,7 +1225,16 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 .map(|t| t.agent_accessible);
             match allowed {
                 Some(true) => {
+                    let watched = {
+                        let st = state_rc.borrow();
+                        st.active_tab_id == tab_id && st.agent_last_tab.is_some_and(|(t, _)| t == tab_id)
+                    };
                     handle_event(state_rc, AppEvent::CloseTab(Some(tab_id)));
+                    if watched {
+                        // The user did not leave the agent's tab, so its next one is shown again.
+                        let mut st = state_rc.borrow_mut();
+                        st.agent_last_tab = Some((st.active_tab_id, Instant::now()));
+                    }
                     rpc.reply_ok(serde_json::json!({ "ok": true, "closed_tab_id": tab_id }));
                 }
                 Some(false) => rpc.reply_err(format!("Tab {tab_id} is not accessible to AI agents.")),
@@ -1006,8 +1307,9 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                     return;
                 }
             };
+            follow_agent_tab(state_rc, tab_id, None);
             set_agent_status(state_rc, format!("Navigating {}", extract_host(&url)));
-            show_agent_visual(&wv, "Navigating…", &extract_host(&url), None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Navigating…", &extract_host(&url), AgentTarget::default(), false);
             if wait_until == "load" {
                 state_rc.borrow_mut().pending_agent_nav_waits.push(PendingAgentNavWait {
                     tab_id,
@@ -1060,7 +1362,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 return;
             }
             let js = crate::agent::build_wait_for_js(sel, txt, timeout_ms);
-            show_agent_visual(&wv, "Waiting…", "", None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Waiting…", "", AgentTarget::default(), false);
             cdp_eval_json(&wv, &js, true, move |res| match res {
                 Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => rpc.reply_ok(v),
                 Ok(v) => rpc.reply_err(v.get("error").and_then(|e| e.as_str()).unwrap_or("Timed out.")),
@@ -1082,7 +1384,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             let interactive_only = params.get("interactive_only").and_then(|v| v.as_bool()).unwrap_or(true);
             let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(16_000).clamp(500, 60_000) as usize;
             set_agent_status(state_rc, format!("Reading {}", extract_host(&url)));
-            show_agent_visual(&wv, "Reading page", "", None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Reading page", "", AgentTarget::default(), false);
             let js = crate::agent::build_snapshot_js(interactive_only);
             cdp_eval_json(&wv, &js, false, move |res| match res {
                 Ok(val) => rpc.reply_ok(serde_json::Value::String(crate::agent::format_snapshot_text(&val, max_chars))),
@@ -1103,7 +1405,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             };
             let max_chars = params.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(24_000).clamp(500, 100_000) as usize;
             set_agent_status(state_rc, format!("Extracting {}", extract_host(&url)));
-            show_agent_visual(&wv, "Extracting text", "", None, None, false);
+            show_agent_visual(state_rc, &wv, tab_id, "Extracting text", "", AgentTarget::default(), false);
             let js = crate::agent::build_extract_markdown_js(max_chars);
             cdp_eval_json(&wv, &js, false, move |res| match res {
                 Ok(val) => rpc.reply_ok(val),
@@ -1127,26 +1429,52 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
             let annotate = params.get("annotate_refs").and_then(|v| v.as_bool()).unwrap_or(false);
             set_agent_status(state_rc, format!("Capturing {}", extract_host(&url)));
 
-            let cdp_params = serde_json::json!({
-                "format": "jpeg",
-                "quality": quality,
-                "captureBeyondViewport": full_page,
-            })
-            .to_string();
+            let wv_c = wv.clone();
+            wake_hidden_tab(state_rc, &wv, tab_id, Box::new(move |res| {
+                if let Err(e) = res {
+                    rpc.reply_err(e);
+                    return;
+                }
+                let wv = wv_c;
+                let cdp_params = serde_json::json!({
+                    "format": "jpeg",
+                    "quality": quality,
+                    "captureBeyondViewport": full_page,
+                })
+                .to_string();
 
-            if annotate {
-                let wv_cap = wv.clone();
-                let show_js = format!(
-                    "(() => {{ {}; return true; }})()",
-                    crate::agent::build_annotate_refs_js(true)
-                );
-                set_agent_visual_visible(&wv, false);
-                cdp_eval_json(&wv, &show_js, false, move |_| {
-                    let wv_rm = wv_cap.clone();
-                    crate::webview::call_cdp_method(&wv_cap, "Page.captureScreenshot", &cdp_params, move |res| {
-                        let hide_js = crate::agent::build_annotate_refs_js(false);
-                        cdp_eval_json(&wv_rm, &hide_js, false, |_| {});
-                        set_agent_visual_visible(&wv_rm, true);
+                if annotate {
+                    let wv_cap = wv.clone();
+                    let show_js = format!(
+                        "(() => {{ {}; return true; }})()",
+                        crate::agent::build_annotate_refs_js(true)
+                    );
+                    set_agent_visual_visible(&wv, false);
+                    cdp_eval_json(&wv, &show_js, false, move |_| {
+                        let wv_rm = wv_cap.clone();
+                        crate::webview::call_cdp_method(&wv_cap, "Page.captureScreenshot", &cdp_params, move |res| {
+                            let hide_js = crate::agent::build_annotate_refs_js(false);
+                            cdp_eval_json(&wv_rm, &hide_js, false, |_| {});
+                            set_agent_visual_visible(&wv_rm, true);
+                            match res {
+                                Ok(val) => {
+                                    let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                                    rpc.reply_ok(serde_json::json!({
+                                        "__image_base64": b64,
+                                        "url": url,
+                                        "title": title,
+                                        "annotated": true
+                                    }));
+                                }
+                                Err(e) => rpc.reply_err(e),
+                            }
+                        });
+                    });
+                } else {
+                    let wv_restore = wv.clone();
+                    set_agent_visual_visible(&wv, false);
+                    crate::webview::call_cdp_method(&wv, "Page.captureScreenshot", &cdp_params, move |res| {
+                        set_agent_visual_visible(&wv_restore, true);
                         match res {
                             Ok(val) => {
                                 let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
@@ -1154,31 +1482,13 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                                     "__image_base64": b64,
                                     "url": url,
                                     "title": title,
-                                    "annotated": true
                                 }));
                             }
                             Err(e) => rpc.reply_err(e),
                         }
                     });
-                });
-            } else {
-                let wv_restore = wv.clone();
-                set_agent_visual_visible(&wv, false);
-                crate::webview::call_cdp_method(&wv, "Page.captureScreenshot", &cdp_params, move |res| {
-                    set_agent_visual_visible(&wv_restore, true);
-                    match res {
-                        Ok(val) => {
-                            let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                            rpc.reply_ok(serde_json::json!({
-                                "__image_base64": b64,
-                                "url": url,
-                                "title": title,
-                            }));
-                        }
-                        Err(e) => rpc.reply_err(e),
-                    }
-                });
-            }
+                }
+            }));
         }
         "act" => {
             let Some(tab_id) = params.get("tab_id").and_then(|v| v.as_u64()) else {
@@ -1193,6 +1503,9 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 }
             };
             let act_lbl = params.get("action").and_then(|v| v.as_str()).unwrap_or("act");
+            if act_lbl != "set_viewport" {
+                follow_agent_tab(state_rc, tab_id, None);
+            }
             set_agent_status(state_rc, format!("Action: {act_lbl}"));
             run_agent_act(
                 state_rc,
@@ -1227,6 +1540,7 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
                 return;
             }
             let return_snapshot = params.get("return_snapshot").and_then(|v| v.as_bool()).unwrap_or(false);
+            follow_agent_tab(state_rc, tab_id, None);
             set_agent_status(state_rc, format!("Batch ({} steps)", steps.len()));
             run_agent_batch_step(
                 AgentBatchCtx {
@@ -1335,3 +1649,17 @@ pub(super) fn handle_agent_rpc(state_rc: &Rc<RefCell<AppState>>, rpc: crate::age
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_the_agent_tab_only_to_someone_watching() {
+        let secs = std::time::Duration::from_secs;
+        assert!(should_show_agent_tab(None, 1), "the agent starts");
+        assert!(should_show_agent_tab(Some((1, secs(2))), 1), "the user watches its last tab");
+        assert!(!should_show_agent_tab(Some((2, secs(2))), 1), "the user went elsewhere");
+        assert!(should_show_agent_tab(Some((2, secs(301))), 1), "it starts again");
+    }
+}

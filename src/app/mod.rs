@@ -1206,6 +1206,11 @@ pub struct Tab {
     pub agent_network_requests: VecDeque<crate::agent::AgentNetworkEntry>,
     pub agent_inflight_requests: usize,
     pub agent_last_network_activity: Instant,
+    /// Where the agent's cursor is on the page, and when it last did something there.
+    pub agent_cursor: Option<(f64, f64)>,
+    pub agent_visual_at: Option<Instant>,
+    /// When the agent last used the tab while it draws out of view, so that its input arrives.
+    pub agent_awake: Option<Instant>,
     pub preview_data_url: Option<String>,
     pub preview_captured_at: Option<Instant>,
     pub profile_name: Option<String>,
@@ -1568,6 +1573,8 @@ pub struct AppState {
     pub agent_paused: bool,
     pub agent_status_text: String,
     pub agent_status_until: Option<Instant>,
+    /// The tab the agent worked in last, and when.
+    pub agent_last_tab: Option<(u64, Instant)>,
     pub pending_agent_tab_waits: Vec<PendingAgentTabWait>,
     pub pending_agent_nav_waits: Vec<PendingAgentNavWait>,
     pub html_fullscreen_tab_id: Option<u64>,
@@ -2453,6 +2460,19 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
         let mut cdp_sync = None;
         let mut dead_ctrls: Vec<ICoreWebView2Controller> = Vec::new();
         let mut dead_visible: Vec<u64> = Vec::new();
+        // A tab that comes on screen no longer needs to pretend.
+        let shown: Vec<u64> = st
+            .tabs
+            .iter()
+            .filter(|t| t.agent_awake.is_some() && is_tab_on_screen(&st, t.id))
+            .map(|t| t.id)
+            .collect();
+        for tab in st.tabs.iter_mut().filter(|t| shown.contains(&t.id)) {
+            tab.agent_awake = None;
+            if let Some(wv) = &tab.webview {
+                set_agent_focus(wv, false);
+            }
+        }
         let active_is_newtab = st
             .tabs
             .iter()
@@ -2515,6 +2535,20 @@ pub fn layout_webviews(state_rc: &Rc<RefCell<AppState>>) {
                                 }
                             }
                         }
+                    } else if tab.agent_awake.is_some() {
+                        // Out of view, but drawing: hidden pages drop the agent's clicks.
+                        let (vw, vh) = if tab.agent_accessible {
+                            tab.agent_viewport
+                        } else {
+                            (content_rect.right - content_rect.left, content_rect.bottom - content_rect.top)
+                        };
+                        let (vw, vh) = (vw.max(320), vh.max(240));
+                        let ok_b = set_controller_bounds(
+                            ctrl,
+                            RECT { left: -vw - 100, top: 0, right: -100, bottom: vh },
+                        );
+                        let ok_v = set_controller_visible(ctrl, true);
+                        is_dead = !ok_b || !ok_v;
                     } else if tab.agent_accessible {
                         let (vw, vh) = tab.agent_viewport;
                         let ok_b = set_controller_bounds(
@@ -4240,6 +4274,9 @@ fn make_tab(id: u64, workspace_id: i64, url: String, title: String, pinned: bool
         agent_network_requests: VecDeque::new(),
         agent_inflight_requests: 0,
         agent_last_network_activity: Instant::now(),
+        agent_cursor: None,
+        agent_visual_at: None,
+        agent_awake: None,
         preview_data_url: None,
         preview_captured_at: None,
         profile_name: None,
@@ -4597,6 +4634,7 @@ fn execute_browser_macro(state_rc: &Rc<RefCell<AppState>>, macro_id: &str) {
             }
             crate::macros::MacroStep::PauseAgent => {
                 state_rc.borrow_mut().agent_paused = true;
+                release_agent_tabs(state_rc);
                 sync_settings_across_windows(state_rc);
                 push_chrome_state(state_rc);
                 broadcast_settings_state(state_rc);
@@ -4658,12 +4696,12 @@ fn run_local_flow_step(
     idx: usize,
 ) {
     if idx >= steps.len() {
-        let wv_done = wv.clone();
+        let state_done = state_rc.clone();
         cdp_eval_json(
             &wv,
             "new Promise(r => setTimeout(() => r({ ok: true }), 900))",
             true,
-            move |_| remove_agent_visual(&wv_done),
+            move |_| release_agent_tab(&state_done, tab_id),
         );
         push_toast(
             &state_rc,
@@ -4696,7 +4734,6 @@ fn run_local_flow_step(
     let step_val = serde_json::to_value(&step).unwrap_or(serde_json::json!({}));
     let state_next = state_rc.clone();
     let wv_next = wv.clone();
-    let wv_err = wv.clone();
     run_agent_act(
         &state_rc,
         wv,
@@ -4722,7 +4759,7 @@ fn run_local_flow_step(
                 );
             }
             Err(err) => {
-                remove_agent_visual(&wv_err);
+                release_agent_tab(&state_next, tab_id);
                 push_toast(
                     &state_next,
                     &format!("Replay stopped at step {}: {err}", idx + 1),

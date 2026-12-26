@@ -448,6 +448,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     restore_profile = (!tab.is_guest()).then(|| tab.profile_name.clone());
                     tab.controller = Some(controller);
                     tab.webview = Some(webview);
+                    tab.agent_awake = None;
                     tab.is_creating = false;
                     tab.creating_since = None;
                     // Internal edgey:// pages already render on dark #0c0e13 controller background,
@@ -4575,6 +4576,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 (out, cleared)
             };
             expire_agent_waits(state_rc);
+            rest_idle_agent_tabs(state_rc);
             if cleared_status {
                 push_chrome_state(state_rc);
             }
@@ -5598,6 +5600,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     crate::webview::set_page_background(ctrl, loaded && !is_internal_url(&tab.url));
                 }
             }
+            drop(st);
+            resume_agent_visual(state_rc, tab_id);
         }
 
         AppEvent::TabNavigationStarting { tab_id } => {
@@ -6508,7 +6512,11 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 if st.agent_connected_count == 0 {
                     st.agent_status_text.clear();
                     st.agent_status_until = None;
+                    st.agent_last_tab = None;
                 }
+            }
+            if state_rc.borrow().agent_connected_count == 0 {
+                release_agent_tabs(state_rc);
             }
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
@@ -6531,13 +6539,13 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::ToggleShareTabWithAgent(tab_id) => {
-            let (shared, attach_wv, remove_wv, blocked) = {
+            let (shared, attach_wv, blocked) = {
                 let mut st = state_rc.borrow_mut();
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return;
                 };
                 if !tab.agent_accessible && tab.url.starts_with("edgey://") {
-                    (false, None, None, true)
+                    (false, None, true)
                 } else {
                     tab.agent_accessible = !tab.agent_accessible;
                     let attach = if tab.agent_accessible && !tab.agent_cdp_attached {
@@ -6546,12 +6554,7 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                     } else {
                         None
                     };
-                    let remove = if !tab.agent_accessible {
-                        tab.webview.clone()
-                    } else {
-                        None
-                    };
-                    (tab.agent_accessible, attach, remove, false)
+                    (tab.agent_accessible, attach, false)
                 }
             };
             if blocked {
@@ -6561,8 +6564,8 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
             if let Some(wv) = attach_wv {
                 crate::webview::attach_agent_cdp(&wv, tab_id);
             }
-            if let Some(wv) = remove_wv {
-                remove_agent_visual(&wv);
+            if !shared {
+                release_agent_tab(state_rc, tab_id);
             }
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
@@ -6583,6 +6586,9 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
                 st.agent_paused = !st.agent_paused;
                 st.agent_paused
             };
+            if paused {
+                release_agent_tabs(state_rc);
+            }
             sync_settings_across_windows(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
@@ -6597,38 +6603,20 @@ pub(super) fn handle_event(state_rc: &Rc<RefCell<AppState>>, event: AppEvent) {
         }
 
         AppEvent::RevokeAgentTab(tab_id) => {
-            let rm_wv = {
-                let mut st = state_rc.borrow_mut();
-                st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
-                    tab.agent_accessible = false;
-                    tab.webview.clone()
-                })
-            };
-            if let Some(wv) = rm_wv {
-                remove_agent_visual(&wv);
+            if let Some(tab) = state_rc.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.agent_accessible = false;
             }
+            release_agent_tab(state_rc, tab_id);
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);
         }
 
         AppEvent::RevokeAllAgentTabs => {
-            let rm_wvs: Vec<ICoreWebView2> = {
-                let mut st = state_rc.borrow_mut();
-                let mut out = Vec::new();
-                for tab in &mut st.tabs {
-                    if tab.agent_accessible {
-                        tab.agent_accessible = false;
-                        if let Some(ref wv) = tab.webview {
-                            out.push(wv.clone());
-                        }
-                    }
-                }
-                out
-            };
-            for wv in rm_wvs {
-                remove_agent_visual(&wv);
+            for tab in &mut state_rc.borrow_mut().tabs {
+                tab.agent_accessible = false;
             }
+            release_agent_tabs(state_rc);
             layout_webviews(state_rc);
             push_chrome_state(state_rc);
             broadcast_settings_state(state_rc);

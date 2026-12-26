@@ -624,16 +624,17 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "open_tab",
-            "description": "Open a new agent-scoped tab in the background (default 1280x800 virtual viewport), optionally targeting or creating a workspace.",
+            "description": "Open a new agent-scoped tab, optionally targeting or creating a workspace.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "URL to open (http/https/localhost/about:blank)." },
                     "workspace": { "type": "string", "description": "Target workspace name or ID." },
                     "create_workspace": { "type": "boolean", "description": "Create the workspace if it does not exist." },
-                    "activate": { "type": "boolean", "description": "If true, switch the window view to this tab (default false)." },
+                    "activate": { "type": "boolean", "description": "Whether to show the tab in the window. By default it is shown when you start working and while the user is watching your tab. Pass false to keep it in the background, where it uses the viewport size." },
                     "viewport": {
                         "type": "object",
+                        "description": "Page size in the background (default 1280x800). A tab opened with this stays in the background unless activate is true.",
                         "properties": {
                             "width": { "type": "integer", "minimum": 320, "maximum": 3840 },
                             "height": { "type": "integer", "minimum": 240, "maximum": 2160 }
@@ -1066,7 +1067,7 @@ pub fn build_resolve_target_js(ref_id: Option<&str>, selector: Option<&str>) -> 
   if (!el) return {{ ok: false, error: refKey ? ('Ref @' + refKey + ' not found. Run snapshot again.') : ('Selector not found: ' + sel) }};
   try {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); }} catch (_) {{}}
   const r = el.getBoundingClientRect();
-  const rawLbl = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
+  const rawLbl = (el.getAttribute('aria-label') || (el.tagName === 'SELECT' ? '' : el.innerText) || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
   const label = rawLbl.slice(0, 36);
   return {{
     ok: true,
@@ -1084,12 +1085,13 @@ pub fn build_resolve_target_js(ref_id: Option<&str>, selector: Option<&str>) -> 
     )
 }
 
-pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str) -> String {
+/// Fills a field. With `typed`, short text appears letter by letter, as if someone typed it.
+pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str, typed: bool) -> String {
     let ref_json = serde_json::to_string(ref_id.unwrap_or("").trim().trim_start_matches('@')).unwrap_or_else(|_| "\"\"".to_string());
     let sel_json = serde_json::to_string(selector.unwrap_or("").trim()).unwrap_or_else(|_| "\"\"".to_string());
     let txt_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        r#"(() => {{
+        r#"(async () => {{
   const refKey = {ref_json};
   const sel = {sel_json};
   const value = {txt_json};
@@ -1098,29 +1100,32 @@ pub fn build_fill_js(ref_id: Option<&str>, selector: Option<&str>, text: &str) -
   if (!el) return {{ ok: false, error: 'Target element not found.' }};
   el.scrollIntoView({{ block: 'center', behavior: 'instant' }});
   el.focus();
-  if (el.isContentEditable) {{
-    el.innerText = value;
-  }} else if (el.tagName === 'TEXTAREA') {{
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    if (setter) setter.call(el, value); else el.value = value;
-  }} else {{
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    if (setter) setter.call(el, value); else el.value = value;
-  }}
-  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  const r = el.getBoundingClientRect();
-  const rawLbl = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
-  return {{
-    ok: true,
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
-    rx: Math.round(r.left),
-    ry: Math.round(r.top),
-    rw: Math.round(r.width),
-    rh: Math.round(r.height),
-    label: rawLbl.slice(0, 36)
+  const set = (v) => {{
+    if (el.isContentEditable) {{
+      el.innerText = v;
+    }} else {{
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, v); else el.value = v;
+    }}
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
   }};
+  // Fields such as dates reject half a value, so only plain text is typed.
+  const plain = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && ['text', 'search', 'email', 'url', 'tel', 'password'].includes(el.type));
+  if ({typed} && plain && value.length > 1 && value.length <= 80) {{
+    // Goes by the clock, not by the number of ticks: a covered window gets very few of those.
+    const total = Math.min(value.length * 25, 600), start = performance.now();
+    let shown = 0, spent = 0;
+    while (el.isConnected && (spent = performance.now() - start) < total) {{
+      const n = Math.floor(spent / total * value.length);
+      if (n > shown) set(value.slice(0, shown = n));
+      await new Promise(r => setTimeout(r, 20));
+    }}
+    if (!el.isConnected) return {{ ok: false, error: 'The page replaced the field while it was being filled. Run snapshot again.' }};
+  }}
+  set(value);
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  return {{ ok: true }};
 }})()"#
     )
 }
@@ -1142,29 +1147,27 @@ pub fn build_select_js(ref_id: Option<&str>, selector: Option<&str>, value: &str
   el.value = opt.value;
   el.dispatchEvent(new Event('input', {{ bubbles: true }}));
   el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  const r = el.getBoundingClientRect();
-  const rawLbl = (el.getAttribute('aria-label') || el.getAttribute('name') || el.tagName.toLowerCase()).trim().replace(/\s+/g, ' ');
-  return {{
-    ok: true,
-    value: opt.value,
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
-    rx: Math.round(r.left),
-    ry: Math.round(r.top),
-    rw: Math.round(r.width),
-    rh: Math.round(r.height),
-    label: rawLbl.slice(0, 36)
-  }};
+  return {{ ok: true, value: opt.value }};
 }})()"#
     )
 }
 
+/// How long the agent's cursor takes to reach its next target.
+pub const AGENT_GLIDE_MS: u64 = 300;
+/// How long the cursor stays after the agent's last action, also across page changes.
+pub const AGENT_CURSOR_MS: u64 = 30_000;
+
+/// Draws the agent's cursor, highlight and status on the page. An empty `action` only puts the
+/// cursor back, on a page that has just replaced the one it was on. `from` is where the cursor was.
+///
+/// Pages may forbid inline styles and `innerHTML`, so this uses neither.
 pub fn build_agent_visual_js(
     action: &str,
     label: &str,
     coords: Option<(f64, f64)>,
     rect: Option<(f64, f64, f64, f64)>,
     ripple: bool,
+    from: Option<(f64, f64)>,
 ) -> String {
     let payload = serde_json::json!({
         "action": action,
@@ -1176,6 +1179,8 @@ pub fn build_agent_visual_js(
         "rw": rect.map(|r| r.2),
         "rh": rect.map(|r| r.3),
         "ripple": ripple,
+        "fx": from.map(|c| c.0),
+        "fy": from.map(|c| c.1),
     });
     let payload_json = payload.to_string();
     format!(
@@ -1187,10 +1192,10 @@ pub fn build_agent_visual_js(
     if (host) host.remove();
     host = document.createElement('div');
     host.id = '__edgey-agent-hud';
-    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    host.style.cssText = 'position:fixed;inset:0;width:auto;height:auto;margin:0;padding:0;border:0;background:none;overflow:visible;pointer-events:none;z-index:2147483647;';
     const root = host.attachShadow({{ mode: 'open' }});
-    const style = document.createElement('style');
-    style.textContent = `
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`
       .border {{
         position: fixed; inset: 0; pointer-events: none;
         border: 2px solid rgba(16, 185, 129, 0.72);
@@ -1228,7 +1233,7 @@ pub fn build_agent_visual_js(
         position: fixed; left: 0; top: 0; pointer-events: none;
         display: flex; align-items: flex-start; gap: 2px;
         opacity: 0;
-        transition: transform 190ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease;
+        transition: transform {AGENT_GLIDE_MS}ms cubic-bezier(0.3, 0, 0.2, 1), opacity 220ms ease;
         will-change: transform;
       }}
       .cursor.show {{ opacity: 1; }}
@@ -1262,7 +1267,12 @@ pub fn build_agent_visual_js(
       @keyframes edgeyRipple {{
         to {{ transform: translate(-50%, -50%) scale(4.2); opacity: 0; }}
       }}
-    `;
+      @media (prefers-reduced-motion: reduce) {{
+        .cursor {{ transition: none; }}
+        .border.active {{ animation: none; }}
+      }}
+    `);
+    root.adoptedStyleSheets = [sheet];
     const border = document.createElement('div');
     border.className = 'border';
     const hl = document.createElement('div');
@@ -1276,8 +1286,17 @@ pub fn build_agent_visual_js(
     whisper.appendChild(wText);
     const cursor = document.createElement('div');
     cursor.className = 'cursor';
-    cursor.innerHTML = `<svg class="cursor-arrow" width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M5 3L19 10.5L12 12.6L9.2 19.5L5 3Z" fill="#10b981" stroke="#ecfdf5" stroke-width="1.6" stroke-linejoin="round"/></svg><span class="cursor-tag">Claude</span>`;
-    root.appendChild(style);
+    const svg = (name, attrs) => {{
+      const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    }};
+    const arrow = svg('svg', {{ class: 'cursor-arrow', width: 20, height: 20, viewBox: '0 0 24 24', fill: 'none' }});
+    arrow.appendChild(svg('path', {{ d: 'M5 3L19 10.5L12 12.6L9.2 19.5L5 3Z', fill: '#10b981', stroke: '#ecfdf5', 'stroke-width': 1.6, 'stroke-linejoin': 'round' }}));
+    const tag = document.createElement('span');
+    tag.className = 'cursor-tag';
+    tag.textContent = 'Claude';
+    cursor.append(arrow, tag);
     root.appendChild(border);
     root.appendChild(hl);
     root.appendChild(whisper);
@@ -1285,21 +1304,39 @@ pub fn build_agent_visual_js(
     (document.documentElement || document.body).appendChild(host);
     st = {{
       host, root, border, hl, whisper, wText, cursor,
-      x: Math.round(window.innerWidth / 2),
-      y: Math.round(window.innerHeight / 2),
+      x: Math.round(p.fx ?? window.innerWidth / 2),
+      y: Math.round(p.fy ?? window.innerHeight / 2),
       dimTimer: null, hideTimer: null, hlTimer: null, clickTimer: null
     }};
     window.__edgeyAgentHud = st;
+    cursor.style.transform = `translate(${{st.x}}px, ${{st.y}}px)`;
+  }} else if (!p.action) {{
+    return;
   }}
 
-  const txt = p.label ? `${{p.action}} ${{p.label}}` : p.action;
-  st.wText.textContent = `Claude · ${{txt}}`;
-  st.border.classList.remove('dim');
-  st.border.classList.add('active');
-  st.whisper.classList.add('show');
+  // A page's own dialogs and popovers cover everything else, so join them, as the last one.
+  try {{
+    host.popover = 'manual';
+    const open = host.matches(':popover-open');
+    if (!open || document.querySelector(':modal, :popover-open:not(#__edgey-agent-hud)')) {{
+      if (open) host.hidePopover();
+      host.showPopover();
+    }}
+  }} catch (_) {{
+    host.removeAttribute('popover');
+  }}
+  // Settle the cursor where it is, so that it glides from there.
+  st.cursor.getBoundingClientRect();
 
-  let tx = p.x, ty = p.y;
-  if ((tx === null || ty === null) && p.action === 'Typing' && document.activeElement && document.activeElement !== document.body) {{
+  if (p.action) {{
+    st.wText.textContent = `Claude · ${{p.label ? `${{p.action}} ${{p.label}}` : p.action}}`;
+    st.border.classList.remove('dim');
+    st.border.classList.add('active');
+    st.whisper.classList.add('show');
+  }}
+
+  let tx = p.x ?? st.x, ty = p.y ?? st.y;
+  if (p.x === null && p.action === 'Typing' && document.activeElement && document.activeElement !== document.body) {{
     const r = document.activeElement.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) {{
       tx = Math.round(r.left + Math.min(r.width / 2, 120));
@@ -1343,7 +1380,7 @@ pub fn build_agent_visual_js(
   st.hideTimer = setTimeout(() => {{
     st.border.classList.remove('active', 'dim');
     st.cursor.classList.remove('show');
-  }}, 5000);
+  }}, {AGENT_CURSOR_MS});
 }})()"##
     )
 }
@@ -1629,9 +1666,12 @@ mod tests {
             Some((120.0, 340.0)),
             Some((80.0, 320.0, 90.0, 40.0)),
             true,
+            None,
         );
         assert!(show.contains("__edgey-agent-hud"));
         assert!(show.contains("attachShadow"));
+        // Strict sites block both, and then nothing at all is drawn.
+        assert!(!show.contains("innerHTML") && !show.contains("createElement('style')"));
         assert!(show.contains("'Sign in'"));
         assert!(show.contains("\"ripple\":true"));
 

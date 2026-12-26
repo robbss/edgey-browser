@@ -81,3 +81,5 @@ Edgey includes a stdio MCP server that lets MCP clients (such as Claude Code) in
 ```powershell
 edgey.exe --mcp
 ```
+
+You can follow along: Edgey shows the agent's tab when it starts working, moves a labelled cursor to each element and highlights it before clicking or typing. Go to another tab and the agent carries on in the background.
